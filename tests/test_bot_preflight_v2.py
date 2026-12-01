@@ -86,3 +86,12 @@ def test_http_error_does_not_expose_token_url(monkeypatch):
     with pytest.raises(PreflightError,match="HTTP 401") as e:
         api("123:secret-value","getMe")
     assert "secret-value" not in str(e.value)
+
+
+def test_third_bot_token_required():
+    from edzbot.bot_preflight_v2 import configuration
+    env={"PUBLISHER1_BOT_TOKEN":"1:abc","PUBLISHER2_BOT_TOKEN":"2:abc",
+         "EDZ_NOTIFY_BOT_TOKEN":"4:abc","DEST_CHAT":"-100123",
+         "EDZ_INBOX_CHAT":"-100456","EDZ_INBOX_USER_IDS":"99"}
+    with pytest.raises(PreflightError,match="Missing configuration: PUBLISHER3_BOT_TOKEN"):
+        configuration(env)
