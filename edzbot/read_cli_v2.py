@@ -38,6 +38,14 @@ def chats():
     return sources,dest
 
 
+def record_flood(db,exc):
+    seconds=getattr(exc,"seconds",None)
+    if type(exc).__name__ in ("FloodWaitError","FloodWait","FloodPremiumWaitError") and isinstance(seconds,(int,float)):
+        with db.tx():
+            db.conn.execute("""INSERT INTO scanner_control VALUES('flood_until',?)
+                ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)""",(time.time()+max(1,seconds),))
+
+
 async def run(command,data,api_id,api_hash,message_id=None):
     # A separate session, not the old v16.3.2 session.
     session=data/"reader-v2"
@@ -72,7 +80,8 @@ async def run(command,data,api_id,api_hash,message_id=None):
         # Populate the session's peer cache from already accessible dialogs;
         # no dialog messages, captions or titles are printed or stored by us.
         await asyncio.wait_for(client.get_dialogs(),180)
-        for peer in (*sources,dest):
+        peers=(dest,) if command in ('inventory','retry-inventory') else (*sources,dest)
+        for peer in peers:
             newest=await transport.get_messages(peer,limit=1)
             print(json.dumps({"chat_id":peer,"role":"destination" if peer==dest else "source",
                               "latest_message_id":newest[0].id if newest else 0,"read_access":"ok"}),flush=True)
@@ -93,7 +102,11 @@ async def run(command,data,api_id,api_hash,message_id=None):
                 verifier=InventoryVerifier(transport,dest,data/"inventory-scratch")
                 inventory=DestinationInventory(db,transport,verifier)
                 if command=="retry-inventory":
-                    result=await inventory.retry_unresolved(dest,message_id)
+                    try:
+                        result=await inventory.retry_unresolved(dest,message_id)
+                    except Exception as exc:
+                        record_flood(db,exc)
+                        raise
                     print(json.dumps({"message_id":message_id,"verified":result}))
                     return
                 current=db.conn.execute("SELECT complete,highwater FROM destination WHERE chat_id=?",(dest,)).fetchone()
@@ -109,11 +122,7 @@ async def run(command,data,api_id,api_hash,message_id=None):
                 try:
                     result=await inventory.scan(dest)
                 except Exception as exc:
-                    seconds=getattr(exc,"seconds",None)
-                    if type(exc).__name__ in ("FloodWaitError","FloodWait","FloodPremiumWaitError") and isinstance(seconds,(int,float)):
-                        with db.tx():
-                            db.conn.execute("""INSERT INTO scanner_control VALUES('flood_until',?)
-                                ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)""",(time.time()+max(1,seconds),))
+                    record_flood(db,exc)
                     raise
                 print(json.dumps({"cursor":result.cursor,"unresolved":result.unresolved,
                                   "inventory_complete":result.complete,"publish_enabled":False}),flush=True)
