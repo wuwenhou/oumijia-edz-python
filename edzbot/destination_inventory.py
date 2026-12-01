@@ -164,4 +164,4 @@ class DestinationInventory:
                 raise StateError("Unresolved remote document unavailable")
             keys,error = await self._verify(msg)
             self._commit(chat,message_id,keys,error,advance=False)
-            return error is None
+            return not bool(self.db.conn.execute("SELECT 1 FROM inventory_unresolved WHERE destination_id=? AND message_id=?",(chat,message_id)).fetchone())
