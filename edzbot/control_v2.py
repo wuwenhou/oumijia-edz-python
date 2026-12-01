@@ -146,11 +146,21 @@ class Control:
         errors=db.execute("SELECT count(*) FROM incidents WHERE resolved=0").fetchone()[0]
         return f"PAUSED={paused} UPLOAD={enabled} INVENTORY={int(_inventory_ready(self.db,self.dest))}\nPARTS={receipts} INCIDENTS={errors}\n{jobs}"
 
-    async def _dispatch(self,text,sender):
+    async def _dispatch(self,text,sender,message_id):
         args=text.strip().split()
         if not args or len(text)>1024:
             raise ValueError("Invalid command")
         cmd=args[0].lower()
+        if cmd=="/backup" and len(args)==1:
+            key=f"manual:{self.chat}:{message_id}"
+            with self.db.tx():
+                self.db.conn.execute("INSERT OR IGNORE INTO source_backups(request_key,origin,requested_by,requested_at) VALUES(?,'manual',?,?)",
+                    (key,sender,self.clock()))
+            return "BACKUP_QUEUED; /backupstatus to check result"
+        if cmd=="/backupstatus" and len(args)==1:
+            rows=self.db.conn.execute("""SELECT origin,state,source_commit,reason FROM source_backups
+                ORDER BY requested_at DESC LIMIT 10""").fetchall()
+            return "\n".join(f"{r[0]} {r[1]} {r[2] or ''} {r[3] or ''}" for r in rows) or "No source backups"
         if cmd=="/status" and len(args)==1:
             return self.status()
         if cmd=="/sources" and len(args)==1:
@@ -242,7 +252,7 @@ class Control:
                     return old["result"] or "COMMAND_PENDING_REVIEW"
                 self.db.conn.execute("INSERT INTO control_events(chat_id,message_id,sender_id,state) VALUES(?,?,?,'running')",(chat_id,message_id,sender_id))
             try:
-                result=(await self._dispatch(text,sender_id))[:3500]
+                result=(await self._dispatch(text,sender_id,message_id))[:3500]
                 state="done"
             except asyncio.CancelledError:
                 raise
