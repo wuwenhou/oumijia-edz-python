@@ -29,6 +29,10 @@ MIGRATIONS = (
         """CREATE TABLE source_scan_status(chat_id INTEGER PRIMARY KEY REFERENCES sources(chat_id), initial_complete INTEGER NOT NULL DEFAULT 0 CHECK(initial_complete IN (0,1)), snapshot_id INTEGER CHECK(snapshot_id>=0), last_success REAL, last_error TEXT)""",
         """CREATE TABLE scanner_control(key TEXT PRIMARY KEY, value REAL NOT NULL)""",
     ),
+    (
+        """CREATE TABLE inventory_progress(chat_id INTEGER PRIMARY KEY REFERENCES destination(chat_id), cursor INTEGER NOT NULL DEFAULT 0 CHECK(cursor>=0), snapshot INTEGER CHECK(snapshot>=0), exhausted INTEGER NOT NULL DEFAULT 0 CHECK(exhausted IN (0,1)))""",
+        "UPDATE destination SET complete=0",
+    ),
 )
 
 
