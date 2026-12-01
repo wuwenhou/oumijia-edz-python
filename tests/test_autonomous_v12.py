@@ -1,6 +1,7 @@
 """v12 opt-in automatic intake, structural publication gate, cleanup and alerts."""
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 import csv
 import hashlib
 import os
@@ -55,6 +56,24 @@ class AutoBase(unittest.TestCase):
 
 
 class AutoIntakeTests(AutoBase):
+    def setUp(self):
+        super().setUp()
+        # Unit tests exercise planner decisions independently of the test
+        # runner filesystem. A 1 GiB Docker tmpfs cannot meet the legacy
+        # planner's minimum 1 GiB workspace plus nonzero reserve.
+        disk = patch('edzbot.autonomous.shutil.disk_usage',
+                     return_value=SimpleNamespace(free=100 * 1024**3))
+        disk.start()
+        self.addCleanup(disk.stop)
+
+    def test_exact_workspace_without_reserve_is_rejected(self):
+        self.plan()
+        with patch('edzbot.autonomous.shutil.disk_usage') as disk:
+            disk.return_value = SimpleNamespace(free=1024**3)
+            chosen, reason = select_next_auto(self.db, self.cfg)
+        self.assertIsNone(chosen)
+        self.assertIn('headroom', reason)
+
     def test_auto_config_gated(self):
         from unittest.mock import patch
         combinations = [
