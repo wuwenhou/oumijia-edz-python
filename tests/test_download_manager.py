@@ -121,14 +121,14 @@ def test_truncate_uncommitted_tail(db,tmp_path):
 
 
 def test_oversize_and_missing_volume_plan(db,tmp_path):
-    catalog(db,[(1,"huge.7z","7z",91*GIB),(2,"a.7z.001","volume",1)])
+    catalog(db,[(1,"huge.7z","7z",151*GIB),(2,"a.7z.001","volume",1)])
     m=manager(db,tmp_path)
     assert m.claim() is None
     assert db.conn.execute("SELECT state FROM jobs WHERE message_id=1").fetchone()[0]=="held"
 
 
 def test_group_cap_and_gaps(db,tmp_path):
-    catalog(db,[(1,"a.7z.001","volume",46*GIB),(2,"a.7z.002","volume",45*GIB),(3,"b.7z.001","volume",1),(4,"b.7z.003","volume",1)])
+    catalog(db,[(1,"a.7z.001","volume",76*GIB),(2,"a.7z.002","volume",75*GIB),(3,"b.7z.001","volume",1),(4,"b.7z.003","volume",1)])
     db.conn.execute("INSERT INTO source_scan_status(chat_id,initial_complete) VALUES(-101,1)")
     m=manager(db,tmp_path)
     with pytest.raises(DownloadHeld): m.plan_volumes(-101,"a.7z",2)
@@ -179,12 +179,12 @@ def test_floodwait_blocks_new_claims(db,tmp_path):
     assert db.conn.execute("SELECT value FROM scanner_control WHERE key='flood_until'").fetchone()[0]>m.clock()
 
 
-def test_90_gib_boundary_and_dynamic_admission(db,tmp_path):
+def test_150_gib_boundary_and_dynamic_admission(db,tmp_path):
     from edzbot.limits_v2 import MAX_GROUP, PROCESS_HEADROOM
-    assert MAX_GROUP==90*GIB
+    assert MAX_GROUP==150*GIB
     assert PROCESS_HEADROOM==8*GIB
-    catalog(db,[(1,"Siemens-a.7z","7z",90*GIB),(2,"Siemens-b.7z","7z",90*GIB),
-                (3,"other.7z","7z",91*GIB),(4,"Festo.7z","7z",87*GIB)])
+    catalog(db,[(1,"Siemens-a.7z","7z",150*GIB),(2,"Siemens-b.7z","7z",150*GIB),
+                (3,"other.7z","7z",151*GIB),(4,"Festo.7z","7z",27*GIB)])
     m=manager(db,tmp_path,free=205*GIB)
     assert m.claim()["message_id"]==1
     assert m.claim()["message_id"]==4
@@ -193,10 +193,10 @@ def test_90_gib_boundary_and_dynamic_admission(db,tmp_path):
     assert db.conn.execute("SELECT state FROM jobs WHERE message_id=3").fetchone()[0]=="held"
 
 
-def test_multipart_exactly_90_gib_can_be_admitted(db,tmp_path):
-    catalog(db,[(1,"a.7z.001","volume",45*GIB),(2,"a.7z.002","volume",45*GIB)])
+def test_multipart_exactly_150_gib_can_be_admitted(db,tmp_path):
+    catalog(db,[(1,"a.7z.001","volume",75*GIB),(2,"a.7z.002","volume",75*GIB)])
     db.conn.execute("INSERT INTO source_scan_status(chat_id,initial_complete) VALUES(-101,1)")
-    m=manager(db,tmp_path,free=118*GIB)
+    m=manager(db,tmp_path,free=178*GIB)
     m.plan_volumes(-101,"a.7z",2)
     assert m.claim()["message_id"]==1
     assert m.claim()["message_id"]==2
