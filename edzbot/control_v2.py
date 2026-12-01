@@ -207,6 +207,9 @@ class Control:
         if cmd=="/pause_upload" and len(args)==1:
             set_publish_enabled(self.db,self.dest,False)
             return "UPLOAD_DISABLED"
+        if cmd=="/resume_upload" and len(args)==1:
+            set_publish_enabled(self.db,self.dest,True)
+            return "UPLOAD_ENABLED"
         if cmd=="/resume" and len(args)==1:
             if self.resume is None:
                 raise StateError("Supervisor not connected")

@@ -26,13 +26,14 @@ class CleanupHeld(StateError):
 
 class Cleanup:
     def __init__(self, db: StateV2, incoming: Path, work: Path, destination_id: int,
-                 *, enabled=False, manifest_reader=verified_manifest_keys, clock=time.time):
+                 *, enabled=False, manifest_reader=verified_manifest_keys, clock=time.time, caption_duplicates=False):
         self.db,self.dest=db,destination_id
         self.incoming=Path(incoming).resolve(strict=True)
         self.work=Path(work).resolve(strict=True)
         if self.incoming==self.work or self.incoming.is_relative_to(self.work) or self.work.is_relative_to(self.incoming):
             raise ValueError("Cleanup roots must be separate")
         self.enabled,self.reader,self.clock=enabled,manifest_reader,clock
+        self.caption_duplicates=bool(caption_duplicates)
         self.last_scratch_result={}
 
     def _path(self, path):
@@ -58,13 +59,13 @@ class Cleanup:
             return False
         return self.db.conn.execute("""SELECT 1 FROM receipts r
             WHERE r.destination_id=? AND r.part_key=? AND
-            ((r.origin='inventory' AND NOT EXISTS(SELECT 1 FROM inventory_caption_evidence e WHERE e.destination_id=r.destination_id AND e.message_id=r.message_id AND e.part_key=r.part_key)) OR EXISTS(
+            ((r.origin='inventory' AND (?=1 OR NOT EXISTS(SELECT 1 FROM inventory_caption_evidence e WHERE e.destination_id=r.destination_id AND e.message_id=r.message_id AND e.part_key=r.part_key))) OR EXISTS(
                 SELECT 1 FROM upload_proofs u JOIN publish p ON p.destination_id=u.destination_id AND p.part_key=u.part_key
                 JOIN publish_attempts a ON a.token=p.token JOIN outputs o ON o.id=p.output_id
                 WHERE u.destination_id=r.destination_id AND u.message_id=r.message_id AND u.part_key=r.part_key
                 AND p.state='posted' AND a.stage='posted' AND a.candidate_message_id=r.message_id
                 AND u.sha256=o.sha256))
-            LIMIT 1""",(self.dest,key)).fetchone() is not None
+            LIMIT 1""",(self.dest,key,int(self.caption_duplicates))).fetchone() is not None
 
     def _parent_complete(self,chat,mid,identity):
         p=self.db.conn.execute("""SELECT j.id,p.input_sha,p.member_count

@@ -1,0 +1,287 @@
+"""Exclusive continuous V2 runtime. One shared SQLite, two readers, four bots."""
+from __future__ import annotations
+import asyncio
+import datetime
+import json
+import logging
+import os
+import sqlite3
+import time
+from pathlib import Path
+
+from telethon import TelegramClient, events, utils
+from .read_cli_v2 import configuration, session_path, chats, record_flood, diagnostic_reason
+from .bot_preflight_v2 import configuration as bot_config, probe_bots
+from .state_v2 import StateV2, StateError
+from .supervisor_v2 import InstanceLock, Supervisor
+from .source_scanner import SourceScanner
+from .telegram_read_v2 import ReadTransport
+from .destination_inventory import DestinationInventory
+from .caption_inventory_v2 import CaptionInventoryVerifier
+from .download_manager import DownloadManager
+from .processor_v2 import Processor
+from .publisher_v2 import Publisher, set_publish_enabled, _inventory_ready
+from .update_publisher import UpdatePublisher
+from .cleanup_v2 import Cleanup
+from .control_v2 import Control
+from .held_export import HeldExporter
+from .telegram_publish_transport_v2 import TelegramPublisherTransport, SendPacer
+from .volume_runtime_v2 import plan_observed
+from .limits_v2 import GIB
+
+def log(**fields):
+    print(json.dumps({"ts":time.time(),**fields},ensure_ascii=False),flush=True)
+
+def cooldown(db):
+    r=db.conn.execute("SELECT value FROM scanner_control WHERE key='flood_until'").fetchone()
+    return max(0,r[0]-time.time()) if r else 0
+
+def stat(db,dest):
+    return {"queue":{f"{r[0]}:{r[1]}":r[2] for r in db.conn.execute("SELECT stage,state,count(*) FROM jobs GROUP BY stage,state")},
+        "parts":db.conn.execute("SELECT count(DISTINCT part_key) FROM receipts WHERE destination_id=?",(dest,)).fetchone()[0],
+        "posted":db.conn.execute("SELECT count(*) FROM publish WHERE state='posted'").fetchone()[0],
+        "ambiguous":db.conn.execute("SELECT count(*) FROM publish WHERE state='ambiguous'").fetchone()[0],
+        "unresolved":db.conn.execute("SELECT count(*) FROM inventory_unresolved WHERE destination_id=?",(dest,)).fetchone()[0],
+        "paused":bool(db.conn.execute("SELECT paused FROM runtime_control").fetchone()[0]),
+        "upload":bool(db.conn.execute("SELECT enabled FROM publish_policy").fetchone()[0]),
+        "free_gib":round(__import__("shutil").disk_usage("/data").free/GIB,2)}
+
+def local_backup(data):
+    root=data/"backups"
+    root.mkdir(mode=0o700,exist_ok=True)
+    if root.is_symlink():
+        raise StateError("Unsafe backup directory")
+    now=datetime.datetime.now(datetime.timezone.utc)
+    name=now.strftime("%G-W%V")+".sqlite3"
+    path=root/name
+    if path.exists():
+        return
+    tmp=root/(name+".tmp-"+str(os.getpid()))
+    try:
+        with sqlite3.connect(data/"state-v2.sqlite3") as src,sqlite3.connect(tmp) as dst:
+            src.backup(dst)
+            if dst.execute("PRAGMA integrity_check").fetchone()[0]!="ok" or dst.execute("PRAGMA foreign_key_check").fetchone():
+                raise StateError("Backup validation failed")
+        with tmp.open("rb") as f: os.fsync(f.fileno())
+        os.replace(tmp,path)
+        fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY)
+        try: os.fsync(fd)
+        finally: os.close(fd)
+        log(worker="backup",state="done",file=name)
+    finally:
+        if tmp.exists(): tmp.unlink()
+
+async def run(db,data,owner):
+    sources,dest=chats()
+    tokens,bot_dest,control_chat,admins=bot_config(os.environ)
+    if bot_dest!=dest: raise StateError("Destination mismatch")
+    incoming,work,held=(data/n for n in ("incoming","work","held"))
+    for p in (incoming,work,held):
+        p.mkdir(mode=0o700,exist_ok=True)
+        if p.is_symlink(): raise StateError("Unsafe storage root")
+    db.bind_destination(dest)
+    for src in sources: db.add_source(src)
+    clients=[]
+    readers=[]
+    bots=[]
+    tasks=[]
+    try:
+        preflight=await asyncio.to_thread(probe_bots,tokens,dest,control_chat,admins)
+        ids=[r["bot_id"] for r in preflight if r["role"].startswith("publisher")]
+        for slot in (1,2):
+            _,api_id,api_hash=configuration(slot)
+            client=TelegramClient(str(session_path(data,slot)),api_id,api_hash,
+                request_retries=0,connection_retries=1,flood_sleep_threshold=0)
+            clients.append(client)
+            await asyncio.wait_for(client.connect(),90)
+            allowed=tuple(r[0] for r in db.conn.execute("SELECT chat_id FROM sources"))
+            reader=ReadTransport(client,(*allowed,dest),source_chats=allowed)
+            await reader.check_account(int(os.environ[f"READER_USER_ID_{slot}"]))
+            await asyncio.wait_for(client.get_dialogs(),180)
+            readers.append(reader)
+        if int(os.environ["READER_USER_ID_1"])==int(os.environ["READER_USER_ID_2"]):
+            raise StateError("Reader identities must differ")
+        _,api_id,api_hash=configuration(1)
+        for slot,token in enumerate(tokens,1):
+            path=data/f"publisher-v2-{slot}"
+            if path.with_suffix(".session").is_symlink(): raise StateError("Unsafe bot session")
+            bot=TelegramClient(str(path),api_id,api_hash,request_retries=0,connection_retries=1,flood_sleep_threshold=0)
+            clients.append(bot)
+            await asyncio.wait_for(bot.start(bot_token=token),120)
+            me=await bot.get_me()
+            if not me.bot or me.id!=ids[slot-1]:
+                raise StateError("Publisher identity mismatch")
+            peer=await asyncio.wait_for(bot.get_input_entity(dest),90)
+            if utils.get_peer_id(peer)!=dest: raise StateError("Publisher destination mismatch")
+            bots.append((bot,peer))
+            log(worker=f"publisher{slot}",state="connected")
+        pacer=SendPacer(db,6)
+        structural=os.getenv("EDZ_AUTO_STRUCTURAL","false").lower()=="true"
+        caption_duplicates=os.getenv("EDZ_CAPTION_DUPLICATE_CLEANUP","false").lower()=="true"
+        publishers=[Publisher(db,TelegramPublisherTransport(bot,peer,readers[1],dest,pacer),
+            slot=i,account_id=ids[i-1],destination_id=dest,roots=(incoming,work),
+            max_upload_bytes=min(2*GIB,int(float(os.getenv("MAX_UPLOAD_GB","2"))*GIB)),
+            structural_auto=structural) for i,(bot,peer) in enumerate(bots,1)]
+        updates=[UpdatePublisher(p) for p in publishers]
+        supervisor=Supervisor(db,owner)
+        cleanup=Cleanup(db,incoming,work,dest,enabled=True,caption_duplicates=caption_duplicates)
+        prior_pause=bool(db.conn.execute("SELECT paused FROM runtime_control").fetchone()[0])
+        prior_upload=bool(db.conn.execute("SELECT enabled FROM publish_policy").fetchone()[0])
+        first=not db.conn.execute("SELECT 1 FROM scanner_control WHERE key='production_started'").fetchone()
+        supervisor.startup(cleanup)
+        with db.tx():
+            db.conn.execute("UPDATE publish_policy SET enabled=0")
+        # Positive reconciliation before catch-up indexing. Never resend uncertain claims.
+        async def reconcile():
+            for p,u in zip(publishers,updates):
+                for row in db.conn.execute("SELECT token FROM publish_attempts WHERE slot=? AND stage='ambiguous'",(p.slot,)).fetchall():
+                    await p.reconcile(row[0])
+                for row in db.conn.execute("SELECT token FROM update_requests WHERE slot=? AND state='ambiguous'",(p.slot,)).fetchall():
+                    await u.reconcile(row[0])
+        await reconcile()
+        inventory=DestinationInventory(db,readers[0],CaptionInventoryVerifier(dest),caption_only=True,
+            on_progress=lambda cursor,snapshot:log(worker="inventory",cursor=cursor,snapshot=snapshot))
+        async def catchup():
+            # Never scan concurrently with our sends; called before starting workers.
+            with db.tx(): db.conn.execute("UPDATE destination SET complete=0 WHERE chat_id=?",(dest,))
+            result=await inventory.scan(dest)
+            log(worker="inventory",cursor=result.cursor,complete=result.complete,unresolved=result.unresolved)
+            return result
+        result=await catchup()
+        while not result.complete and result.unresolved==0 and not cooldown(db):
+            result=await catchup()
+        scanner=SourceScanner(db,readers[0])
+        def enable_source(chat):
+            for r in readers:
+                r.chats=frozenset((*r.chats,chat))
+                r.source_chats=frozenset((*r.source_chats,chat))
+        async def check_source(chat):
+            # Validate both reader memberships before admitting a new source.
+            for r in readers:
+                ent=await r.client.get_entity(chat)
+                if utils.get_peer_id(ent)!=chat or getattr(ent,"left",False) or getattr(ent,"kicked",False) or getattr(ent,"noforwards",False):
+                    return False
+            enable_source(chat)
+            return True
+        async def resolver(link):
+            ent=await readers[0].client.get_entity(link.peer)
+            chat=utils.get_peer_id(ent)
+            if chat in (dest,control_chat) or not await check_source(chat):
+                raise StateError("Source not authorized")
+            return chat,await readers[0].get_messages(chat,ids=link.message_id)
+        control=Control(db,chat_id=control_chat,admins=admins,destination_id=dest,
+            resolver=resolver,check_source=check_source,notify_scan=scanner.notify,resume=supervisor.resume)
+        bot4=bots[3][0]
+        control_peer=await bot4.get_input_entity(control_chat)
+        @bot4.on(events.NewMessage(chats=control_peer,incoming=True))
+        async def command(event):
+            if event.sender_id not in admins or not event.raw_text or not event.raw_text.startswith(("/","https://t.me/")):
+                return
+            text=event.raw_text.strip()
+            if text.startswith("/"):
+                head,*rest=text.split(maxsplit=1)
+                text=head.split("@",1)[0]+(" "+rest[0] if rest else "")
+            reply=await control.handle(event.chat_id,event.sender_id,event.id,text)
+            if reply:
+                try: await event.reply(reply,parse_mode=None)
+                except Exception as exc:
+                    record_flood(db,exc)
+                    log(worker="control",error=diagnostic_reason(exc))
+        # Only successful inventory opens the duplicate gate. A bad caption is
+        # not silently promoted to a verified historical Part.
+        if result.complete and (first or prior_upload):
+            set_publish_enabled(db,dest,True)
+        if (first or not prior_pause) and not db.conn.execute("SELECT 1 FROM incidents WHERE resolved=0").fetchone():
+            supervisor.resume()
+        with db.tx():
+            db.conn.execute("INSERT OR IGNORE INTO scanner_control VALUES('production_started',1)")
+        log(state="started",structural_auto=structural,caption_duplicate_cleanup=caption_duplicates,**stat(db,dest))
+        async def worker(name,operation,idle):
+            while True:
+                try:
+                    result=await operation()
+                    if result not in (None,False,{},[]):
+                        log(worker=name,result=str(result)[:300])
+                except asyncio.CancelledError: raise
+                except Exception as exc:
+                    record_flood(db,exc)
+                    log(worker=name,error=diagnostic_reason(exc))
+                    await asyncio.sleep(15)
+                await asyncio.sleep(max(idle,cooldown(db)) if name.startswith(("reader","publisher")) else idle)
+        async def process():
+            def job():
+                own=StateV2(data/"state-v2.sqlite3")
+                try: return Processor(own,incoming,work).run_once()
+                finally: own.close()
+            return await asyncio.to_thread(job)
+        async def clean():
+            def job():
+                own=StateV2(data/"state-v2.sqlite3")
+                try: return Cleanup(own,incoming,work,dest,enabled=True,caption_duplicates=caption_duplicates).run_once()
+                finally: own.close()
+            result=await asyncio.to_thread(job)
+            return len(result) or None
+        async def send(p,u):
+            # Reconcile at most one pending request per cycle before admitting new ones.
+            for table,field,adapter in (("publish_attempts","stage",p),("update_requests","state",u)):
+                row=db.conn.execute(f"SELECT token FROM {table} WHERE slot=? AND {field}='ambiguous' ORDER BY token LIMIT 1",(p.slot,)).fetchone()
+                if row and not cooldown(db):
+                    await adapter.reconcile(row[0])
+            outcome=await u.run_once()
+            return outcome if outcome is not None else await p.run_once()
+        async def download(manager):
+            if not _inventory_ready(db,dest):
+                return None
+            return await manager.run_once()
+        managers=[DownloadManager(db,readers[i],incoming) for i in (0,1,1)]
+        seen=set()
+        async def volumes():
+            if not cooldown(db) and _inventory_ready(db,dest):
+                await plan_observed(db,managers[0],readers[0],seen)
+        async def report():
+            status=stat(db,dest)
+            log(worker="status",**status)
+            if not cooldown(db):
+                await bot4.send_message(control_peer,"OUMIJIA V2\n"+control.status(),parse_mode=None)
+        async def backup():
+            await asyncio.to_thread(local_backup,data)
+        # Source event only wakes the metadata scanner; no cursor updates from events.
+        @clients[0].on(events.NewMessage(incoming=True))
+        async def wake(event):
+            if event.chat_id in readers[0].source_chats:
+                scanner.notify()
+        tasks.append(asyncio.create_task(scanner.run(poll_seconds=86400),name="scanner"))
+        for i,m in enumerate(managers,1):
+            tasks.append(asyncio.create_task(worker(f"reader{i}",lambda m=m:download(m),2)))
+        tasks.append(asyncio.create_task(worker("processor",process,1)))
+        for i,(p,u) in enumerate(zip(publishers,updates),1):
+            tasks.append(asyncio.create_task(worker(f"publisher{i}",lambda p=p,u=u:send(p,u),3)))
+        tasks.extend([asyncio.create_task(worker("cleanup",clean,10)),
+            asyncio.create_task(worker("volumes",volumes,300)),
+            asyncio.create_task(worker("status",report,900)),
+            asyncio.create_task(worker("backup",backup,3600))])
+        await asyncio.gather(*tasks)
+    finally:
+        for task in tasks: task.cancel()
+        if tasks: await asyncio.gather(*tasks,return_exceptions=True)
+        for c in reversed(clients):
+            try: await c.disconnect()
+            except Exception: pass
+
+def main():
+    os.umask(0o077)
+    logging.basicConfig(level=logging.WARNING)
+    logging.getLogger("telethon").setLevel(logging.ERROR)
+    data,_,_=configuration(1)
+    with InstanceLock(data/"edzbot.lock"),InstanceLock(data/"runtime.lock") as owner:
+        db=StateV2(data/"state-v2.sqlite3")
+        try:
+            asyncio.run(run(db,data,owner))
+        except KeyboardInterrupt: pass
+        except Exception as exc:
+            log(state="stopped",error=diagnostic_reason(exc))
+            raise SystemExit(1) from None
+        finally: db.close()
+
+if __name__=="__main__":
+    main()

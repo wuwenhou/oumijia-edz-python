@@ -78,7 +78,7 @@ def set_publish_enabled(db: StateV2, dest: int, enabled: bool):
 class Publisher:
     def __init__(self, db: StateV2, adapter, *, slot: int, account_id: int,
                  destination_id: int, roots, max_upload_bytes: int,
-                 manifest_reader=verified_manifest_keys, clock=time.time, timeout=3600):
+                 manifest_reader=verified_manifest_keys, clock=time.time, timeout=3600, structural_auto=False):
         if max_upload_bytes<=0 or timeout<=0:
             raise ValueError("Explicit positive upload size limit and timeout required")
         self.db,self.adapter=db,adapter
@@ -87,6 +87,7 @@ class Publisher:
         if not self.roots:
             raise ValueError("No permitted artifact roots")
         self.limit,self.reader,self.clock,self.timeout=max_upload_bytes,manifest_reader,clock,timeout
+        self.structural_auto=bool(structural_auto)
         bind_publisher(db,slot,account_id)
 
     def _ready(self):
@@ -107,11 +108,11 @@ class Publisher:
             if self.db.conn.execute("SELECT 1 FROM update_requests WHERE slot=? AND state IN ('preparing','sending')",(self.slot,)).fetchone():
                 return None
             row=self.db.conn.execute("""SELECT o.* FROM outputs o JOIN output_validation v ON v.output_id=o.id
-                WHERE v.sha256=o.sha256 AND (v.generated=0 OR v.approval IS NOT NULL)
+                WHERE v.sha256=o.sha256 AND (v.generated=0 OR v.approval IS NOT NULL OR ?=1)
                 AND NOT EXISTS(SELECT 1 FROM update_requests u WHERE u.chat_id=o.chat_id AND u.message_id=o.message_id)
                 AND NOT EXISTS(SELECT 1 FROM publish p WHERE p.part_key=o.part_key)
                 AND NOT EXISTS(SELECT 1 FROM receipts r WHERE r.destination_id=? AND r.part_key=o.part_key)
-                ORDER BY o.id LIMIT 1""",(self.dest,)).fetchone()
+                ORDER BY o.id LIMIT 1""",(int(self.structural_auto),self.dest)).fetchone()
             if row is None:
                 return None
             token=uuid.uuid4().hex
