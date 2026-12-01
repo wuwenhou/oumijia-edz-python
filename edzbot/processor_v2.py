@@ -117,6 +117,8 @@ class Processor:
     def claim(self):
         self.enqueue_groups()
         with self.db.tx():
+            if self.db.conn.execute("SELECT paused FROM runtime_control WHERE id=1").fetchone()[0]:
+                return None
             if self.db.conn.execute("SELECT 1 FROM jobs WHERE stage='process' AND state='active'").fetchone():
                 return None
             if self.free_bytes()-self.reserve-self._download_reserved()<self.budget:
