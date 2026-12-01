@@ -1,0 +1,192 @@
+import hashlib
+from pathlib import Path
+
+import pytest
+
+from edzbot.download_manager import DownloadManager, GIB
+from edzbot.processor_v2 import Processor, ProcessingHeld
+from edzbot.state_v2 import StateV2
+
+
+class Backend:
+    def __init__(self):
+        self.extracted=[]
+        self.splits=[]
+        self.bad=None
+        self.integrity_ok=True
+        self.archive_members=[]
+        self.crash=None
+
+    def members(self,path):
+        return self.archive_members
+
+    def integrity(self,path):
+        if not self.integrity_ok:
+            raise ProcessingHeld("Incomplete group")
+
+    def extract(self,path,name,size,target):
+        self.extracted.append(name)
+        target.write_bytes(name.removesuffix(".edz").encode())
+        assert target.stat().st_size==size
+
+    def keys(self,path):
+        return tuple(path.read_text().split(","))
+
+    def verify(self,path):
+        if path.read_text()==self.bad:
+            raise ProcessingHeld("Invalid output")
+
+    def split_one(self,path,key,target):
+        if key==self.crash:
+            raise KeyboardInterrupt()
+        self.splits.append(key)
+        target.mkdir()
+        out=target/"part.edz"
+        out.write_text(key)
+        return out
+
+
+@pytest.fixture
+def setup(tmp_path):
+    db=StateV2(tmp_path/"state.sqlite3")
+    db.add_source(-101)
+    incoming=tmp_path/"incoming"
+    incoming.mkdir()
+    backend=Backend()
+    proc=Processor(db,incoming,tmp_path/"work",backend=backend,free_bytes=lambda:100*GIB)
+    yield db,incoming,backend,proc
+    db.close()
+
+
+def add_input(setup,mid,name,kind,data):
+    db,incoming,_,_=setup
+    db.scan_batch(-101,[(mid,name,kind,len(data))],mid)
+    job=db.conn.execute("SELECT id FROM jobs WHERE message_id=? AND stage='download'",(mid,)).fetchone()[0]
+    path=incoming/str(job)
+    path.mkdir()
+    path=path/name
+    path.write_bytes(data)
+    sha=hashlib.sha256(data).hexdigest()
+    db.conn.execute("INSERT INTO download_state(job_id,durable_bytes,final_sha) VALUES(?,?,?)",(job,len(data),sha))
+    db.conn.execute("UPDATE jobs SET state='done',path=? WHERE id=?",(str(path),job))
+    if kind!="volume":
+        db.queue_process(-101,mid)
+    return path
+
+
+def outputs(db):
+    return {r["part_key"]:dict(r) for r in db.conn.execute("SELECT * FROM outputs")}
+
+
+def test_single_part_original_bytes(setup):
+    db,_,b,p=setup
+    source=add_input(setup,1,"a.edz","edz",b"SIE.P1")
+    assert p.run_once()=="done"
+    out=outputs(db)["SIE.P1"]
+    assert Path(out["path"])==source and Path(out["path"]).read_bytes()==b"SIE.P1"
+    assert not b.splits
+
+
+def test_multiple_parts_split_independently(setup):
+    db,_,b,p=setup
+    add_input(setup,1,"a.edz","edz",b"P1,P2")
+    assert p.run_once()=="done"
+    assert b.splits==["P1","P2"]
+    assert set(outputs(db))=={"P1","P2"}
+    assert db.conn.execute("SELECT count(*) FROM member_parts").fetchone()[0]==2
+
+
+def test_batch_twenty_and_publishable_outputs(setup):
+    db,_,b,p=setup
+    add_input(setup,1,"a.7z","7z",b"archive")
+    b.archive_members=[(f"P{i:02d}.edz",3) for i in range(23)]
+    assert p.run_once()=="queued"
+    assert len(b.extracted)==20 and len(outputs(db))==20
+    assert p.run_once()=="done"
+    assert len(b.extracted)==23 and len(outputs(db))==23
+
+
+def test_failed_part_preserves_valid_output_and_parent(setup):
+    db,_,b,p=setup
+    source=add_input(setup,1,"a.edz","edz",b"P1,P2")
+    b.bad="P2"
+    assert p.run_once()=="held"
+    assert set(outputs(db))=={"P1"} and source.exists()
+    assert db.conn.execute("SELECT state FROM process_members").fetchone()[0]=="held"
+
+
+def test_crash_resumes_without_resplitting_committed_part(setup):
+    db,_,b,p=setup
+    add_input(setup,1,"a.edz","edz",b"P1,P2")
+    b.crash="P2"
+    with pytest.raises(KeyboardInterrupt):
+        p.run_once()
+    assert set(outputs(db))=={"P1"}
+    db.recover_exclusive()
+    b.crash=None
+    assert p.run_once()=="done"
+    assert b.splits==["P1","P2"]
+
+
+def test_tampered_download_is_held(setup):
+    db,_,b,p=setup
+    source=add_input(setup,1,"a.edz","edz",b"P1")
+    source.write_bytes(b"P2")
+    assert p.run_once()=="held"
+    assert not outputs(db)
+
+
+def test_duplicate_members_block_plan(setup):
+    db,_,b,p=setup
+    add_input(setup,1,"a.7z","7z",b"archive")
+    b.archive_members=[("a.edz",1),("A.edz",1)]
+    assert p.run_once()=="held"
+    assert not b.extracted
+
+
+def test_duplicate_part_across_members(setup):
+    db,_,b,p=setup
+    add_input(setup,1,"a.7z","7z",b"archive")
+    b.archive_members=[("P1.edz",2),("P1,P2.edz",5)]
+    assert p.run_once()=="done"
+    assert set(outputs(db))=={"P1","P2"}
+    assert db.conn.execute("SELECT count(*) FROM member_parts").fetchone()[0]==3
+
+
+def test_processor_reservation_blocks_download(setup):
+    db,incoming,b,p=setup
+    add_input(setup,1,"a.edz","edz",b"P1")
+    db.scan_batch(-101,[(2,"b.edz","edz",5*GIB)],2)
+    p.free_bytes=lambda:30*GIB
+    assert p.claim()
+    m=DownloadManager(db,None,incoming,free_bytes=lambda:30*GIB)
+    assert m.claim() is None
+
+
+def test_multipart_requires_all_volumes_and_integrity(setup):
+    db,incoming,b,p=setup
+    add_input(setup,1,"a.7z.001","volume",b"first")
+    db.scan_batch(-101,[(2,"a.7z.002","volume",4)],2)
+    db.conn.execute("INSERT INTO source_scan_status(chat_id,initial_complete) VALUES(-101,1)")
+    m=DownloadManager(db,None,incoming,free_bytes=lambda:100*GIB)
+    m.plan_volumes(-101,"a.7z",2)
+    db.conn.execute("UPDATE volume_plan SET admitted=1")
+    assert p.run_once() is None
+    add_input(setup,2,"a.7z.002","volume",b"last")
+    b.integrity_ok=False
+    assert p.run_once()=="held"
+    assert not b.extracted and not outputs(db)
+
+
+def test_complete_multipart_processed_once(setup):
+    db,incoming,b,p=setup
+    add_input(setup,1,"a.7z.001","volume",b"first")
+    add_input(setup,2,"a.7z.002","volume",b"last")
+    db.conn.execute("INSERT INTO source_scan_status(chat_id,initial_complete) VALUES(-101,1)")
+    m=DownloadManager(db,None,incoming,free_bytes=lambda:100*GIB)
+    m.plan_volumes(-101,"a.7z",2)
+    db.conn.execute("UPDATE volume_plan SET admitted=1")
+    b.archive_members=[("P1.edz",2)]
+    assert p.run_once()=="done"
+    assert p.run_once() is None
+    assert set(outputs(db))=={"P1"}
