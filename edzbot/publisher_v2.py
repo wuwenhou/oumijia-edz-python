@@ -90,7 +90,8 @@ class Publisher:
         bind_publisher(db,slot,account_id)
 
     def _ready(self):
-        return (_inventory_ready(self.db,self.dest) and
+        return (not self.db.conn.execute("SELECT paused FROM runtime_control WHERE id=1").fetchone()[0] and
+                _inventory_ready(self.db,self.dest) and
                 bool(self.db.conn.execute("SELECT enabled FROM publish_policy WHERE id=1").fetchone()[0]))
 
     def _cooldown(self):
@@ -166,6 +167,7 @@ class Publisher:
             if self.db.conn.execute("SELECT 1 FROM receipts WHERE destination_id=? AND message_id=?",(self.dest,receipt.message_id)).fetchone():
                 raise PublishHeld("Remote message already has a receipt")
             self.db.conn.execute("INSERT INTO receipts VALUES(?,?,?,'upload')",(self.dest,receipt.message_id,row["part_key"]))
+            self.db.conn.execute("INSERT INTO upload_proofs VALUES(?,?,?,?,?)",(self.dest,receipt.message_id,row["part_key"],receipt.sha256,receipt.size_bytes))
             self.db.conn.execute("UPDATE publish SET state='posted',updated_at=? WHERE token=?",(self.clock(),token))
             self.db.conn.execute("UPDATE publish_attempts SET stage='posted',reason=NULL WHERE token=?",(token,))
 
