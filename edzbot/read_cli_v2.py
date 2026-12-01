@@ -100,7 +100,8 @@ async def run(command,data,api_id,api_hash,message_id=None):
             db.bind_destination(dest)
             if command in ("inventory","retry-inventory"):
                 verifier=InventoryVerifier(transport,dest,data/"inventory-scratch")
-                inventory=DestinationInventory(db,transport,verifier)
+                inventory=DestinationInventory(db,transport,verifier,on_progress=lambda cursor,snapshot:
+                    print(json.dumps({"inventory_cursor":cursor,"snapshot":snapshot}),flush=True))
                 if command=="retry-inventory":
                     try:
                         result=await inventory.retry_unresolved(dest,message_id)
