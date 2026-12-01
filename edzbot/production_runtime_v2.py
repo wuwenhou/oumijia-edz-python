@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import sqlite3
+import traceback
 import time
 from pathlib import Path
 
@@ -26,6 +27,7 @@ from .cleanup_v2 import Cleanup
 from .control_v2 import Control
 from .held_export import HeldExporter
 from .telegram_publish_transport_v2 import TelegramPublisherTransport, SendPacer
+from .bot_api_runtime_v2 import BotAPIPublisher, BotAPI
 from .volume_runtime_v2 import plan_observed
 from .limits_v2 import GIB
 
@@ -72,6 +74,7 @@ def local_backup(data):
         if tmp.exists(): tmp.unlink()
 
 async def run(db,data,owner):
+    log(stage="configuration")
     sources,dest=chats()
     tokens,bot_dest,control_chat,admins=bot_config(os.environ)
     if bot_dest!=dest: raise StateError("Destination mismatch")
@@ -86,9 +89,12 @@ async def run(db,data,owner):
     bots=[]
     tasks=[]
     try:
+        log(stage="bot_preflight")
         preflight=await asyncio.to_thread(probe_bots,tokens,dest,control_chat,admins)
+        log(stage="bot_preflight",state="ok")
         ids=[r["bot_id"] for r in preflight if r["role"].startswith("publisher")]
         for slot in (1,2):
+            log(stage="reader_connect",slot=slot)
             _,api_id,api_hash=configuration(slot)
             client=TelegramClient(str(session_path(data,slot)),api_id,api_hash,
                 request_retries=0,connection_retries=1,flood_sleep_threshold=0)
@@ -99,29 +105,51 @@ async def run(db,data,owner):
             await reader.check_account(int(os.environ[f"READER_USER_ID_{slot}"]))
             await asyncio.wait_for(client.get_dialogs(),180)
             readers.append(reader)
+            log(stage="reader_connect",slot=slot,state="ok")
         if int(os.environ["READER_USER_ID_1"])==int(os.environ["READER_USER_ID_2"]):
             raise StateError("Reader identities must differ")
         _,api_id,api_hash=configuration(1)
+        pacer=SendPacer(db,6)
+        adapters=[]
         for slot,token in enumerate(tokens,1):
+            log(stage="publisher_connect",slot=slot)
             path=data/f"publisher-v2-{slot}"
             if path.with_suffix(".session").is_symlink(): raise StateError("Unsafe bot session")
             bot=TelegramClient(str(path),api_id,api_hash,request_retries=0,connection_retries=1,flood_sleep_threshold=0)
             clients.append(bot)
-            await asyncio.wait_for(bot.start(bot_token=token),120)
-            me=await bot.get_me()
-            if not me.bot or me.id!=ids[slot-1]:
-                raise StateError("Publisher identity mismatch")
-            peer=await asyncio.wait_for(bot.get_input_entity(dest),90)
-            if utils.get_peer_id(peer)!=dest: raise StateError("Publisher destination mismatch")
-            bots.append((bot,peer))
-            log(worker=f"publisher{slot}",state="connected")
-        pacer=SendPacer(db,6)
+            try:
+                await asyncio.wait_for(bot.start(bot_token=token),120)
+                me=await bot.get_me()
+                if me is None or not me.bot or me.id!=ids[slot-1]:
+                    raise StateError("Publisher identity mismatch")
+                log(stage="publisher_peer",slot=slot)
+                try:
+                    peer=await asyncio.wait_for(bot.get_input_entity(dest),90)
+                except ValueError:
+                    entity=await readers[0].entity(dest)
+                    username=getattr(entity,"username",None)
+                    if not username:
+                        raise
+                    peer=await asyncio.wait_for(bot.get_input_entity(username),90)
+                if utils.get_peer_id(peer)!=dest: raise StateError("Publisher destination mismatch")
+                adapters.append((TelegramPublisherTransport(bot,peer,readers[1],dest,pacer),2*GIB))
+                log(worker=f"publisher{slot}",state="connected",transport="mtproto")
+            except ValueError as exc:
+                # A fresh MTProto session may lack the private channel entity.
+                # Bot API was independently authenticated and its posting rights
+                # verified above. Do not copy user access hashes into bot sessions.
+                await bot.disconnect()
+                clients.remove(bot)
+                adapters.append((BotAPIPublisher(BotAPI(token),readers[1],dest,pacer),50*1024**2))
+                log(worker=f"publisher{slot}",state="connected",transport="bot_api",max_mib=50,
+                    fallback=type(exc).__name__)
+        log(stage="bind_workers")
         structural=os.getenv("EDZ_AUTO_STRUCTURAL","false").lower()=="true"
         caption_duplicates=os.getenv("EDZ_CAPTION_DUPLICATE_CLEANUP","false").lower()=="true"
-        publishers=[Publisher(db,TelegramPublisherTransport(bot,peer,readers[1],dest,pacer),
+        publishers=[Publisher(db,adapter,
             slot=i,account_id=ids[i-1],destination_id=dest,roots=(incoming,work),
-            max_upload_bytes=min(2*GIB,int(float(os.getenv("MAX_UPLOAD_GB","2"))*GIB)),
-            structural_auto=structural) for i,(bot,peer) in enumerate(bots,1)]
+            max_upload_bytes=min(cap,int(float(os.getenv("MAX_UPLOAD_GB","2"))*GIB)),
+            structural_auto=structural) for i,(adapter,cap) in enumerate(adapters,1)]
         updates=[UpdatePublisher(p) for p in publishers]
         supervisor=Supervisor(db,owner)
         cleanup=Cleanup(db,incoming,work,dest,enabled=True,caption_duplicates=caption_duplicates)
@@ -188,22 +216,29 @@ async def run(db,data,owner):
             return chat,await readers[0].get_messages(chat,ids=link.message_id)
         control=Control(db,chat_id=control_chat,admins=admins,destination_id=dest,
             resolver=resolver,check_source=check_source,notify_scan=scanner.notify,resume=supervisor.resume)
-        bot4=bots[3][0]
-        control_peer=await bot4.get_input_entity(control_chat)
-        @bot4.on(events.NewMessage(chats=control_peer,incoming=True))
-        async def command(event):
-            if event.sender_id not in admins or not event.raw_text or not event.raw_text.startswith(("/","https://t.me/")):
-                return
-            text=event.raw_text.strip()
-            if text.startswith("/"):
-                head,*rest=text.split(maxsplit=1)
-                text=head.split("@",1)[0]+(" "+rest[0] if rest else "")
-            reply=await control.handle(event.chat_id,event.sender_id,event.id,text)
-            if reply:
-                try: await event.reply(reply,parse_mode=None)
-                except Exception as exc:
-                    record_flood(db,exc)
-                    log(worker="control",error=diagnostic_reason(exc))
+        control_api=BotAPI(tokens[3])
+        log(stage="control",transport="bot_api")
+        async def control_poll():
+            if cooldown(db):
+                return None
+            row=db.conn.execute("SELECT value FROM scanner_control WHERE key='control_update_offset'").fetchone()
+            offset=int(row[0]) if row else 0
+            updates=await asyncio.to_thread(control_api.call,"getUpdates",offset=offset,timeout=20,
+                allowed_updates=json.dumps(["message"]))
+            for item in updates:
+                msg=item.get("message") or {}
+                chat=msg.get("chat",{}).get("id")
+                sender=msg.get("from",{}).get("id")
+                text=msg.get("text","").strip()
+                if chat==control_chat and sender in admins and text.startswith(("/","https://t.me/")):
+                    if text.startswith("/"):
+                        head,*rest=text.split(maxsplit=1)
+                        text=head.split("@",1)[0]+(" "+rest[0] if rest else "")
+                    reply=await control.handle(chat,sender,msg["message_id"],text)
+                    if reply:
+                        await asyncio.to_thread(control_api.call,"sendMessage",chat_id=chat,text=reply)
+                with db.tx():
+                    db.conn.execute("INSERT INTO scanner_control VALUES('control_update_offset',?) ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)",(item["update_id"]+1,))
         # Only successful inventory opens the duplicate gate. A bad caption is
         # not silently promoted to a verified historical Part.
         if result.complete and wanted("operator_upload"):
@@ -302,7 +337,7 @@ async def run(db,data,owner):
             status=stat(db,dest)
             log(worker="status",**status)
             if not cooldown(db):
-                await bot4.send_message(control_peer,"OUMIJIA V2\n"+control.status(),parse_mode=None)
+                await asyncio.to_thread(control_api.call,"sendMessage",chat_id=control_chat,text="OUMIJIA V2\n"+control.status())
         async def backup():
             await asyncio.to_thread(local_backup,data)
         # Source event only wakes the metadata scanner; no cursor updates from events.
@@ -321,7 +356,8 @@ async def run(db,data,owner):
             asyncio.create_task(worker("status",report,900)),
             asyncio.create_task(worker("backup",backup,3600)),
             asyncio.create_task(worker("held_export",export_held,3600)),
-            asyncio.create_task(worker("inventory_retry",retry_inventory,900))])
+            asyncio.create_task(worker("inventory_retry",retry_inventory,900)),
+            asyncio.create_task(worker("control",control_poll,1))])
         await asyncio.gather(*tasks)
     finally:
         for task in tasks: task.cancel()
@@ -345,7 +381,9 @@ def main():
         except KeyboardInterrupt: pass
         except Exception as exc:
             record_flood(db,exc)
-            log(state="stopped",error=diagnostic_reason(exc))
+            log(state="stopped",error=diagnostic_reason(exc),frames=[
+                {"file":Path(f.filename).name,"line":f.lineno,"function":f.name}
+                for f in traceback.extract_tb(exc.__traceback__)[-6:]])
             time.sleep(max(30,min(3600,cooldown(db))))
             raise SystemExit(1) from None
         finally: db.close()
