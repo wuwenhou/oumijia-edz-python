@@ -5,8 +5,8 @@
 | 2 | File-only history/live scan, per-source checkpoints, 24h scan | offline scanner implemented; live adapter and schedule pending |
 | 3 | Destination inventory from verified manifests, fail-closed coverage | server regression 136 passed; real adapter pending |
 | 4 | Download manager, brands, group limits, 20 GiB disk reserve | server regression 148 passed; real adapter pending |
-| 5 | 7z batches of 20, multipart group, strict Part, single-part byte preservation | offline module and 11 tests written; server regression pending |
-| 6 | Two real publisher identities, shared SQLite, FloodWait, reconciliation | pending |
+| 5 | 7z batches of 20, multipart group, strict Part, single-part byte preservation | server regression 159 passed; real archive validation pending |
+| 6 | Two real publisher identities, shared SQLite, FloodWait, reconciliation | offline module and 12 tests written; server regression and real adapter pending |
 | 7 | Durable receipts, safe unlink, crash fault injection | pending |
 | 8 | Authorized Telegram control, manual links, explicit UPDATE FILE | pending |
 | 9 | Full Python 3.12 image tests and deployment gate | pending |
