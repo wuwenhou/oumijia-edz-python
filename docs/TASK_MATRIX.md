@@ -11,3 +11,5 @@
 | 8 | Authorized Telegram control, manual links, explicit UPDATE FILE | offline dispatcher and update publisher; 13 tests written; server regression and transport pending |
 | 9 | Full Python 3.12 image tests and deployment gate | pending |
 User update: monthly GitHub source-only backup plus manual /backup approved; install host timer after credentials, permissions and acceptance checks. No automatic runtime data or SQLite backup. 72-hour completed splitter scratch retention added. Production activation still gated.
+
+Additional user requirements: monthly backups of both approved Docker images to private GHCR; centralized HELD diagnostics at /data/held (host /opt/oumijia/edz/held), read-only SFTP access for administrator. Modules, templates and 10 tests written; Phase 9 maintenance scheduling and real backup/restore acceptance pending.
