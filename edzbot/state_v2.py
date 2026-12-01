@@ -33,6 +33,11 @@ MIGRATIONS = (
         """CREATE TABLE inventory_progress(chat_id INTEGER PRIMARY KEY REFERENCES destination(chat_id), cursor INTEGER NOT NULL DEFAULT 0 CHECK(cursor>=0), snapshot INTEGER CHECK(snapshot>=0), exhausted INTEGER NOT NULL DEFAULT 0 CHECK(exhausted IN (0,1)))""",
         "UPDATE destination SET complete=0",
     ),
+    (
+        """CREATE TABLE download_state(job_id INTEGER PRIMARY KEY REFERENCES jobs(id), document_id INTEGER, durable_bytes INTEGER NOT NULL DEFAULT 0 CHECK(durable_bytes>=0), prefix_sha TEXT, final_sha TEXT, attempts INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0, reason TEXT, reserved_bytes INTEGER NOT NULL DEFAULT 0 CHECK(reserved_bytes>=0))""",
+        """CREATE TABLE volume_plan(chat_id INTEGER NOT NULL REFERENCES sources(chat_id), group_name TEXT NOT NULL, member_count INTEGER NOT NULL CHECK(member_count>0), total_bytes INTEGER NOT NULL CHECK(total_bytes>0), PRIMARY KEY(chat_id,group_name))""",
+        """CREATE TABLE volume_plan_members(job_id INTEGER PRIMARY KEY REFERENCES jobs(id), chat_id INTEGER NOT NULL, group_name TEXT NOT NULL, volume_index INTEGER NOT NULL CHECK(volume_index>0), FOREIGN KEY(chat_id,group_name) REFERENCES volume_plan(chat_id,group_name), UNIQUE(chat_id,group_name,volume_index))""",
+    ),
 )
 
 
