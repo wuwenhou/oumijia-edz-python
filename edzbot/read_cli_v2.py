@@ -34,6 +34,7 @@ SAFE_STATE_REASONS = {
     "Message ID mismatch": "MESSAGE_ID_MISMATCH",
     "Unsafe session path": "UNSAFE_SESSION_PATH",
     "Telegram cooldown active": "COOLDOWN_ACTIVE",
+    "Source permission probe incomplete": "SOURCE_PERMISSION_INCOMPLETE",
 }
 
 
@@ -58,6 +59,34 @@ async def checked_probe(operation, *, slot, stage, chat=None):
             result["chat_id"]=chat
         print(json.dumps(result),file=sys.stderr,flush=True)
         raise
+
+
+async def probe_peer(transport, peer, dest, *, slot):
+    role="destination" if peer==dest else "source"
+    newest=await checked_probe(transport.get_messages(peer,limit=1),slot=slot,stage=role,chat=peer)
+    print(json.dumps({"reader_slot":slot,"chat_id":peer,"role":role,
+                      "latest_message_id":newest[0].id if newest else 0,"read_access":"ok"}),flush=True)
+
+
+async def probe_peers(transport, sources, dest, *, slot):
+    """Report protected sources independently, without bypassing any content guard.
+
+    Keep destination and all unexpected failures strict. No DB or message
+    downloads in this probe; partial acceptance must not become a PASS.
+    """
+    held=[]
+    for peer in sources:
+        try:
+            await probe_peer(transport,peer,dest,slot=slot)
+        except StateError as exc:
+            reason=diagnostic_reason(exc)
+            if reason not in ("PROTECTED_CHANNEL","PROTECTED_MESSAGE","MEMBERSHIP_REQUIRED"):
+                raise
+            held.append(peer)
+            print(json.dumps({"reader_slot":slot,"chat_id":peer,"role":"source",
+                              "read_access":"held","reason":reason}),flush=True)
+    await probe_peer(transport,dest,dest,slot=slot)
+    return held
 
 
 def configuration(slot=1):
@@ -131,14 +160,16 @@ async def run(command,data,api_id,api_hash,message_id=None,*,slot=1):
         # Populate the session's peer cache from already accessible dialogs;
         # no dialog messages, captions or titles are printed or stored by us.
         await checked_probe(asyncio.wait_for(client.get_dialogs(),180),slot=slot,stage="dialogs")
+        if command=="probe":
+            held=await probe_peers(transport,sources,dest,slot=slot)
+            print(json.dumps({"reader_slot":slot,"reader_user_id":account,"mode":"read-only",
+                              "result":"partial" if held else "ok","held_sources":held}),flush=True)
+            if held:
+                raise StateError("Source permission probe incomplete")
+            return
         peers=(dest,) if command in ('inventory','retry-inventory') else (*sources,dest)
         for peer in peers:
-            newest=await checked_probe(transport.get_messages(peer,limit=1),slot=slot,stage="destination" if peer==dest else "source",chat=peer)
-            print(json.dumps({"reader_slot":slot,"chat_id":peer,"role":"destination" if peer==dest else "source",
-                              "latest_message_id":newest[0].id if newest else 0,"read_access":"ok"}),flush=True)
-        if command=="probe":
-            print(json.dumps({"reader_slot":slot,"reader_user_id":account,"mode":"read-only","result":"ok"}))
-            return
+            await probe_peer(transport,peer,dest,slot=slot)
         db=StateV2(data/"state-v2.sqlite3")
         try:
             with db.tx():
