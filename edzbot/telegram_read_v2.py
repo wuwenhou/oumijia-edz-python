@@ -1,0 +1,129 @@
+"""Phase 9A read-only Telethon transport.
+
+Only explicitly allowed chat IDs, an authenticated user identity, and already
+accessible channels. No joining, sending, editing, deleting or forwarding.
+"""
+from __future__ import annotations
+
+import asyncio
+
+from telethon import utils
+
+from .download_manager import RemoteDocument, DownloadHeld
+from .source_scanner import SourceScanner
+from .state_v2 import StateError
+
+
+class ReadTransport:
+    def __init__(self, client, chats, *, timeout=90):
+        self.client=client
+        self.chats=frozenset(chats)
+        if not self.chats or any(type(c) is not int or c>=0 for c in self.chats):
+            raise ValueError("Explicit numeric chat IDs required")
+        if timeout<=0:
+            raise ValueError("Positive timeout required")
+        self.timeout=timeout
+        self.entities={}
+
+    async def _wait(self, operation):
+        return await asyncio.wait_for(operation,self.timeout)
+
+    async def check_account(self, expected_id):
+        if type(expected_id) is not int or expected_id<=0:
+            raise StateError("Expected reader user ID required")
+        if not await self._wait(self.client.is_user_authorized()):
+            raise StateError("Reader login required")
+        account=await self._wait(self.client.get_me())
+        if account is None or getattr(account,"bot",False) or account.id!=expected_id:
+            raise StateError("Reader identity mismatch")
+        return account.id
+
+    async def entity(self, chat):
+        if chat not in self.chats:
+            raise StateError("Chat not allowed")
+        if chat not in self.entities:
+            e=await self._wait(self.client.get_entity(chat))
+            if utils.get_peer_id(e)!=chat:
+                raise StateError("Resolved chat identity mismatch")
+            if getattr(e,"noforwards",False):
+                raise StateError("Protected channel is not eligible")
+            if getattr(e,"left",False) or getattr(e,"kicked",False):
+                raise StateError("Channel membership required")
+            self.entities[chat]=e
+        return self.entities[chat]
+
+    @staticmethod
+    def _message(chat,msg):
+        if msg is None:
+            return None
+        if getattr(msg,"chat_id",None)!=chat:
+            raise StateError("Message chat identity mismatch")
+        if getattr(msg,"noforwards",False):
+            raise StateError("Protected message")
+        return msg
+
+    async def get_messages(self,chat,*,limit=None,ids=None):
+        entity=await self.entity(chat)
+        if ids is not None:
+            if type(ids) is not int or ids<=0 or limit is not None:
+                raise ValueError("Invalid message lookup")
+            msg=await self._wait(self.client.get_messages(entity,ids=ids))
+            msg=self._message(chat,msg)
+            if msg is not None and msg.id!=ids:
+                raise StateError("Message ID mismatch")
+            return msg
+        if limit!=1:
+            raise ValueError("Only latest-message probe allowed")
+        rows=await self._wait(self.client.get_messages(entity,limit=1))
+        return [self._message(chat,m) for m in rows]
+
+    async def iter_messages(self,chat,*,min_id,max_id,reverse):
+        if not reverse or not 0<=min_id<max_id:
+            raise ValueError("Invalid scan bounds")
+        entity=await self.entity(chat)
+        iterator=self.client.iter_messages(entity,min_id=min_id,max_id=max_id,reverse=True).__aiter__()
+        last=min_id
+        while True:
+            try:
+                msg=await self._wait(anext(iterator))
+            except StopAsyncIteration:
+                break
+            msg=self._message(chat,msg)
+            if msg is None or not last<msg.id<max_id:
+                raise StateError("History out of bounds or order")
+            last=msg.id
+            yield msg
+
+    async def inspect(self,chat_id,message_id):
+        msg=await self.get_messages(chat_id,ids=message_id)
+        item=SourceScanner._file(msg) if msg is not None else None
+        if item is None:
+            raise DownloadHeld("Remote file unavailable")
+        return RemoteDocument(msg.document.id,item[1],item[3])
+
+    async def chunks(self,chat_id,message_id,document_id,offset):
+        msg=await self.get_messages(chat_id,ids=message_id)
+        item=SourceScanner._file(msg) if msg is not None else None
+        if item is None or msg.document.id!=document_id or not 0<=offset<=item[3]:
+            raise DownloadHeld("Remote document identity or offset changed")
+        if offset==item[3]:
+            return
+        # Telethon iter_download supports arbitrary offsets; equal request and
+        # chunk sizes minimize extra copying. The caller checkpoints actual bytes.
+        iterator=self.client.iter_download(msg.document,offset=offset,
+            request_size=512*1024,chunk_size=512*1024,file_size=item[3]).__aiter__()
+        remaining=item[3]-offset
+        try:
+            while remaining:
+                try:
+                    chunk=bytes(await self._wait(anext(iterator)))
+                except StopAsyncIteration:
+                    raise OSError("Remote stream truncated") from None
+                if not chunk or len(chunk)>remaining or len(chunk)>512*1024:
+                    raise DownloadHeld("Unexpected stream length")
+                remaining-=len(chunk)
+                yield chunk
+        finally:
+            close=getattr(iterator,"close",None)
+            if close is not None:
+                await self._wait(close())
