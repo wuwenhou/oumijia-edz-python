@@ -100,7 +100,7 @@ class DownloadManager:
                 if tuple(existing)!=(member_count,total):
                     raise DownloadHeld("Volume plan changed")
                 return
-            self.db.conn.execute("INSERT INTO volume_plan VALUES(?,?,?,?)",(chat_id,key,member_count,total))
+            self.db.conn.execute("INSERT INTO volume_plan(chat_id,group_name,member_count,total_bytes) VALUES(?,?,?,?)",(chat_id,key,member_count,total))
             for idx,row in rows:
                 self.db.conn.execute("INSERT INTO volume_plan_members VALUES(?,?,?,?)",(row["id"],chat_id,key,idx))
 
@@ -128,7 +128,13 @@ class DownloadManager:
                 return None
             reserved=self.db.conn.execute("""SELECT COALESCE(SUM(d.reserved_bytes),0) FROM download_state d
                 JOIN jobs j ON j.id=d.job_id WHERE j.state='active'""").fetchone()[0]
-            available=self.free_bytes()-self.reserve-reserved
+            # Hold capacity for not-yet-active members of admitted groups,
+            # including held members; do not silently abandon an incomplete group.
+            group_reserved=self.db.conn.execute("""SELECT COALESCE(SUM(f.size_bytes),0)
+                FROM volume_plan_members m JOIN volume_plan v USING(chat_id,group_name)
+                JOIN jobs j ON j.id=m.job_id JOIN source_files f ON f.chat_id=j.chat_id AND f.message_id=j.message_id
+                WHERE v.admitted=1 AND j.state IN ('queued','held')""").fetchone()[0]
+            available=self.free_bytes()-self.reserve-reserved-group_reserved
             rows=self.db.conn.execute("""SELECT j.*,f.name,f.kind,f.size_bytes
                 FROM jobs j JOIN source_files f USING(chat_id,message_id) JOIN sources s USING(chat_id)
                 LEFT JOIN download_state d ON d.job_id=j.id
@@ -138,9 +144,18 @@ class DownloadManager:
                 if row["size_bytes"]>MAX_GROUP:
                     self.db.conn.execute("UPDATE jobs SET state='held' WHERE id=?",(row["id"],))
                     continue
-                if row["kind"]=="volume" and not self._valid_volume_plan(row):
-                    continue
-                if row["size_bytes"]>available:
+                if row["kind"]=="volume":
+                    if not self._valid_volume_plan(row):
+                        continue
+                    group=self.db.conn.execute("""SELECT v.* FROM volume_plan_members m
+                        JOIN volume_plan v USING(chat_id,group_name) WHERE m.job_id=?""",(row["id"],)).fetchone()
+                    if not group["admitted"]:
+                        if group["total_bytes"]>available:
+                            continue
+                        self.db.conn.execute("UPDATE volume_plan SET admitted=1 WHERE chat_id=? AND group_name=?",(group["chat_id"],group["group_name"]))
+                    elif available<0:
+                        continue
+                elif row["size_bytes"]>available:
                     continue
                 # Reserve full file size conservatively even if a partial exists.
                 token=uuid.uuid4().hex
@@ -201,7 +216,7 @@ class DownloadManager:
         try:
             remote=await self.adapter.inspect(job["chat_id"],job["message_id"])
             if (remote is None or remote.name!=job["name"] or remote.size_bytes!=job["size_bytes"]
-                or not isinstance(remote.document_id,int) or remote.document_id<=0):
+                or not isinstance(remote.document_id,int) or not -(2**63)<=remote.document_id<2**63 or remote.document_id==0):
                 raise DownloadHeld("Remote document missing or changed")
             state=self.db.conn.execute("SELECT * FROM download_state WHERE job_id=?",(job["id"],)).fetchone()
             if state["document_id"] is not None and state["document_id"]!=remote.document_id:
