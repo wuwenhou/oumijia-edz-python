@@ -120,6 +120,8 @@ class DownloadManager:
 
     def claim(self):
         with self.db.tx():
+            if self.db.conn.execute("SELECT paused FROM runtime_control WHERE id=1").fetchone()[0]:
+                return None
             now=self.clock()
             cooldown=self.db.conn.execute("SELECT value FROM scanner_control WHERE key='flood_until'").fetchone()
             if cooldown and cooldown[0]>now:
