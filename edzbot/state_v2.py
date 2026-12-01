@@ -55,6 +55,14 @@ MIGRATIONS = (
         """CREATE TABLE publish_attempts(token TEXT PRIMARY KEY REFERENCES publish(token), slot INTEGER NOT NULL REFERENCES publisher_accounts(slot), stage TEXT NOT NULL CHECK(stage IN ('preparing','sending','ambiguous','held','posted')), candidate_message_id INTEGER CHECK(candidate_message_id>0), reason TEXT, started_at REAL NOT NULL)""",
         "CREATE UNIQUE INDEX publish_active_slot ON publish_attempts(slot) WHERE stage IN ('preparing','sending')",
     ),
+    (
+        """CREATE TABLE upload_proofs(destination_id INTEGER NOT NULL, message_id INTEGER NOT NULL, part_key TEXT NOT NULL, sha256 TEXT NOT NULL, size_bytes INTEGER NOT NULL CHECK(size_bytes>0), PRIMARY KEY(destination_id,message_id,part_key), FOREIGN KEY(destination_id,message_id,part_key) REFERENCES receipts(destination_id,message_id,part_key))""",
+        """CREATE TABLE cleanup_journal(path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, size_bytes INTEGER NOT NULL CHECK(size_bytes>0), device INTEGER NOT NULL, inode INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','cleaned','held')), reason TEXT, updated_at REAL NOT NULL)""",
+        """CREATE TABLE runtime_control(id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1)))""",
+        "INSERT INTO runtime_control(id) VALUES(1)",
+        """CREATE TABLE worker_heartbeats(worker TEXT PRIMARY KEY, state TEXT NOT NULL, last_seen REAL NOT NULL)""",
+        """CREATE TABLE incidents(id INTEGER PRIMARY KEY, worker TEXT NOT NULL, reason TEXT NOT NULL, created_at REAL NOT NULL, resolved INTEGER NOT NULL DEFAULT 0 CHECK(resolved IN (0,1)))""",
+    ),
 )
 
 
