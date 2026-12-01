@@ -9,6 +9,8 @@ import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 from defusedxml import ElementTree as ET
+from defusedxml.common import DefusedXmlException
+from xml.etree.ElementTree import ParseError
 
 from .archive import list_members, read_member
 from .state_v2 import StateError, StateV2
@@ -21,7 +23,10 @@ def verified_manifest_keys(path: Path, sevenzip: str = "7z") -> tuple[str, ...]:
     entries = [m for m in listing.members if m.path.casefold() == "manifest.xml"]
     if len(entries) != 1:
         raise ValueError("Missing or ambiguous manifest")
-    root = ET.fromstring(read_member(path, sevenzip, entries[0], max_bytes=32*1024**2))
+    try:
+        root = ET.fromstring(read_member(path, sevenzip, entries[0], max_bytes=32*1024**2))
+    except (ParseError, DefusedXmlException) as exc:
+        raise ValueError("Invalid or unsafe manifest XML") from exc
     local = lambda tag: tag.rsplit("}", 1)[-1].lower()
     if local(root.tag) != "manifest":
         raise ValueError("Invalid manifest root")
