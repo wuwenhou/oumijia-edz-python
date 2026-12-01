@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+from .limits_v2 import MAX_GROUP
 import time
 import uuid
 from contextlib import contextmanager
@@ -142,7 +143,7 @@ class StateV2:
                 if old is not None and tuple(old) != (name, kind, size):
                     raise StateError('Source metadata changed; review required')
                 self.conn.execute('INSERT OR IGNORE INTO source_files VALUES(?,?,?,?,?)', (chat_id, mid, name, kind, size))
-                self.conn.execute("INSERT OR IGNORE INTO jobs(chat_id,message_id,stage,state) VALUES(?,?,'download',?)", (chat_id,mid,'held' if size > 60*1024**3 else 'queued'))
+                self.conn.execute("INSERT OR IGNORE INTO jobs(chat_id,message_id,stage,state) VALUES(?,?,'download',?)", (chat_id,mid,'held' if size > MAX_GROUP else 'queued'))
             self.conn.execute('UPDATE sources SET checkpoint=? WHERE chat_id=?', (checkpoint,chat_id))
 
     def queue_process(self, chat_id: int, message_id: int):
