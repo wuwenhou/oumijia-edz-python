@@ -54,9 +54,10 @@ class InventoryResult:
 
 
 class DestinationInventory:
-    def __init__(self, db: StateV2, client, verifier):
+    def __init__(self, db: StateV2, client, verifier, *, on_progress=None):
         self.db, self.client, self.verifier = db, client, verifier
         self.lock = asyncio.Lock()
+        self.on_progress = on_progress
 
     def _progress(self, chat):
         with self.db.tx():
@@ -136,6 +137,7 @@ class DestinationInventory:
                 with self.db.tx():
                     self.db.conn.execute("UPDATE inventory_progress SET snapshot=? WHERE chat_id=?",(snapshot,chat))
             if not progress["exhausted"]:
+                scanned=0
                 async for msg in self.client.iter_messages(chat,min_id=cursor,max_id=snapshot+1,reverse=True):
                     mid = msg.id
                     if not isinstance(mid,int) or not cursor < mid <= snapshot:
@@ -143,6 +145,9 @@ class DestinationInventory:
                     keys,error = await self._verify(msg)
                     self._commit(chat,mid,keys,error,advance=True)
                     cursor = mid
+                    scanned+=1
+                    if self.on_progress is not None and scanned%100==0:
+                        self.on_progress(cursor,snapshot)
                 with self.db.tx():
                     self.db.conn.execute("UPDATE inventory_progress SET cursor=?,exhausted=1 WHERE chat_id=?",(snapshot,chat))
             # Detect new posts during scan; keep gate closed until caught up.
