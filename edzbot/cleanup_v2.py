@@ -122,6 +122,9 @@ class Cleanup:
             raise CleanupHeld("Untracked file")
         if path.is_relative_to(self.incoming) and not downloads:
             raise CleanupHeld("Incoming file lacks download record")
+        for r in [*out,*downloads]:
+            if self.db.conn.execute("SELECT 1 FROM update_requests WHERE chat_id=? AND message_id=? AND state<>'posted'",(r["chat_id"],r["message_id"])).fetchone():
+                raise CleanupHeld("Manual update still pending")
         if any(not self._receipt(r["part_key"]) for r in out):
             raise CleanupHeld("Unconfirmed Part")
         if any(not self._download_eligible(r) for r in downloads):
