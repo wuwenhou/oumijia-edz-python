@@ -52,3 +52,37 @@ def test_unprivileged_admin():
     f.admin=False
     with pytest.raises(PreflightError):
         probe(f)
+
+
+def test_missing_configuration_reports_names_not_values():
+    from edzbot.bot_preflight_v2 import configuration
+    with pytest.raises(PreflightError,match="Missing configuration:"):
+        configuration({})
+
+
+def test_invalid_configuration_does_not_expose_token():
+    from edzbot.bot_preflight_v2 import configuration
+    env={"PUBLISHER1_BOT_TOKEN":"private-invalid-value","PUBLISHER2_BOT_TOKEN":"2:abc",
+         "EDZ_NOTIFY_BOT_TOKEN":"3:xyz","DEST_CHAT":"-100123","EDZ_INBOX_CHAT":"-100456",
+         "EDZ_INBOX_USER_IDS":"99"}
+    with pytest.raises(PreflightError,match="Invalid token format: PUBLISHER1_BOT_TOKEN") as e:
+        configuration(env)
+    assert "private-invalid-value" not in str(e.value)
+
+
+def test_diagnostic_identifies_publisher():
+    f=Fake()
+    f.post=False
+    with pytest.raises(PreflightError,match="publisher1: missing channel posting permission"):
+        probe(f)
+
+
+def test_http_error_does_not_expose_token_url(monkeypatch):
+    from urllib.error import HTTPError
+    from edzbot.bot_preflight_v2 import api
+    def fail(req,**kw):
+        raise HTTPError(req.full_url,401,"Unauthorized",{},None)
+    monkeypatch.setattr("urllib.request.urlopen",fail)
+    with pytest.raises(PreflightError,match="HTTP 401") as e:
+        api("123:secret-value","getMe")
+    assert "secret-value" not in str(e.value)
