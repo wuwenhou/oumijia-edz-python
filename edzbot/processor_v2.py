@@ -222,14 +222,17 @@ class Processor:
         _fsync_dir(p.parent)
         return p,sha256_file(p)
 
-    def _register(self,job,member,key,path,sha):
+    def _register(self,job,member,key,path,sha,generated):
         with self.db.tx():
             self._assert_claim(job)
             self.db._part(key)
             self.db.conn.execute("""INSERT OR IGNORE INTO outputs(part_key,chat_id,message_id,path,sha256)
                 VALUES(?,?,?,?,?)""",(key,job["chat_id"],job["message_id"],str(path),sha))
-            out=self.db.conn.execute("SELECT id FROM outputs WHERE chat_id=? AND message_id=? AND part_key=?",
+            out=self.db.conn.execute("SELECT id,path,sha256 FROM outputs WHERE chat_id=? AND message_id=? AND part_key=?",
                                      (job["chat_id"],job["message_id"],key)).fetchone()
+            if out["path"]==str(path) and out["sha256"]==sha:
+                self.db.conn.execute("INSERT OR IGNORE INTO output_validation(output_id,sha256,generated) VALUES(?,?,?)",
+                                     (out["id"],sha,int(generated)))
             self.db.conn.execute("INSERT OR IGNORE INTO member_parts VALUES(?,?,?,?)",
                                  (job["id"],member["ordinal"],key,out["id"]))
 
@@ -264,7 +267,7 @@ class Processor:
             if validate_keys(self.backend.keys(output))!=(key,):
                 raise ProcessingHeld("Split output Part mismatch")
             path,sha=self._durable_output(output,root)
-            self._register(job,member,key,path,sha)
+            self._register(job,member,key,path,sha,len(keys)>1)
         with self.db.tx():
             self._assert_claim(job)
             self.db.conn.execute("UPDATE process_members SET state='done',reason=NULL WHERE job_id=? AND ordinal=?",(job["id"],member["ordinal"]))
