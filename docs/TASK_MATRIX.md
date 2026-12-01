@@ -10,4 +10,4 @@
 | 7 | Durable receipts, safe unlink, crash fault injection | server regression 185 passed; runtime wiring pending |
 | 8 | Authorized Telegram control, manual links, explicit UPDATE FILE | offline dispatcher and update publisher; 13 tests written; server regression and transport pending |
 | 9 | Full Python 3.12 image tests and deployment gate | pending |
-Do not install backup scheduler or deploy live until approved.
+User update: monthly GitHub source-only backup plus manual /backup approved; install host timer after credentials, permissions and acceptance checks. No automatic runtime data or SQLite backup. 72-hour completed splitter scratch retention added. Production activation still gated.
