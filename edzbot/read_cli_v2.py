@@ -14,6 +14,9 @@ from .state_v2 import StateV2, StateError
 from .supervisor_v2 import InstanceLock
 from .source_scanner import SourceScanner
 from .telegram_read_v2 import ReadTransport
+from .destination_inventory import DestinationInventory
+from .inventory_verifier_v2 import InventoryVerifier
+import time
 
 
 def configuration():
@@ -35,7 +38,7 @@ def chats():
     return sources,dest
 
 
-async def run(command,data,api_id,api_hash):
+async def run(command,data,api_id,api_hash,message_id=None):
     # A separate session, not the old v16.3.2 session.
     session=data/"reader-v2"
     if session.with_suffix(".session").is_symlink():
@@ -53,6 +56,16 @@ async def run(command,data,api_id,api_hash):
             print(json.dumps({"reader_user_id":me.id,"login":"ok"}))
             return
         sources,dest=chats()
+        if command in ("inventory","retry-inventory") and os.environ.get("EDZ_DESTINATION_FROZEN")!="true":
+            raise StateError("Inventory requires explicit destination writer freeze")
+        if command!="probe" and (data/"state-v2.sqlite3").exists():
+            cooldown_db=StateV2(data/"state-v2.sqlite3")
+            try:
+                row=cooldown_db.conn.execute("SELECT value FROM scanner_control WHERE key='flood_until'").fetchone()
+                if row and row[0]>time.time():
+                    raise StateError("Telegram cooldown active")
+            finally:
+                cooldown_db.close()
         await asyncio.wait_for(client.connect(),90)
         transport=ReadTransport(client,(*sources,dest))
         account=await transport.check_account(int(os.environ.get("READER_USER_ID","0")))
@@ -76,6 +89,35 @@ async def run(command,data,api_id,api_hash):
                 db.conn.execute("UPDATE runtime_control SET paused=1 WHERE id=1")
                 db.conn.execute("UPDATE publish_policy SET enabled=0 WHERE id=1")
             db.bind_destination(dest)
+            if command in ("inventory","retry-inventory"):
+                verifier=InventoryVerifier(transport,dest,data/"inventory-scratch")
+                inventory=DestinationInventory(db,transport,verifier)
+                if command=="retry-inventory":
+                    result=await inventory.retry_unresolved(dest,message_id)
+                    print(json.dumps({"message_id":message_id,"verified":result}))
+                    return
+                current=db.conn.execute("SELECT complete,highwater FROM destination WHERE chat_id=?",(dest,)).fetchone()
+                if current["complete"]:
+                    latest=await transport.get_messages(dest,limit=1)
+                    high=latest[0].id if latest else 0
+                    if high!=current["highwater"]:
+                        with db.tx():
+                            db.conn.execute("UPDATE destination SET complete=0 WHERE chat_id=?",(dest,))
+                        raise StateError("Destination changed after completed inventory; operator review required")
+                    print(json.dumps({"inventory_complete":True,"highwater":high,"publish_enabled":False}))
+                    return
+                try:
+                    result=await inventory.scan(dest)
+                except Exception as exc:
+                    seconds=getattr(exc,"seconds",None)
+                    if type(exc).__name__ in ("FloodWaitError","FloodWait","FloodPremiumWaitError") and isinstance(seconds,(int,float)):
+                        with db.tx():
+                            db.conn.execute("""INSERT INTO scanner_control VALUES('flood_until',?)
+                                ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)""",(time.time()+max(1,seconds),))
+                    raise
+                print(json.dumps({"cursor":result.cursor,"unresolved":result.unresolved,
+                                  "inventory_complete":result.complete,"publish_enabled":False}),flush=True)
+                return
             scanner=SourceScanner(db,transport)
             for peer in sources:
                 db.add_source(peer)
@@ -92,14 +134,18 @@ async def run(command,data,api_id,api_hash):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command",choices=("login","probe","catalog"))
+    parser.add_argument("command",choices=("login","probe","catalog","inventory","retry-inventory"))
+    parser.add_argument("--message-id",type=int)
+
     args=parser.parse_args()
+    if (args.command=="retry-inventory") != (args.message_id is not None) or (args.message_id is not None and args.message_id<=0):
+        parser.error("--message-id is required only for retry-inventory")
     os.umask(0o077)
     try:
         data,api_id,api_hash=configuration()
         # Same lock inode as legacy run, plus the v2 supervisor lock.
         with InstanceLock(data/"edzbot.lock"), InstanceLock(data/"runtime.lock"):
-            asyncio.run(run(args.command,data,api_id,api_hash))
+            asyncio.run(run(args.command,data,api_id,api_hash,args.message_id))
     except (Exception,KeyboardInterrupt) as exc:
         # Do not leak credentials, phone numbers or Telegram exception payloads.
         print("READ_ONLY_STOPPED: "+type(exc).__name__,file=sys.stderr)
