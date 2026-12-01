@@ -17,6 +17,7 @@ from .destination_inventory import verified_manifest_keys
 from .download_manager import VOLUME, MAX_GROUP, _fsync_dir
 from .publisher_v2 import _inventory_ready
 from .state_v2 import StateError, StateV2
+from .scratch_cleanup import ScratchCleaner
 
 
 class CleanupHeld(StateError):
@@ -32,6 +33,7 @@ class Cleanup:
         if self.incoming==self.work or self.incoming.is_relative_to(self.work) or self.work.is_relative_to(self.incoming):
             raise ValueError("Cleanup roots must be separate")
         self.enabled,self.reader,self.clock=enabled,manifest_reader,clock
+        self.last_scratch_result={}
 
     def _path(self, path):
         p=Path(path)
@@ -225,4 +227,5 @@ class Cleanup:
             except (OSError,ValueError,StateError):
                 # Report blocked, but never delete or invent completion.
                 continue
+        self.last_scratch_result=ScratchCleaner(self.db,self.work,enabled=self.enabled,clock=self.clock).sweep(limit)
         return results
