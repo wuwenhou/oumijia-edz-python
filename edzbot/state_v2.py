@@ -1,0 +1,218 @@
+"""Phase 1 durable state foundation. No Telegram or legacy worker side effects."""
+from __future__ import annotations
+
+import sqlite3
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+MIGRATIONS = (
+    (
+        "CREATE TABLE sources(chat_id INTEGER PRIMARY KEY CHECK(chat_id<0), enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)), checkpoint INTEGER NOT NULL DEFAULT 0 CHECK(checkpoint>=0))",
+        """CREATE TABLE source_files(chat_id INTEGER NOT NULL REFERENCES sources(chat_id), message_id INTEGER NOT NULL CHECK(message_id>0), name TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('edz','7z','volume')), size_bytes INTEGER NOT NULL CHECK(size_bytes>0), PRIMARY KEY(chat_id,message_id))""",
+        """CREATE TABLE jobs(id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, stage TEXT NOT NULL CHECK(stage IN ('download','process')), state TEXT NOT NULL DEFAULT 'queued' CHECK(state IN ('queued','active','done','held')), token TEXT, path TEXT, UNIQUE(chat_id,message_id,stage), FOREIGN KEY(chat_id,message_id) REFERENCES source_files(chat_id,message_id), CHECK((state='active')=(token IS NOT NULL)))""",
+        "CREATE INDEX jobs_queue ON jobs(stage,state,id)",
+        """CREATE TABLE destination(chat_id INTEGER PRIMARY KEY, complete INTEGER NOT NULL DEFAULT 0 CHECK(complete IN (0,1)), highwater INTEGER NOT NULL DEFAULT 0 CHECK(highwater>=0), CHECK(chat_id<0))""",
+        """CREATE TABLE parts(part_key TEXT PRIMARY KEY CHECK(length(part_key)>0))""",
+        """CREATE TABLE outputs(id INTEGER PRIMARY KEY, part_key TEXT NOT NULL REFERENCES parts(part_key), chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL CHECK(length(sha256)=64), UNIQUE(chat_id,message_id,part_key), FOREIGN KEY(chat_id,message_id) REFERENCES source_files(chat_id,message_id))""",
+        """CREATE TABLE publish(part_key TEXT PRIMARY KEY REFERENCES parts(part_key), destination_id INTEGER NOT NULL REFERENCES destination(chat_id), output_id INTEGER NOT NULL REFERENCES outputs(id), state TEXT NOT NULL CHECK(state IN ('claimed','ambiguous','posted')), token TEXT NOT NULL UNIQUE, updated_at REAL NOT NULL)""",
+        """CREATE TABLE receipts(destination_id INTEGER NOT NULL REFERENCES destination(chat_id), message_id INTEGER NOT NULL CHECK(message_id>0), part_key TEXT NOT NULL REFERENCES parts(part_key), origin TEXT NOT NULL CHECK(origin IN ('inventory','upload')), PRIMARY KEY(destination_id,message_id,part_key))""",
+        "CREATE INDEX receipts_part ON receipts(destination_id,part_key)",
+    ),
+    (
+        """CREATE TABLE inventory_unresolved(destination_id INTEGER NOT NULL REFERENCES destination(chat_id), message_id INTEGER NOT NULL CHECK(message_id>0), reason TEXT NOT NULL, PRIMARY KEY(destination_id,message_id))""",
+        "CREATE INDEX outputs_part ON outputs(part_key,id)",
+        "UPDATE destination SET complete=0",
+    ),
+)
+
+
+class StateError(RuntimeError):
+    pass
+
+
+class StateV2:
+    """One connection per worker. New dedicated DB; legacy data is never rewritten."""
+
+    def __init__(self, path: Path):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(path, isolation_level=None, timeout=5)
+        self.conn.row_factory = sqlite3.Row
+        try:
+            self.conn.execute('PRAGMA busy_timeout=5000')
+            self.conn.execute('PRAGMA foreign_keys=ON')
+            self.conn.execute('PRAGMA synchronous=FULL')
+            with self.tx():
+                version = self.conn.execute('PRAGMA user_version').fetchone()[0]
+                tables = self.conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
+                if version > len(MIGRATIONS) or (version == 0 and tables):
+                    raise StateError('Unknown or legacy database; use a new state-v2.sqlite3')
+                for i in range(version, len(MIGRATIONS)):
+                    for sql in MIGRATIONS[i]:
+                        self.conn.execute(sql)
+                    self.conn.execute(f'PRAGMA user_version={i+1}')
+            if self.conn.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
+                raise StateError('WAL unavailable')
+        except BaseException:
+            self.conn.close()
+            raise
+
+    @contextmanager
+    def tx(self):
+        self.conn.execute('BEGIN IMMEDIATE')
+        try:
+            yield
+            self.conn.execute('COMMIT')
+        except BaseException:
+            if self.conn.in_transaction:
+                self.conn.execute('ROLLBACK')
+            raise
+
+    def close(self):
+        self.conn.close()
+
+    def add_source(self, chat_id: int):
+        with self.tx():
+            if chat_id >= 0 or self.conn.execute('SELECT 1 FROM destination WHERE chat_id=?',(chat_id,)).fetchone():
+                raise StateError('Invalid source or source equals destination')
+            self.conn.execute('INSERT OR IGNORE INTO sources(chat_id) VALUES(?)', (chat_id,))
+
+    def scan_batch(self, chat_id: int, files: list[tuple], checkpoint: int):
+        """Commit complete scan page and cursor together; caller owns scan ordering."""
+        with self.tx():
+            source = self.conn.execute('SELECT * FROM sources WHERE chat_id=? AND enabled=1', (chat_id,)).fetchone()
+            if source is None or checkpoint < source['checkpoint']:
+                raise StateError('Source disabled, unknown, or checkpoint regression')
+            for mid, name, kind, size in files:
+                if not name or mid <= 0 or size <= 0 or kind not in ('edz','7z','volume'):
+                    raise StateError('Invalid file metadata')
+                if mid > checkpoint:
+                    raise StateError('Message exceeds checkpoint')
+                old = self.conn.execute('SELECT name,kind,size_bytes FROM source_files WHERE chat_id=? AND message_id=?', (chat_id, mid)).fetchone()
+                if old is not None and tuple(old) != (name, kind, size):
+                    raise StateError('Source metadata changed; review required')
+                self.conn.execute('INSERT OR IGNORE INTO source_files VALUES(?,?,?,?,?)', (chat_id, mid, name, kind, size))
+                self.conn.execute("INSERT OR IGNORE INTO jobs(chat_id,message_id,stage,state) VALUES(?,?,'download',?)", (chat_id,mid,'held' if size > 60*1024**3 else 'queued'))
+            self.conn.execute('UPDATE sources SET checkpoint=? WHERE chat_id=?', (checkpoint,chat_id))
+
+    def queue_process(self, chat_id: int, message_id: int):
+        """Only standalone files here; multipart completeness is a later module."""
+        with self.tx():
+            row = self.conn.execute("SELECT f.kind FROM source_files f JOIN jobs j USING(chat_id,message_id) WHERE f.chat_id=? AND f.message_id=? AND j.stage='download' AND j.state='done'", (chat_id,message_id)).fetchone()
+            if row is None or row['kind']=='volume':
+                raise StateError('Download not done or multipart requires group validation')
+            self.conn.execute("INSERT OR IGNORE INTO jobs(chat_id,message_id,stage) VALUES(?,?,'process')", (chat_id,message_id))
+
+    def claim_job(self, stage: str):
+        if stage not in ('download','process'):
+            raise ValueError('Invalid stage')
+        with self.tx():
+            if stage=='download' and self.conn.execute("SELECT count(*) FROM jobs WHERE stage='download' AND state='active'").fetchone()[0]>=3:
+                return None
+            row = self.conn.execute("SELECT j.*,f.size_bytes,f.name,f.kind FROM jobs j JOIN source_files f USING(chat_id,message_id) JOIN sources s USING(chat_id) WHERE j.stage=? AND j.state='queued' AND s.enabled=1 ORDER BY f.size_bytes,j.id LIMIT 1", (stage,)).fetchone()
+            if row is None:
+                return None
+            token = uuid.uuid4().hex
+            self.conn.execute("UPDATE jobs SET state='active',token=? WHERE id=?", (token,row['id']))
+            return dict(row, state='active', token=token)
+
+    def finish_job(self, job_id: int, token: str, path: str):
+        if not path:
+            raise ValueError('Missing verified path')
+        with self.tx():
+            if self.conn.execute("UPDATE jobs SET state='done',token=NULL,path=? WHERE id=? AND token=? AND state='active' AND stage='download'", (path,job_id,token)).rowcount!=1:
+                raise StateError('Stale job claim')
+
+    def bind_destination(self, chat_id: int):
+        with self.tx():
+            if chat_id >= 0 or self.conn.execute('SELECT 1 FROM sources WHERE chat_id=?',(chat_id,)).fetchone():
+                raise StateError('Invalid destination or destination equals source')
+            row = self.conn.execute('SELECT chat_id FROM destination').fetchone()
+            if row is not None and row[0]!=chat_id:
+                raise StateError('Destination change requires explicit migration')
+            self.conn.execute('INSERT OR IGNORE INTO destination(chat_id) VALUES(?)', (chat_id,))
+
+    def inventory_record(self, destination_id: int, message_id: int, part_keys: list[str], *, unresolved: str | None=None):
+        """Only verified manifest keys; filenames are not evidence."""
+        with self.tx():
+            if self.conn.execute('SELECT 1 FROM destination WHERE chat_id=? AND complete=0',(destination_id,)).fetchone() is None:
+                raise StateError('Inventory not open')
+            if unresolved or not part_keys:
+                self.conn.execute('INSERT OR REPLACE INTO inventory_unresolved VALUES(?,?,?)', (destination_id,message_id,unresolved or 'No verified part'))
+                return
+            for part in set(part_keys):
+                self._part(part)
+                self.conn.execute("INSERT OR IGNORE INTO receipts VALUES(?,?,?,'inventory')",(destination_id,message_id,part))
+            self.conn.execute('DELETE FROM inventory_unresolved WHERE destination_id=? AND message_id=?',(destination_id,message_id))
+
+    def complete_inventory(self, destination_id: int, highwater: int, *, full_scan_verified: bool=False):
+        """Caller must establish full coverage; Phase 3 scanner not yet implemented."""
+        with self.tx():
+            if not full_scan_verified or self.conn.execute('SELECT 1 FROM inventory_unresolved WHERE destination_id=?',(destination_id,)).fetchone():
+                raise StateError('Incomplete or unresolved inventory')
+            if self.conn.execute('SELECT 1 FROM receipts WHERE destination_id=? AND message_id>?',(destination_id,highwater)).fetchone():
+                raise StateError('Highwater below observed receipts')
+            if self.conn.execute('UPDATE destination SET complete=1,highwater=? WHERE chat_id=? AND complete=0',(highwater,destination_id)).rowcount!=1:
+                raise StateError('Destination not open')
+
+    def _part(self, key: str):
+        if not isinstance(key,str) or not key or key!=key.strip():
+            raise ValueError('Invalid manifest Part key')
+        self.conn.execute('INSERT OR IGNORE INTO parts VALUES(?)',(key,))
+
+    def finish_processing(self, job_id: int, token: str, outputs: list[tuple]):
+        """Atomically register verified outputs and mark process done. No I/O here."""
+        if not outputs:
+            raise ValueError('No verified outputs')
+        with self.tx():
+            job=self.conn.execute("SELECT * FROM jobs WHERE id=? AND token=? AND state='active' AND stage='process'",(job_id,token)).fetchone()
+            if job is None:
+                raise StateError('Stale processing claim')
+            seen=set()
+            for part_key,path,sha256 in outputs:
+                if part_key in seen or len(sha256)!=64 or any(c not in '0123456789abcdef' for c in sha256) or not path:
+                    raise ValueError('Duplicate Part or invalid artifact metadata')
+                seen.add(part_key)
+                self._part(part_key)
+                self.conn.execute('INSERT INTO outputs(part_key,chat_id,message_id,path,sha256) VALUES(?,?,?,?,?)',(part_key,job['chat_id'],job['message_id'],path,sha256))
+            self.conn.execute("UPDATE jobs SET state='done',token=NULL WHERE id=?",(job_id,))
+
+    def hold_job(self, job_id: int, token: str):
+        with self.tx():
+            if self.conn.execute("UPDATE jobs SET state='held',token=NULL WHERE id=? AND token=? AND state='active'",(job_id,token)).rowcount!=1:
+                raise StateError('Stale job claim')
+
+    def claim_publish(self, destination_id: int):
+        with self.tx():
+            if not self.conn.execute('SELECT 1 FROM destination WHERE chat_id=? AND complete=1',(destination_id,)).fetchone():
+                raise StateError('Destination inventory gate closed')
+            row=self.conn.execute('SELECT o.* FROM outputs o WHERE NOT EXISTS(SELECT 1 FROM publish p WHERE p.part_key=o.part_key) AND NOT EXISTS(SELECT 1 FROM receipts r WHERE r.destination_id=? AND r.part_key=o.part_key) ORDER BY o.id LIMIT 1',(destination_id,)).fetchone()
+            if row is None:
+                return None
+            token=uuid.uuid4().hex
+            self.conn.execute("INSERT INTO publish VALUES(?,?,?,'claimed',?,?)",(row['part_key'],destination_id,row['id'],token,time.time()))
+            return dict(row,token=token,destination_id=destination_id)
+
+    def confirm_publish(self, token: str, destination_id: int, message_id: int, verified_part: str):
+        """Caller supplies remotely verified receipt; can reconcile ambiguous claim."""
+        with self.tx():
+            row=self.conn.execute('SELECT * FROM publish WHERE token=? AND destination_id=? AND part_key=?',(token,destination_id,verified_part)).fetchone()
+            if row is None:
+                raise StateError('Receipt does not match claim')
+            other=self.conn.execute('SELECT 1 FROM receipts WHERE destination_id=? AND message_id=? AND part_key<>?',(destination_id,message_id,verified_part)).fetchone()
+            if other:
+                raise StateError('Remote message belongs to another Part')
+            if row['state']=='posted':
+                if not self.conn.execute('SELECT 1 FROM receipts WHERE destination_id=? AND message_id=? AND part_key=? AND origin=\'upload\'',(destination_id,message_id,verified_part)).fetchone():
+                    raise StateError('Conflicting receipt')
+                return
+            self.conn.execute("INSERT INTO receipts VALUES(?,?,?,'upload')",(destination_id,message_id,verified_part))
+            self.conn.execute("UPDATE publish SET state='posted',updated_at=? WHERE token=?",(time.time(),token))
+
+    def recover_exclusive(self):
+        """Only after all workers stopped. Do not replay uncertain sends."""
+        with self.tx():
+            self.conn.execute("UPDATE jobs SET state='queued',token=NULL WHERE state='active'")
+            self.conn.execute("UPDATE publish SET state='ambiguous',updated_at=? WHERE state='claimed'",(time.time(),))
