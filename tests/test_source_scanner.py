@@ -157,3 +157,13 @@ def test_out_of_order_fail_closed(db):
     client=OutOfOrder({-101:[Message(2,'b.edz')]})
     with pytest.raises(StateError): asyncio.run(SourceScanner(db,client).scan(-101))
     assert checkpoint(db)==0 and status(db)['initial_complete']==0
+
+
+def test_protected_message_does_not_block_eligible_files(db):
+    protected=Message(2,'protected.edz')
+    protected.noforwards=True
+    client=FakeTelegram({-101:[Message(1,'a.edz'),protected,Message(3,'b.edz')]})
+    result=asyncio.run(SourceScanner(db,client).scan(-101))
+    assert (result.scanned,result.files)==(3,2)
+    assert checkpoint(db)==3
+    assert [r[0] for r in db.conn.execute("SELECT name FROM source_files ORDER BY message_id")]==['a.edz','b.edz']

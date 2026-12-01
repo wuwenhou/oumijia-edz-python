@@ -6,12 +6,20 @@ accessible channels. No joining, sending, editing, deleting or forwarding.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 
 from telethon import utils
 
 from .download_manager import RemoteDocument, DownloadHeld
 from .source_scanner import SourceScanner
 from .state_v2 import StateError
+
+
+@dataclass(frozen=True)
+class SkippedProtectedMessage:
+    id: int
+    chat_id: int
+    noforwards: bool = True
 
 
 class ReadTransport:
@@ -38,19 +46,43 @@ class ReadTransport:
             raise StateError("Reader identity mismatch")
         return account.id
 
-    async def entity(self, chat):
+    async def _resolve(self, chat, *, refresh=False):
         if chat not in self.chats:
             raise StateError("Chat not allowed")
-        if chat not in self.entities:
+        if refresh or chat not in self.entities:
             e=await self._wait(self.client.get_entity(chat))
             if utils.get_peer_id(e)!=chat:
                 raise StateError("Resolved chat identity mismatch")
-            if getattr(e,"noforwards",False):
-                raise StateError("Protected channel is not eligible")
-            if getattr(e,"left",False) or getattr(e,"kicked",False):
-                raise StateError("Channel membership required")
             self.entities[chat]=e
-        return self.entities[chat]
+        e=self.entities[chat]
+        if getattr(e,"left",False) or getattr(e,"kicked",False):
+            raise StateError("Channel membership required")
+        return e
+
+    async def source_access(self, chat):
+        # Resolve membership and channel protection independently. This does
+        # not fetch history or document bytes from a protected channel.
+        e=await self._resolve(chat,refresh=True)
+        return not bool(getattr(e,"noforwards",False))
+
+    async def entity(self, chat, *, refresh=False):
+        e=await self._resolve(chat,refresh=refresh)
+        if getattr(e,"noforwards",False):
+            raise StateError("Protected channel is not eligible")
+        return e
+
+    @staticmethod
+    def _source_message(chat,msg):
+        if msg is None or getattr(msg,"chat_id",None)!=chat:
+            raise StateError("Message chat identity mismatch")
+        if getattr(msg,"noforwards",False):
+            return SkippedProtectedMessage(msg.id,chat)
+        return msg
+
+    async def source_latest(self,chat):
+        entity=await self.entity(chat,refresh=True)
+        rows=await self._wait(self.client.get_messages(entity,limit=1))
+        return [self._source_message(chat,m) for m in rows]
 
     @staticmethod
     def _message(chat,msg):
@@ -63,7 +95,7 @@ class ReadTransport:
         return msg
 
     async def get_messages(self,chat,*,limit=None,ids=None):
-        entity=await self.entity(chat)
+        entity=await self.entity(chat,refresh=ids is not None)
         if ids is not None:
             if type(ids) is not int or ids<=0 or limit is not None:
                 raise ValueError("Invalid message lookup")
@@ -77,10 +109,18 @@ class ReadTransport:
         rows=await self._wait(self.client.get_messages(entity,limit=1))
         return [self._message(chat,m) for m in rows]
 
+    async def iter_source_messages(self,chat,*,min_id,max_id,reverse):
+        async for msg in self._iter(chat,min_id=min_id,max_id=max_id,reverse=reverse,source=True):
+            yield msg
+
     async def iter_messages(self,chat,*,min_id,max_id,reverse):
+        async for msg in self._iter(chat,min_id=min_id,max_id=max_id,reverse=reverse,source=False):
+            yield msg
+
+    async def _iter(self,chat,*,min_id,max_id,reverse,source):
         if not reverse or not 0<=min_id<max_id:
             raise ValueError("Invalid scan bounds")
-        entity=await self.entity(chat)
+        entity=await self.entity(chat,refresh=True)
         iterator=self.client.iter_messages(entity,min_id=min_id,max_id=max_id,reverse=True).__aiter__()
         last=min_id
         while True:
@@ -88,7 +128,7 @@ class ReadTransport:
                 msg=await self._wait(anext(iterator))
             except StopAsyncIteration:
                 break
-            msg=self._message(chat,msg)
+            msg=self._source_message(chat,msg) if source else self._message(chat,msg)
             if msg is None or not last<msg.id<max_id:
                 raise StateError("History out of bounds or order")
             last=msg.id

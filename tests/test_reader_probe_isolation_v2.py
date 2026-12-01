@@ -12,6 +12,15 @@ class FakeRead:
         self.errors=errors or {}
         self.calls=[]
 
+    async def source_access(self, chat):
+        if isinstance(self.errors.get(chat),StateError) and str(self.errors[chat])=="Protected channel is not eligible":
+            self.calls.append(chat)
+            return False
+        return True
+
+    async def source_latest(self, chat):
+        return await self.get_messages(chat,limit=1)
+
     async def get_messages(self, chat, *, limit):
         assert limit == 1
         self.calls.append(chat)

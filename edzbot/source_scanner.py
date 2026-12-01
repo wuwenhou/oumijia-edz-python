@@ -69,6 +69,8 @@ class SourceScanner:
     @staticmethod
     def _file(message):
         # Read document metadata only: no message body, caption or raw_text.
+        if getattr(message, "noforwards", False):
+            return None
         doc = getattr(message, "document", None)
         if doc is None:
             return None
@@ -96,7 +98,8 @@ class SourceScanner:
             scanned = files = 0
             try:
                 if snapshot is None:
-                    newest = await self.client.get_messages(chat_id, limit=1)
+                    source_latest = getattr(self.client, "source_latest", None)
+                    newest = await source_latest(chat_id) if source_latest is not None else await self.client.get_messages(chat_id, limit=1)
                     snapshot = max(cursor, int(newest[0].id) if newest else 0)
                     with self.db.tx():
                         self.db.conn.execute("UPDATE source_scan_status SET snapshot_id=? WHERE chat_id=?", (snapshot,chat_id))
@@ -104,7 +107,8 @@ class SourceScanner:
                     raise StateError("Snapshot behind checkpoint")
                 batch = []
                 last = cursor
-                async for msg in self.client.iter_messages(chat_id, min_id=cursor, max_id=snapshot+1, reverse=True):
+                history = getattr(self.client, "iter_source_messages", self.client.iter_messages)
+                async for msg in history(chat_id, min_id=cursor, max_id=snapshot+1, reverse=True):
                     mid = msg.id
                     if not isinstance(mid,int) or not last < mid <= snapshot:
                         raise StateError("Source iterator out of order or outside snapshot")

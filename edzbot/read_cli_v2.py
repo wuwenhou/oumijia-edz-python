@@ -63,9 +63,19 @@ async def checked_probe(operation, *, slot, stage, chat=None):
 
 async def probe_peer(transport, peer, dest, *, slot):
     role="destination" if peer==dest else "source"
-    newest=await checked_probe(transport.get_messages(peer,limit=1),slot=slot,stage=role,chat=peer)
+    if role=="source":
+        eligible=await checked_probe(transport.source_access(peer),slot=slot,stage=role,chat=peer)
+        if not eligible:
+            print(json.dumps({"reader_slot":slot,"chat_id":peer,"role":role,
+                              "channel_access":"ok","read_access":"held",
+                              "download_eligibility":"held","reason":"PROTECTED_CHANNEL"}),flush=True)
+            return False
+        newest=await checked_probe(transport.source_latest(peer),slot=slot,stage=role,chat=peer)
+    else:
+        newest=await checked_probe(transport.get_messages(peer,limit=1),slot=slot,stage=role,chat=peer)
     print(json.dumps({"reader_slot":slot,"chat_id":peer,"role":role,
                       "latest_message_id":newest[0].id if newest else 0,"read_access":"ok"}),flush=True)
+    return True
 
 
 async def probe_peers(transport, sources, dest, *, slot):
@@ -77,7 +87,8 @@ async def probe_peers(transport, sources, dest, *, slot):
     held=[]
     for peer in sources:
         try:
-            await probe_peer(transport,peer,dest,slot=slot)
+            if not await probe_peer(transport,peer,dest,slot=slot):
+                held.append(peer)
         except StateError as exc:
             reason=diagnostic_reason(exc)
             if reason not in ("PROTECTED_CHANNEL","PROTECTED_MESSAGE","MEMBERSHIP_REQUIRED"):
@@ -169,7 +180,8 @@ async def run(command,data,api_id,api_hash,message_id=None,*,slot=1):
             return
         peers=(dest,) if command in ('inventory','retry-inventory') else (*sources,dest)
         for peer in peers:
-            await probe_peer(transport,peer,dest,slot=slot)
+            if not await probe_peer(transport,peer,dest,slot=slot):
+                raise StateError("Source permission probe incomplete")
         db=StateV2(data/"state-v2.sqlite3")
         try:
             with db.tx():

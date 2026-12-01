@@ -118,3 +118,39 @@ def test_truncated_download(pair):
         return [b async for b in t.chunks(CHAT,7,99,2)]
     with pytest.raises(OSError):
         asyncio.run(collect())
+
+
+def test_channel_access_separate_from_download_guard(pair):
+    c,t=pair
+    c.peer.noforwards=True
+    assert asyncio.run(t.source_access(CHAT)) is False
+    with pytest.raises(StateError,match="Protected channel"):
+        asyncio.run(t.source_latest(CHAT))
+    with pytest.raises(StateError,match="Protected channel"):
+        asyncio.run(t.inspect(CHAT,7))
+    assert c.offset is None
+
+
+def test_protected_message_is_redacted_only_for_source_scan(pair):
+    c,t=pair
+    c.msg.noforwards=True
+    latest=asyncio.run(t.source_latest(CHAT))[0]
+    assert latest.id==7 and latest.noforwards
+    assert not hasattr(latest,"document")
+    async def collect():
+        return [m async for m in t.iter_source_messages(CHAT,min_id=0,max_id=8,reverse=True)]
+    assert asyncio.run(collect())==[latest]
+    with pytest.raises(StateError,match="Protected message"):
+        asyncio.run(t.inspect(CHAT,7))
+    async def strict():
+        return [m async for m in t.iter_messages(CHAT,min_id=0,max_id=8,reverse=True)]
+    with pytest.raises(StateError,match="Protected message"):
+        asyncio.run(strict())
+
+
+def test_download_rechecks_channel_after_access(pair):
+    c,t=pair
+    assert asyncio.run(t.source_access(CHAT))
+    c.peer=NS(id=CHAT,noforwards=True,left=False)
+    with pytest.raises(StateError,match="Protected channel"):
+        asyncio.run(t.inspect(CHAT,7))
