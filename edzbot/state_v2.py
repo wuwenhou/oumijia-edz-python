@@ -25,6 +25,10 @@ MIGRATIONS = (
         "CREATE INDEX outputs_part ON outputs(part_key,id)",
         "UPDATE destination SET complete=0",
     ),
+    (
+        """CREATE TABLE source_scan_status(chat_id INTEGER PRIMARY KEY REFERENCES sources(chat_id), initial_complete INTEGER NOT NULL DEFAULT 0 CHECK(initial_complete IN (0,1)), snapshot_id INTEGER CHECK(snapshot_id>=0), last_success REAL, last_error TEXT)""",
+        """CREATE TABLE scanner_control(key TEXT PRIMARY KEY, value REAL NOT NULL)""",
+    ),
 )
 
 
