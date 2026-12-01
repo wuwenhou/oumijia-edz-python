@@ -23,10 +23,10 @@ class Remote:
 
     async def send(self,dest,path,token):
         self.calls+=1
+        mid=self.calls+100
         await asyncio.sleep(0)
         if self.fail_before:
             raise ConnectionError("offline")
-        mid=self.calls+100
         data=path.read_bytes()
         self.messages[mid]=RemoteReceipt(dest,mid,data.decode(),hashlib.sha256(data).hexdigest(),len(data))
         self.tokens[token]=mid
