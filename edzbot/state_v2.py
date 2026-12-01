@@ -38,6 +38,9 @@ MIGRATIONS = (
         """CREATE TABLE volume_plan(chat_id INTEGER NOT NULL REFERENCES sources(chat_id), group_name TEXT NOT NULL, member_count INTEGER NOT NULL CHECK(member_count>0), total_bytes INTEGER NOT NULL CHECK(total_bytes>0), PRIMARY KEY(chat_id,group_name))""",
         """CREATE TABLE volume_plan_members(job_id INTEGER PRIMARY KEY REFERENCES jobs(id), chat_id INTEGER NOT NULL, group_name TEXT NOT NULL, volume_index INTEGER NOT NULL CHECK(volume_index>0), FOREIGN KEY(chat_id,group_name) REFERENCES volume_plan(chat_id,group_name), UNIQUE(chat_id,group_name,volume_index))""",
     ),
+    (
+        "ALTER TABLE volume_plan ADD COLUMN admitted INTEGER NOT NULL DEFAULT 0 CHECK(admitted IN (0,1))",
+    ),
 )
 
 
