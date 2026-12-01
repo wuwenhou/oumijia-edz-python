@@ -17,6 +17,7 @@ from .archive import Member, list_members, extract_member, test_archive, sha256_
 from .destination_inventory import verified_manifest_keys, validate_keys
 from .download_manager import GIB, MAX_GROUP, RESERVE, VOLUME, _fsync_dir
 from .state_v2 import StateV2, StateError
+from .limits_v2 import PROCESS_HEADROOM
 
 
 class ProcessingHeld(StateError):
@@ -62,7 +63,7 @@ class ArchiveBackend:
 
 class Processor:
     def __init__(self, db: StateV2, incoming: Path, work: Path, *, backend=None,
-                 free_bytes=None, reserve_bytes=RESERVE, budget_bytes=8*GIB):
+                 free_bytes=None, reserve_bytes=RESERVE, budget_bytes=PROCESS_HEADROOM):
         self.db=db
         self.incoming=Path(incoming).resolve(strict=True)
         work=Path(work)
