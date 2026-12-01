@@ -19,15 +19,28 @@ from .inventory_verifier_v2 import InventoryVerifier
 import time
 
 
-def configuration():
+def configuration(slot=1):
+    if type(slot) is not int or slot not in (1,2):
+        raise ValueError("Reader slot must be 1 or 2")
     data=Path(os.environ.get("DATA_DIR","/data"))
     if not data.is_absolute() or data.is_symlink() or not data.is_dir():
         raise ValueError("Existing absolute data directory required")
-    api_id=int(os.environ.get("API_ID","0"))
-    api_hash=os.environ.get("API_HASH","").strip()
-    if api_id<=0 or not api_hash:
-        raise ValueError("Set API_ID and API_HASH on host")
+    raw=os.environ.get(f"API_ID_{slot}","").strip()
+    api_hash=os.environ.get(f"API_HASH_{slot}","").strip()
+    if not raw.isascii() or not raw.isdigit() or int(raw)<=0 or not api_hash:
+        raise ValueError(f"Set API_ID_{slot} and API_HASH_{slot} on host")
+    api_id=int(raw)
     return data,api_id,api_hash
+
+
+def session_path(data,slot):
+    if type(slot) is not int or slot not in (1,2):
+        raise ValueError("Reader slot must be 1 or 2")
+    # Preserve the existing first reader session; never reuse the legacy session.
+    path=data/("reader-v2" if slot==1 else "reader-v2-2")
+    if path.with_suffix(".session").is_symlink():
+        raise StateError("Unsafe session path")
+    return path
 
 
 def chats():
@@ -46,11 +59,8 @@ def record_flood(db,exc):
                 ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)""",(time.time()+max(1,seconds),))
 
 
-async def run(command,data,api_id,api_hash,message_id=None):
-    # A separate session, not the old v16.3.2 session.
-    session=data/"reader-v2"
-    if session.with_suffix(".session").is_symlink():
-        raise StateError("Unsafe session path")
+async def run(command,data,api_id,api_hash,message_id=None,*,slot=1):
+    session=session_path(data,slot)
     client=TelegramClient(str(session),api_id,api_hash,
                           request_retries=0,connection_retries=1,flood_sleep_threshold=0)
     try:
@@ -61,7 +71,7 @@ async def run(command,data,api_id,api_hash,message_id=None):
             me=await client.get_me()
             if me is None or getattr(me,"bot",False):
                 raise StateError("Reader must be a user account")
-            print(json.dumps({"reader_user_id":me.id,"login":"ok"}))
+            print(json.dumps({"reader_slot":slot,"reader_user_id":me.id,"login":"ok"}))
             return
         sources,dest=chats()
         if command in ("inventory","retry-inventory") and os.environ.get("EDZ_DESTINATION_FROZEN")!="true":
@@ -86,7 +96,7 @@ async def run(command,data,api_id,api_hash,message_id=None):
             print(json.dumps({"chat_id":peer,"role":"destination" if peer==dest else "source",
                               "latest_message_id":newest[0].id if newest else 0,"read_access":"ok"}),flush=True)
         if command=="probe":
-            print(json.dumps({"reader_user_id":account,"mode":"read-only","result":"ok"}))
+            print(json.dumps({"reader_slot":slot,"reader_user_id":account,"mode":"read-only","result":"ok"}))
             return
         db=StateV2(data/"state-v2.sqlite3")
         try:
@@ -146,16 +156,17 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command",choices=("login","probe","catalog","inventory","retry-inventory"))
     parser.add_argument("--message-id",type=int)
+    parser.add_argument("--reader",type=int,choices=(1,2),default=1)
 
     args=parser.parse_args()
     if (args.command=="retry-inventory") != (args.message_id is not None) or (args.message_id is not None and args.message_id<=0):
         parser.error("--message-id is required only for retry-inventory")
     os.umask(0o077)
     try:
-        data,api_id,api_hash=configuration()
+        data,api_id,api_hash=configuration(args.reader)
         # Same lock inode as legacy run, plus the v2 supervisor lock.
         with InstanceLock(data/"edzbot.lock"), InstanceLock(data/"runtime.lock"):
-            asyncio.run(run(args.command,data,api_id,api_hash,args.message_id))
+            asyncio.run(run(args.command,data,api_id,api_hash,args.message_id,slot=args.reader))
     except (Exception,KeyboardInterrupt) as exc:
         # Do not leak credentials, phone numbers or Telegram exception payloads.
         print("READ_ONLY_STOPPED: "+type(exc).__name__,file=sys.stderr)

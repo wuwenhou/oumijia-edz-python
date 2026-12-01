@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 test "$(id -u)" = 0 || { echo "Run with sudo on Ubuntu Host"; exit 1; }
 mode="${1:-live}"
-[[ "$mode" == live || "$mode" == --offline-only ]] || exit 2
+[[ "$mode" == live || "$mode" == --offline-only || "$mode" == --permissions-only ]] || exit 2
 repo=/home/oumijia/opencode/EDZ
 base=/opt/oumijia/edz
 envfile="$base/config/edz.env"
@@ -61,18 +61,28 @@ live=(docker run --rm --network bridge --read-only --tmpfs /tmp:rw,nosuid,nodev,
     -v "$data:/data")
 echo "===== 9D: TELEGRAM READ-ONLY PERMISSION CHECK ====="
 "${live[@]}" "$image" python -m edzbot.bot_preflight_v2
-"${live[@]}" -it "$image" python -m edzbot.read_cli_v2 login
-read -r -p "Confirm expected reader_user_id displayed above (your own account): " reader
-[[ "$reader" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid reader ID"; exit 1; }
-"${live[@]}" -e "READER_USER_ID=$reader" "$image" python -m edzbot.read_cli_v2 probe
-echo "9D_READER_AND_BOT_PERMISSION_PROBE=PASS; LIVE_SEND_CONTROL_NOT_TESTED"
+"${live[@]}" -it "$image" python -m edzbot.read_cli_v2 login --reader 1
+read -r -p "Confirm Reader 1 user ID displayed above: " reader
+[[ "$reader" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid Reader 1 ID"; exit 1; }
+"${live[@]}" -e "READER_USER_ID=$reader" "$image" python -m edzbot.read_cli_v2 probe --reader 1
+"${live[@]}" -it "$image" python -m edzbot.read_cli_v2 login --reader 2
+read -r -p "Confirm Reader 2 user ID displayed above: " reader2
+[[ "$reader2" =~ ^[1-9][0-9]*$ && "$reader2" != "$reader" ]] || { echo "Reader accounts must be distinct"; exit 1; }
+"${live[@]}" -e "READER_USER_ID=$reader2" "$image" python -m edzbot.read_cli_v2 probe --reader 2
+echo "9D_TWO_READER_AND_BOT_PERMISSION_PROBE=PASS; LIVE_SEND_CONTROL_NOT_TESTED"
+if [[ "$mode" == --permissions-only ]]; then
+    echo "Permissions checked; catalog and inventory not started; production still stopped"
+    exit 0
+fi
+read -r -p "Type BACKED_UP only after verifying an offline SQLite backup (or confirming no v2 DB exists): " backup_answer
+[[ "$backup_answer" == BACKED_UP ]] || { echo "Catalog not started"; exit 2; }
 echo "===== 9E: SOURCE METADATA CATALOG ====="
-"${live[@]}" -e "READER_USER_ID=$reader" "$image" python -m edzbot.read_cli_v2 catalog
+"${live[@]}" -e "READER_USER_ID=$reader" "$image" python -m edzbot.read_cli_v2 catalog --reader 1
 echo "===== 9E: DESTINATION MANIFEST INVENTORY ====="
 echo "Stop ALL other writers/edits/deletions on destination before continuing."
 read -r -p "Type FROZEN only if destination is actually frozen and redistribution is authorized: " answer
 [[ "$answer" == FROZEN ]] || { echo "Destination inventory not started"; exit 2; }
-"${live[@]}" -e "READER_USER_ID=$reader" -e EDZ_DESTINATION_FROZEN=true "$image" python -m edzbot.read_cli_v2 inventory
+"${live[@]}" -e "READER_USER_ID=$reader" -e EDZ_DESTINATION_FROZEN=true "$image" python -m edzbot.read_cli_v2 inventory --reader 1
 "${live[@]}" "$image" python -c '
 import os, sqlite3, json, sys
 c=sqlite3.connect("file:/data/state-v2.sqlite3?mode=ro",uri=True)
