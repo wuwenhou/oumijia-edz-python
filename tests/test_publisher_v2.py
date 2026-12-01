@@ -1,0 +1,224 @@
+import asyncio
+import hashlib
+from pathlib import Path
+
+import pytest
+
+from edzbot.publisher_v2 import (
+    Publisher, RemoteReceipt, bind_publisher, approve_generated, set_publish_enabled,
+)
+from edzbot.state_v2 import StateV2, StateError
+
+DEST=-2001
+
+
+class Remote:
+    def __init__(self):
+        self.messages={}
+        self.tokens={}
+        self.calls=0
+        self.fail_after=False
+        self.fail_before=False
+        self.bad_receipt=False
+
+    async def send(self,dest,path,token):
+        self.calls+=1
+        await asyncio.sleep(0)
+        if self.fail_before:
+            raise ConnectionError("offline")
+        mid=self.calls+100
+        data=path.read_bytes()
+        self.messages[mid]=RemoteReceipt(dest,mid,data.decode(),hashlib.sha256(data).hexdigest(),len(data))
+        self.tokens[token]=mid
+        if self.fail_after:
+            raise ConnectionError("ack lost")
+        return mid
+
+    async def verify(self,dest,mid):
+        r=self.messages[mid]
+        if self.bad_receipt:
+            return RemoteReceipt(dest,mid,"WRONG",r.sha256,r.size_bytes)
+        return r
+
+    async def find(self,dest,token):
+        return self.tokens.get(token)
+
+
+@pytest.fixture
+def system(tmp_path):
+    db=StateV2(tmp_path/"state.sqlite3")
+    db.add_source(-101)
+    db.bind_destination(DEST)
+    # Simulate a completed bounded destination inventory.
+    db.conn.execute("INSERT INTO inventory_progress(chat_id,cursor,snapshot,exhausted) VALUES(?,0,0,1)",(DEST,))
+    db.complete_inventory(DEST,0,full_scan_verified=True)
+    remote=Remote()
+    def publisher(slot,**kwargs):
+        return Publisher(db,remote,slot=slot,account_id=100+slot,destination_id=DEST,
+                         roots=[tmp_path],max_upload_bytes=100,
+                         manifest_reader=lambda p:(p.read_text(),),**kwargs)
+    a,b=publisher(1),publisher(2)
+    yield db,remote,a,b,tmp_path
+    db.close()
+
+
+def add(system,mid,key,generated=False):
+    db,_,_,_,root=system
+    data=key.encode()
+    path=root/f"{mid}.edz"
+    path.write_bytes(data)
+    db.scan_batch(-101,[(mid,path.name,"edz",len(data))],mid)
+    j=db.claim_job("download")
+    db.finish_job(j["id"],j["token"],str(path))
+    db.queue_process(-101,mid)
+    j=db.claim_job("process")
+    sha=hashlib.sha256(data).hexdigest()
+    db.finish_processing(j["id"],j["token"],[(key,str(path),sha)])
+    out=db.conn.execute(
+        "SELECT id FROM outputs WHERE chat_id=-101 AND message_id=? AND part_key=?",(mid,key)).fetchone()
+    db.conn.execute("INSERT INTO output_validation(output_id,sha256,generated) VALUES(?,?,?)",(out[0],sha,int(generated)))
+    return out[0],sha,path
+
+
+def enable(system):
+    set_publish_enabled(system[0],DEST,True)
+
+
+def test_disabled_and_inventory_gate(system):
+    db,_,a,_,_=system
+    add(system,1,"P1")
+    assert a.claim() is None
+    db.conn.execute("UPDATE inventory_progress SET exhausted=0")
+    with pytest.raises(StateError):
+        enable(system)
+    db.conn.execute("UPDATE inventory_progress SET exhausted=1")
+    enable(system)
+    assert a.claim()
+
+
+def test_two_accounts_and_one_slot_claim(system):
+    db,_,a,b,_=system
+    with pytest.raises(StateError):
+        bind_publisher(db,2,101)
+    add(system,1,"P1")
+    add(system,2,"P2")
+    enable(system)
+    first=a.claim()
+    assert a.claim() is None
+    second=b.claim()
+    assert first["part_key"]!=second["part_key"]
+
+
+def test_duplicate_part_only_one_send(system):
+    db,r,a,b,_=system
+    add(system,1,"P1")
+    add(system,2,"P1")
+    enable(system)
+    async def run():
+        return await asyncio.gather(a.run_once(),b.run_once())
+    assert sorted(str(x) for x in asyncio.run(run()))==["None","posted"]
+    assert r.calls==1
+    assert db.conn.execute("SELECT count(*) FROM receipts").fetchone()[0]==1
+
+
+def test_two_distinct_parts_posted(system):
+    db,r,a,b,_=system
+    add(system,1,"P1")
+    add(system,2,"P2")
+    enable(system)
+    async def run():
+        return await asyncio.gather(a.run_once(),b.run_once())
+    assert asyncio.run(run())==["posted","posted"]
+    assert r.calls==2
+    assert db.conn.execute("SELECT count(*) FROM publish WHERE state='posted'").fetchone()[0]==2
+
+
+def test_existing_part_excluded(system):
+    db,r,a,b,_=system
+    add(system,1,"P1")
+    db.conn.execute("INSERT INTO receipts VALUES(?,?,?,'inventory')",(DEST,50,"P1"))
+    enable(system)
+    assert a.claim() is None and b.claim() is None and r.calls==0
+
+
+def test_generated_requires_eplan_evidence(system):
+    db,r,a,_,_=system
+    oid,sha,_=add(system,1,"P1",generated=True)
+    enable(system)
+    assert a.claim() is None
+    with pytest.raises(StateError):
+        approve_generated(db,oid,"0"*64,"EPLAN report")
+    with pytest.raises(ValueError):
+        approve_generated(db,oid,sha,"")
+    approve_generated(db,oid,sha,"test evidence only")
+    assert asyncio.run(a.run_once())=="posted"
+
+
+def test_local_changed_held_before_send(system):
+    db,r,a,_,_=system
+    _,_,path=add(system,1,"P1")
+    path.write_text("P2")
+    enable(system)
+    assert asyncio.run(a.run_once())=="held"
+    assert r.calls==0 and a.claim() is None
+
+
+def test_ack_lost_then_positive_reconciliation(system):
+    db,r,a,b,_=system
+    add(system,1,"P1")
+    enable(system)
+    r.fail_after=True
+    claim=a.claim()
+    assert asyncio.run(a.execute(claim))=="ambiguous"
+    assert b.claim() is None
+    assert asyncio.run(a.reconcile(claim["token"]))=="posted"
+    assert r.calls==1
+
+
+def test_negative_search_never_retries(system):
+    db,r,a,b,_=system
+    add(system,1,"P1")
+    enable(system)
+    r.fail_before=True
+    claim=a.claim()
+    assert asyncio.run(a.execute(claim))=="ambiguous"
+    assert asyncio.run(a.reconcile(claim["token"]))=="ambiguous"
+    assert a.claim() is None and b.claim() is None and r.calls==1
+
+
+def test_wrong_remote_part_blocks_receipt(system):
+    db,r,a,_,_=system
+    add(system,1,"P1")
+    enable(system)
+    r.bad_receipt=True
+    claim=a.claim()
+    assert asyncio.run(a.execute(claim))=="ambiguous"
+    assert db.conn.execute("SELECT count(*) FROM receipts").fetchone()[0]==0
+    r.bad_receipt=False
+    assert asyncio.run(a.reconcile(claim["token"]))=="posted"
+    assert r.calls==1
+
+
+def test_exclusive_recovery_does_not_resend(system):
+    db,r,a,b,_=system
+    add(system,1,"P1")
+    enable(system)
+    claim=a.claim()
+    db.recover_exclusive()
+    assert asyncio.run(a.reconcile(claim["token"]))=="ambiguous"
+    assert a.claim() is None and b.claim() is None and r.calls==0
+
+
+def test_floodwait_persists_and_blocks_both(system):
+    db,r,a,b,_=system
+    add(system,1,"P1")
+    add(system,2,"P2")
+    enable(system)
+    class FloodWaitError(Exception):
+        seconds=120
+    async def fail(*args):
+        raise FloodWaitError()
+    r.send=fail
+    assert asyncio.run(a.run_once())=="ambiguous"
+    assert b.claim() is None
+    assert db.conn.execute("SELECT value FROM scanner_control WHERE key='flood_until'").fetchone()[0]>a.clock()
