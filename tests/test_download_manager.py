@@ -177,3 +177,27 @@ def test_floodwait_blocks_new_claims(db,tmp_path):
     assert asyncio.run(m.run_once()) is False
     assert m.claim() is None
     assert db.conn.execute("SELECT value FROM scanner_control WHERE key='flood_until'").fetchone()[0]>m.clock()
+
+
+def test_90_gib_boundary_and_dynamic_admission(db,tmp_path):
+    from edzbot.limits_v2 import MAX_GROUP, PROCESS_HEADROOM
+    assert MAX_GROUP==90*GIB
+    assert PROCESS_HEADROOM==8*GIB
+    catalog(db,[(1,"Siemens-a.7z","7z",90*GIB),(2,"Siemens-b.7z","7z",90*GIB),
+                (3,"other.7z","7z",91*GIB),(4,"Festo.7z","7z",87*GIB)])
+    m=manager(db,tmp_path,free=205*GIB)
+    assert m.claim()["message_id"]==1
+    assert m.claim()["message_id"]==4
+    assert m.claim() is None
+    assert db.conn.execute("SELECT state FROM jobs WHERE message_id=2").fetchone()[0]=="queued"
+    assert db.conn.execute("SELECT state FROM jobs WHERE message_id=3").fetchone()[0]=="held"
+
+
+def test_multipart_exactly_90_gib_can_be_admitted(db,tmp_path):
+    catalog(db,[(1,"a.7z.001","volume",45*GIB),(2,"a.7z.002","volume",45*GIB)])
+    db.conn.execute("INSERT INTO source_scan_status(chat_id,initial_complete) VALUES(-101,1)")
+    m=manager(db,tmp_path,free=118*GIB)
+    m.plan_volumes(-101,"a.7z",2)
+    assert m.claim()["message_id"]==1
+    assert m.claim()["message_id"]==2
+    assert m.claim() is None
