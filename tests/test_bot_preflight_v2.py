@@ -1,13 +1,13 @@
 import pytest
 from edzbot.bot_preflight_v2 import probe_bots, PreflightError
 
-TOKENS=["first","second","control"]
+TOKENS=["first","second","third","control"]
 DEST=-100123
 CONTROL=-100456
 
 class Fake:
     def __init__(self):
-        self.ids=dict(zip(TOKENS,[1,2,3]))
+        self.ids=dict(zip(TOKENS,[1,2,3,4]))
         self.post=True
         self.webhook=""
         self.admin=True
@@ -27,7 +27,7 @@ def probe(fake):
     return probe_bots(TOKENS,DEST,CONTROL,[99],call=fake)
 
 def test_all_three_bots():
-    assert [r["role"] for r in probe(Fake())]==["publisher1","publisher2","control"]
+    assert [r["role"] for r in probe(Fake())]==["publisher1","publisher2","publisher3","control"]
 
 def test_duplicate_account():
     f=Fake()
@@ -63,7 +63,7 @@ def test_missing_configuration_reports_names_not_values():
 def test_invalid_configuration_does_not_expose_token():
     from edzbot.bot_preflight_v2 import configuration
     env={"PUBLISHER1_BOT_TOKEN":"private-invalid-value","PUBLISHER2_BOT_TOKEN":"2:abc",
-         "EDZ_NOTIFY_BOT_TOKEN":"3:xyz","DEST_CHAT":"-100123","EDZ_INBOX_CHAT":"-100456",
+         "PUBLISHER3_BOT_TOKEN":"3:xyz","EDZ_NOTIFY_BOT_TOKEN":"4:xyz","DEST_CHAT":"-100123","EDZ_INBOX_CHAT":"-100456",
          "EDZ_INBOX_USER_IDS":"99"}
     with pytest.raises(PreflightError,match="Invalid token format: PUBLISHER1_BOT_TOKEN") as e:
         configuration(env)
