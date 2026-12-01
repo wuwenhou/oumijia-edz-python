@@ -74,6 +74,25 @@ MIGRATIONS = (
     (
         """CREATE TABLE source_backups(request_key TEXT PRIMARY KEY, origin TEXT NOT NULL CHECK(origin IN ('monthly','manual')), requested_by INTEGER, state TEXT NOT NULL DEFAULT 'queued' CHECK(state IN ('queued','running','done','failed')), source_commit TEXT, snapshot_commit TEXT, attempts INTEGER NOT NULL DEFAULT 0, requested_at REAL NOT NULL, finished_at REAL, reason TEXT)""",
     ),
+    (
+        "UPDATE publish_policy SET enabled=0",
+        "UPDATE runtime_control SET paused=1",
+        "ALTER TABLE publish_attempts RENAME TO publish_attempts_v11",
+        "ALTER TABLE update_requests RENAME TO update_requests_v11",
+        "ALTER TABLE publisher_accounts RENAME TO publisher_accounts_v11",
+        """CREATE TABLE publisher_accounts(slot INTEGER PRIMARY KEY CHECK(slot IN (1,2,3)), account_id INTEGER NOT NULL UNIQUE CHECK(account_id>0))""",
+        "INSERT INTO publisher_accounts SELECT * FROM publisher_accounts_v11",
+        """CREATE TABLE publish_attempts(token TEXT PRIMARY KEY REFERENCES publish(token), slot INTEGER NOT NULL REFERENCES publisher_accounts(slot), stage TEXT NOT NULL CHECK(stage IN ('preparing','sending','ambiguous','held','posted')), candidate_message_id INTEGER CHECK(candidate_message_id>0), reason TEXT, started_at REAL NOT NULL)""",
+        """CREATE TABLE update_requests(id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, part_key TEXT NOT NULL REFERENCES parts(part_key), requested_by INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'requested' CHECK(state IN ('requested','authorized','preparing','sending','ambiguous','held','posted')), output_id INTEGER REFERENCES outputs(id), sha256 TEXT, token TEXT UNIQUE, slot INTEGER REFERENCES publisher_accounts(slot), candidate_message_id INTEGER CHECK(candidate_message_id>0), reason TEXT, created_at REAL NOT NULL, UNIQUE(chat_id,message_id,part_key), FOREIGN KEY(chat_id,message_id) REFERENCES source_files(chat_id,message_id))""",
+        "INSERT INTO publish_attempts SELECT * FROM publish_attempts_v11",
+        "INSERT INTO update_requests SELECT * FROM update_requests_v11",
+        "DROP TABLE publish_attempts_v11",
+        "DROP TABLE update_requests_v11",
+        "DROP TABLE publisher_accounts_v11",
+        "CREATE UNIQUE INDEX publish_active_slot ON publish_attempts(slot) WHERE stage IN ('preparing','sending')",
+        "CREATE UNIQUE INDEX update_pending_part ON update_requests(part_key) WHERE state<>'posted'",
+        "CREATE UNIQUE INDEX update_active_slot ON update_requests(slot) WHERE state IN ('preparing','sending')",
+    ),
 )
 
 
