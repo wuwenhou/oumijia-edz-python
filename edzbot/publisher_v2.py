@@ -1,0 +1,233 @@
+"""Phase 6: two durable publisher slots, positive remote receipts only.
+
+Adapter contract (authenticated and identity-checked by the future supervisor):
+ send(destination_id, path, request_token) -> positive message ID
+ verify(destination_id, message_id) -> RemoteReceipt (downloaded bytes + manifest)
+ find(destination_id, request_token) -> candidate message ID or None
+An absent search result NEVER proves a send failed. Adapter must not retry a
+non-idempotent send. All API limits must be honored. This module never deletes.
+"""
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+from .archive import sha256_file
+from .destination_inventory import verified_manifest_keys
+from .state_v2 import StateError, StateV2
+
+
+@dataclass(frozen=True)
+class RemoteReceipt:
+    destination_id: int
+    message_id: int
+    part_key: str
+    sha256: str
+    size_bytes: int
+
+
+class PublishHeld(StateError):
+    pass
+
+
+def bind_publisher(db: StateV2, slot: int, account_id: int):
+    if slot not in (1,2) or not isinstance(account_id,int) or account_id<=0:
+        raise ValueError("Invalid publisher identity")
+    with db.tx():
+        old=db.conn.execute("SELECT account_id FROM publisher_accounts WHERE slot=?",(slot,)).fetchone()
+        if old and old[0]!=account_id:
+            raise StateError("Publisher identity change requires explicit migration")
+        other=db.conn.execute("SELECT slot FROM publisher_accounts WHERE account_id=?",(account_id,)).fetchone()
+        if other and other[0]!=slot:
+            raise StateError("Two publisher slots cannot use the same account")
+        db.conn.execute("INSERT OR IGNORE INTO publisher_accounts VALUES(?,?)",(slot,account_id))
+
+
+def approve_generated(db: StateV2, output_id: int, sha: str, evidence: str):
+    """Trusted operator only: evidence must reference actual EPLAN import validation."""
+    if not evidence.strip():
+        raise ValueError("Validation evidence required")
+    with db.tx():
+        n=db.conn.execute("""UPDATE output_validation SET approval=?
+            WHERE output_id=? AND sha256=? AND generated=1
+            AND EXISTS(SELECT 1 FROM outputs o WHERE o.id=output_id AND o.sha256=?)""",
+            (evidence,output_id,sha,sha)).rowcount
+        if n!=1:
+            raise StateError("Generated output or hash not found")
+
+
+def _inventory_ready(db, dest):
+    return db.conn.execute("""SELECT 1 FROM destination d JOIN inventory_progress i ON i.chat_id=d.chat_id
+        WHERE d.chat_id=? AND d.complete=1 AND i.exhausted=1
+        AND i.cursor=d.highwater AND i.snapshot=d.highwater
+        AND NOT EXISTS(SELECT 1 FROM inventory_unresolved u WHERE u.destination_id=d.chat_id)""",(dest,)).fetchone() is not None
+
+
+def set_publish_enabled(db: StateV2, dest: int, enabled: bool):
+    """Explicit operator interlock. Not a production startup command."""
+    with db.tx():
+        if enabled and (not _inventory_ready(db,dest) or
+                       db.conn.execute("SELECT count(*) FROM publisher_accounts").fetchone()[0]!=2):
+            raise StateError("Inventory or account gate closed")
+        db.conn.execute("UPDATE publish_policy SET enabled=? WHERE id=1",(int(enabled),))
+
+
+class Publisher:
+    def __init__(self, db: StateV2, adapter, *, slot: int, account_id: int,
+                 destination_id: int, roots, max_upload_bytes: int,
+                 manifest_reader=verified_manifest_keys, clock=time.time, timeout=3600):
+        if max_upload_bytes<=0 or timeout<=0:
+            raise ValueError("Explicit positive upload size limit and timeout required")
+        self.db,self.adapter=db,adapter
+        self.slot,self.account_id,self.dest=slot,account_id,destination_id
+        self.roots=tuple(Path(p).resolve(strict=True) for p in roots)
+        if not self.roots:
+            raise ValueError("No permitted artifact roots")
+        self.limit,self.reader,self.clock,self.timeout=max_upload_bytes,manifest_reader,clock,timeout
+        bind_publisher(db,slot,account_id)
+
+    def _ready(self):
+        return (_inventory_ready(self.db,self.dest) and
+                bool(self.db.conn.execute("SELECT enabled FROM publish_policy WHERE id=1").fetchone()[0]))
+
+    def _cooldown(self):
+        row=self.db.conn.execute("SELECT value FROM scanner_control WHERE key='flood_until'").fetchone()
+        return row is not None and row[0]>self.clock()
+
+    def claim(self):
+        with self.db.tx():
+            if not self._ready() or self._cooldown():
+                return None
+            if self.db.conn.execute("SELECT 1 FROM publish_attempts WHERE slot=? AND stage IN ('preparing','sending')",(self.slot,)).fetchone():
+                return None
+            row=self.db.conn.execute("""SELECT o.* FROM outputs o JOIN output_validation v ON v.output_id=o.id
+                WHERE v.sha256=o.sha256 AND (v.generated=0 OR v.approval IS NOT NULL)
+                AND NOT EXISTS(SELECT 1 FROM publish p WHERE p.part_key=o.part_key)
+                AND NOT EXISTS(SELECT 1 FROM receipts r WHERE r.destination_id=? AND r.part_key=o.part_key)
+                ORDER BY o.id LIMIT 1""",(self.dest,)).fetchone()
+            if row is None:
+                return None
+            token=uuid.uuid4().hex
+            self.db.conn.execute("INSERT INTO publish VALUES(?,?,?,'claimed',?,?)",(row["part_key"],self.dest,row["id"],token,self.clock()))
+            self.db.conn.execute("INSERT INTO publish_attempts(token,slot,stage,started_at) VALUES(?,?,'preparing',?)",(token,self.slot,self.clock()))
+            return dict(row,token=token)
+
+    def _get(self, token):
+        row=self.db.conn.execute("""SELECT p.*,a.slot,a.stage,a.candidate_message_id,o.path,o.sha256
+            FROM publish p JOIN publish_attempts a USING(token) JOIN outputs o ON o.id=p.output_id
+            WHERE p.token=? AND p.destination_id=? AND a.slot=?""",(token,self.dest,self.slot)).fetchone()
+        if row is None:
+            raise StateError("Unknown or foreign publisher claim")
+        return dict(row)
+
+    def _local(self,row):
+        raw=Path(row["path"])
+        if raw.is_symlink() or not raw.is_file():
+            raise PublishHeld("Artifact unavailable or symlink")
+        path=raw.resolve(strict=True)
+        if not any(path.is_relative_to(root) for root in self.roots):
+            raise PublishHeld("Artifact outside permitted roots")
+        size=path.stat().st_size
+        if not 0<size<=self.limit:
+            raise PublishHeld("Artifact exceeds account upload limit")
+        if sha256_file(path)!=row["sha256"] or tuple(self.reader(path))!=(row["part_key"],):
+            raise PublishHeld("Artifact hash or Part changed")
+        return path,size
+
+    def _hold(self, token, exc, stage):
+        with self.db.tx():
+            row=self._get(token)
+            if row["stage"]=="posted":
+                return
+            self.db.conn.execute("UPDATE publish SET state='ambiguous',updated_at=? WHERE token=?",(self.clock(),token))
+            self.db.conn.execute("UPDATE publish_attempts SET stage=?,reason=? WHERE token=?",(stage,type(exc).__name__,token))
+            seconds=getattr(exc,"seconds",None)
+            if type(exc).__name__ in ("FloodWaitError","FloodWait","FloodPremiumWaitError") and isinstance(seconds,(int,float)):
+                self.db.conn.execute("""INSERT INTO scanner_control VALUES('flood_until',?)
+                    ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)""",(self.clock()+max(1,seconds),))
+
+    def _confirm(self, token, receipt, size):
+        with self.db.tx():
+            row=self._get(token)
+            if (not isinstance(receipt,RemoteReceipt) or receipt.destination_id!=self.dest
+                or not isinstance(receipt.message_id,int) or receipt.message_id<=0
+                or receipt.message_id!=row["candidate_message_id"]
+                or receipt.part_key!=row["part_key"] or receipt.sha256!=row["sha256"]
+                or receipt.size_bytes!=size):
+                raise PublishHeld("Remote receipt does not match artifact")
+            if row["stage"] not in ("sending","ambiguous"):
+                raise StateError("Invalid receipt stage")
+            if self.db.conn.execute("SELECT 1 FROM receipts WHERE destination_id=? AND message_id=?",(self.dest,receipt.message_id)).fetchone():
+                raise PublishHeld("Remote message already has a receipt")
+            self.db.conn.execute("INSERT INTO receipts VALUES(?,?,?,'upload')",(self.dest,receipt.message_id,row["part_key"]))
+            self.db.conn.execute("UPDATE publish SET state='posted',updated_at=? WHERE token=?",(self.clock(),token))
+            self.db.conn.execute("UPDATE publish_attempts SET stage='posted',reason=NULL WHERE token=?",(token,))
+
+    async def execute(self, claim):
+        token=claim["token"]
+        row=self._get(token)
+        if row["stage"]!="preparing":
+            raise StateError("Claim is not ready for first send")
+        sending=False
+        try:
+            path,size=await asyncio.to_thread(self._local,row)
+            with self.db.tx():
+                if self._get(token)["stage"]!="preparing":
+                    raise StateError("Stale claim")
+                if not self._ready() or self._cooldown():
+                    # No network call occurred: release this unsent claim atomically.
+                    self.db.conn.execute("DELETE FROM publish_attempts WHERE token=?",(token,))
+                    self.db.conn.execute("DELETE FROM publish WHERE token=?",(token,))
+                    return "paused"
+                self.db.conn.execute("UPDATE publish_attempts SET stage='sending' WHERE token=?",(token,))
+            sending=True
+            mid=await asyncio.wait_for(self.adapter.send(self.dest,path,token),self.timeout)
+            if not isinstance(mid,int) or mid<=0:
+                raise PublishHeld("No positive upload acknowledgement")
+            with self.db.tx():
+                if self._get(token)["stage"]!="sending":
+                    raise StateError("Send claim changed")
+                self.db.conn.execute("UPDATE publish_attempts SET candidate_message_id=? WHERE token=?",(mid,token))
+            receipt=await asyncio.wait_for(self.adapter.verify(self.dest,mid),self.timeout)
+            self._confirm(token,receipt,size)
+            return "posted"
+        except asyncio.CancelledError:
+            # Exclusive recovery makes any interrupted claim ambiguous.
+            raise
+        except Exception as exc:
+            self._hold(token,exc,"ambiguous" if sending else "held")
+            return "ambiguous" if sending else "held"
+
+    async def reconcile(self,token):
+        """No send call, no negative-evidence retries, even when search is empty."""
+        row=self._get(token)
+        if row["stage"]!="ambiguous":
+            raise StateError("Only ambiguous attempts can be reconciled")
+        if self._cooldown():
+            return "ambiguous"
+        try:
+            _,size=await asyncio.to_thread(self._local,row)
+            mid=row["candidate_message_id"]
+            if mid is None:
+                mid=await asyncio.wait_for(self.adapter.find(self.dest,token),self.timeout)
+                if not isinstance(mid,int) or mid<=0:
+                    return "ambiguous"
+                with self.db.tx():
+                    if self._get(token)["stage"]!="ambiguous":
+                        raise StateError("Claim changed during reconciliation")
+                    self.db.conn.execute("UPDATE publish_attempts SET candidate_message_id=? WHERE token=?",(mid,token))
+            receipt=await asyncio.wait_for(self.adapter.verify(self.dest,mid),self.timeout)
+            self._confirm(token,receipt,size)
+            return "posted"
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._hold(token,exc,"ambiguous")
+            return "ambiguous"
+
+    async def run_once(self):
+        claim=self.claim()
+        return None if claim is None else await self.execute(claim)
