@@ -50,7 +50,7 @@ def test_sources_and_checkpoint(db):
 
 
 def test_download_order_cap_recovery(db):
-    db.add_source(-1001); db.scan_batch(-1001,[(1,'a.edz','edz',8),(2,'b.edz','edz',3),(3,'c.edz','edz',5),(4,'d.edz','edz',6),(5,'e.edz','edz',91*1024**3)],5)
+    db.add_source(-1001); db.scan_batch(-1001,[(1,'a.edz','edz',8),(2,'b.edz','edz',3),(3,'c.edz','edz',5),(4,'d.edz','edz',6),(5,'e.edz','edz',151*1024**3)],5)
     claims=[db.claim_job('download') for _ in range(3)]
     assert [j['message_id'] for j in claims]==[2,3,4]
     assert db.claim_job('download') is None
