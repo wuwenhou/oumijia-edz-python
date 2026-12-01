@@ -104,6 +104,8 @@ class Publisher:
                 return None
             if self.db.conn.execute("SELECT 1 FROM publish_attempts WHERE slot=? AND stage IN ('preparing','sending')",(self.slot,)).fetchone():
                 return None
+            if self.db.conn.execute("SELECT 1 FROM update_requests WHERE slot=? AND state IN ('preparing','sending')",(self.slot,)).fetchone():
+                return None
             row=self.db.conn.execute("""SELECT o.* FROM outputs o JOIN output_validation v ON v.output_id=o.id
                 WHERE v.sha256=o.sha256 AND (v.generated=0 OR v.approval IS NOT NULL)
                 AND NOT EXISTS(SELECT 1 FROM publish p WHERE p.part_key=o.part_key)
