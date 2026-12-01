@@ -142,6 +142,9 @@ class Publisher:
             row=self._get(token)
             if row["stage"]=="posted":
                 return
+            expected=("preparing",) if stage=="held" else ("sending","ambiguous")
+            if row["stage"] not in expected:
+                return
             self.db.conn.execute("UPDATE publish SET state='ambiguous',updated_at=? WHERE token=?",(self.clock(),token))
             self.db.conn.execute("UPDATE publish_attempts SET stage=?,reason=? WHERE token=?",(stage,type(exc).__name__,token))
             seconds=getattr(exc,"seconds",None)
@@ -218,6 +221,9 @@ class Publisher:
                 with self.db.tx():
                     if self._get(token)["stage"]!="ambiguous":
                         raise StateError("Claim changed during reconciliation")
+                    current=self._get(token)["candidate_message_id"]
+                    if current is not None and current!=mid:
+                        raise StateError("Conflicting reconciliation candidates")
                     self.db.conn.execute("UPDATE publish_attempts SET candidate_message_id=? WHERE token=?",(mid,token))
             receipt=await asyncio.wait_for(self.adapter.verify(self.dest,mid),self.timeout)
             self._confirm(token,receipt,size)
