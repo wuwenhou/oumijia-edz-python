@@ -70,6 +70,7 @@ def system(tmp_path):
                          roots=[incoming,work],max_upload_bytes=100,
                          manifest_reader=lambda p:(p.read_text().split(":")[0],))
     a,b=pub(1),pub(2)
+    pub(3)
     set_publish_enabled(db,DEST,True)
     yield db,control,remote,a,b,incoming,work,msg,calls,data
     db.close()
