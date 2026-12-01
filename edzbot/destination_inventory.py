@@ -67,6 +67,8 @@ class DestinationInventory:
                 raise StateError("Inventory already completed; refresh requires writer interlock")
             if self.db.conn.execute("SELECT 1 FROM publish WHERE state IN ('claimed','ambiguous')").fetchone():
                 raise StateError("Outstanding publish claims must be reconciled first")
+            if self.db.conn.execute("SELECT 1 FROM update_requests WHERE state IN ('preparing','sending','ambiguous')").fetchone():
+                raise StateError("Outstanding update claims must be reconciled first")
             self.db.conn.execute("INSERT OR IGNORE INTO inventory_progress(chat_id) VALUES(?)",(chat,))
             return dict(self.db.conn.execute("SELECT * FROM inventory_progress WHERE chat_id=?",(chat,)).fetchone())
 
