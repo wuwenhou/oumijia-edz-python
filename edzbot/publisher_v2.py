@@ -1,4 +1,4 @@
-"""Phase 6: two durable publisher slots, positive remote receipts only.
+"""Phase 6: three durable publisher slots, positive remote receipts only.
 
 Adapter contract (authenticated and identity-checked by the future supervisor):
  send(destination_id, path, request_token) -> positive message ID
@@ -34,7 +34,7 @@ class PublishHeld(StateError):
 
 
 def bind_publisher(db: StateV2, slot: int, account_id: int):
-    if slot not in (1,2) or not isinstance(account_id,int) or account_id<=0:
+    if type(slot) is not int or slot not in (1,2,3) or not isinstance(account_id,int) or account_id<=0:
         raise ValueError("Invalid publisher identity")
     with db.tx():
         old=db.conn.execute("SELECT account_id FROM publisher_accounts WHERE slot=?",(slot,)).fetchone()
@@ -42,7 +42,7 @@ def bind_publisher(db: StateV2, slot: int, account_id: int):
             raise StateError("Publisher identity change requires explicit migration")
         other=db.conn.execute("SELECT slot FROM publisher_accounts WHERE account_id=?",(account_id,)).fetchone()
         if other and other[0]!=slot:
-            raise StateError("Two publisher slots cannot use the same account")
+            raise StateError("Publisher slots cannot use the same account")
         db.conn.execute("INSERT OR IGNORE INTO publisher_accounts VALUES(?,?)",(slot,account_id))
 
 
@@ -70,7 +70,7 @@ def set_publish_enabled(db: StateV2, dest: int, enabled: bool):
     """Explicit operator interlock. Not a production startup command."""
     with db.tx():
         if enabled and (not _inventory_ready(db,dest) or
-                       db.conn.execute("SELECT count(*) FROM publisher_accounts").fetchone()[0]!=2):
+                       db.conn.execute("SELECT count(*) FROM publisher_accounts").fetchone()[0]!=3):
             raise StateError("Inventory or account gate closed")
         db.conn.execute("UPDATE publish_policy SET enabled=? WHERE id=1",(int(enabled),))
 
