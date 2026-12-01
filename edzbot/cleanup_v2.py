@@ -123,7 +123,10 @@ class Cleanup:
         if path.is_relative_to(self.incoming) and not downloads:
             raise CleanupHeld("Incoming file lacks download record")
         for r in [*out,*downloads]:
-            if self.db.conn.execute("SELECT 1 FROM update_requests WHERE chat_id=? AND message_id=? AND state<>'posted'",(r["chat_id"],r["message_id"])).fetchone():
+            if self.db.conn.execute("""SELECT 1 FROM update_requests u WHERE u.chat_id=? AND u.message_id=? AND
+                (u.state<>'posted' OR NOT EXISTS(SELECT 1 FROM upload_proofs p WHERE p.destination_id=?
+                 AND p.message_id=u.candidate_message_id AND p.part_key=u.part_key AND p.sha256=u.sha256))""",
+                (r["chat_id"],r["message_id"],self.dest)).fetchone():
                 raise CleanupHeld("Manual update still pending")
         if any(not self._receipt(r["part_key"]) for r in out):
             raise CleanupHeld("Unconfirmed Part")
