@@ -154,3 +154,29 @@ def test_download_rechecks_channel_after_access(pair):
     c.peer=NS(id=CHAT,noforwards=True,left=False)
     with pytest.raises(StateError,match="Protected channel"):
         asyncio.run(t.inspect(CHAT,7))
+
+
+def test_configured_source_uses_legacy_per_message_policy(pair):
+    c,_=pair
+    c.peer.noforwards=True
+    t=ReadTransport(c,[CHAT,DEST],source_chats=[CHAT])
+    assert asyncio.run(t.source_access(CHAT)) is False
+    assert asyncio.run(t.source_latest(CHAT))[0].id==7
+    c.msg.noforwards=True
+    assert asyncio.run(t.source_latest(CHAT))[0].noforwards
+    with pytest.raises(StateError,match="Protected message"):
+        asyncio.run(t.inspect(CHAT,7))
+
+
+def test_legacy_source_policy_does_not_apply_to_destination(pair):
+    c,_=pair
+    c.peer=NS(id=DEST,noforwards=True,left=False)
+    t=ReadTransport(c,[CHAT,DEST],source_chats=[CHAT])
+    with pytest.raises(StateError,match="Protected channel"):
+        asyncio.run(t.get_messages(DEST,limit=1))
+
+
+def test_source_policy_requires_allowed_chat(pair):
+    c,_=pair
+    with pytest.raises(ValueError,match="explicitly allowed"):
+        ReadTransport(c,[CHAT,DEST],source_chats=[-100999])

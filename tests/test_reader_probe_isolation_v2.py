@@ -14,11 +14,13 @@ class FakeRead:
 
     async def source_access(self, chat):
         if isinstance(self.errors.get(chat),StateError) and str(self.errors[chat])=="Protected channel is not eligible":
-            self.calls.append(chat)
             return False
         return True
 
     async def source_latest(self, chat):
+        if isinstance(self.errors.get(chat),StateError) and str(self.errors[chat])=="Protected channel is not eligible":
+            self.calls.append(chat)
+            return [SimpleNamespace(id=7)]
         return await self.get_messages(chat,limit=1)
 
     async def get_messages(self, chat, *, limit):
@@ -30,7 +32,6 @@ class FakeRead:
 
 
 @pytest.mark.parametrize("reason", [
-    "Protected channel is not eligible",
     "Protected message",
     "Channel membership required",
 ])
@@ -59,3 +60,13 @@ def test_unexpected_source_failure_stays_strict():
 def test_all_eligible():
     t=FakeRead()
     assert asyncio.run(probe_peers(t,(-101,-102),-103,slot=2)) == []
+
+
+def test_channel_flag_reported_without_local_source_rejection(capsys):
+    t=FakeRead({-101:StateError("Protected channel is not eligible")})
+    assert asyncio.run(probe_peers(t,(-101,-102),-103,slot=1)) == []
+    rows=[json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert rows[0]["channel_protected"] is True
+    assert rows[0]["download_eligibility"] == "not_tested"
+    assert rows[1]["read_access"] == "ok"
+    assert t.calls == [-101,-102,-103]

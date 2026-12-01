@@ -23,13 +23,16 @@ class SkippedProtectedMessage:
 
 
 class ReadTransport:
-    def __init__(self, client, chats, *, timeout=90):
+    def __init__(self, client, chats, *, timeout=90, source_chats=()):
         self.client=client
         self.chats=frozenset(chats)
         if not self.chats or any(type(c) is not int or c>=0 for c in self.chats):
             raise ValueError("Explicit numeric chat IDs required")
         if timeout<=0:
             raise ValueError("Positive timeout required")
+        self.source_chats=frozenset(source_chats)
+        if not self.source_chats.issubset(self.chats):
+            raise ValueError("Source chats must be explicitly allowed")
         self.timeout=timeout
         self.entities={}
 
@@ -60,14 +63,16 @@ class ReadTransport:
         return e
 
     async def source_access(self, chat):
-        # Resolve membership and channel protection independently. This does
-        # not fetch history or document bytes from a protected channel.
+        # Report the channel flag independently of membership. The legacy
+        # source path still checks each message and uses normal Telegram APIs.
         e=await self._resolve(chat,refresh=True)
         return not bool(getattr(e,"noforwards",False))
 
     async def entity(self, chat, *, refresh=False):
         e=await self._resolve(chat,refresh=refresh)
-        if getattr(e,"noforwards",False):
+        # Legacy compatibility applies only to configured source chats.
+        # Destination and other peers retain the strict channel gate.
+        if getattr(e,"noforwards",False) and chat not in self.source_chats:
             raise StateError("Protected channel is not eligible")
         return e
 

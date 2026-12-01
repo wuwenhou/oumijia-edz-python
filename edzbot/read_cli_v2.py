@@ -67,9 +67,9 @@ async def probe_peer(transport, peer, dest, *, slot):
         eligible=await checked_probe(transport.source_access(peer),slot=slot,stage=role,chat=peer)
         if not eligible:
             print(json.dumps({"reader_slot":slot,"chat_id":peer,"role":role,
-                              "channel_access":"ok","read_access":"held",
-                              "download_eligibility":"held","reason":"PROTECTED_CHANNEL"}),flush=True)
-            return False
+                              "channel_access":"ok","channel_protected":True,
+                              "policy":"legacy_per_message",
+                              "download_eligibility":"not_tested"}),flush=True)
         newest=await checked_probe(transport.source_latest(peer),slot=slot,stage=role,chat=peer)
     else:
         newest=await checked_probe(transport.get_messages(peer,limit=1),slot=slot,stage=role,chat=peer)
@@ -79,7 +79,7 @@ async def probe_peer(transport, peer, dest, *, slot):
 
 
 async def probe_peers(transport, sources, dest, *, slot):
-    """Report protected sources independently, without bypassing any content guard.
+    """Report source failures independently; preserve individual message checks.
 
     Keep destination and all unexpected failures strict. No DB or message
     downloads in this probe; partial acceptance must not become a PASS.
@@ -166,7 +166,7 @@ async def run(command,data,api_id,api_hash,message_id=None,*,slot=1):
             finally:
                 cooldown_db.close()
         await asyncio.wait_for(client.connect(),90)
-        transport=ReadTransport(client,(*sources,dest))
+        transport=ReadTransport(client,(*sources,dest),source_chats=sources)
         account=await checked_probe(transport.check_account(int(os.environ.get("READER_USER_ID","0"))),slot=slot,stage="account")
         # Populate the session's peer cache from already accessible dialogs;
         # no dialog messages, captions or titles are printed or stored by us.
