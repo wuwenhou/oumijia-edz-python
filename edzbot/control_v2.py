@@ -151,6 +151,13 @@ class Control:
         if not args or len(text)>1024:
             raise ValueError("Invalid command")
         cmd=args[0].lower()
+        if cmd=="/held" and len(args)==1:
+            rows=self.db.conn.execute("""SELECT chat_id,message_id FROM jobs WHERE state='held'
+                UNION SELECT j.chat_id,j.message_id FROM process_members m JOIN jobs j ON j.id=m.job_id WHERE m.state='held'
+                UNION SELECT o.chat_id,o.message_id FROM publish p JOIN outputs o ON o.id=p.output_id WHERE p.state='ambiguous'
+                UNION SELECT chat_id,message_id FROM update_requests WHERE state IN ('held','ambiguous')
+                ORDER BY chat_id,message_id LIMIT 30""").fetchall()
+            return "\n".join(f"source_{abs(r[0])}_msg_{r[1]} (see HELD export)" for r in rows) or "No held cases"
         if cmd=="/backup" and len(args)==1:
             key=f"manual:{self.chat}:{message_id}"
             with self.db.tx():
