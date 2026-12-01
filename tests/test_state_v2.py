@@ -19,7 +19,7 @@ def populate(s, chat=-1001, mid=1, part='ABC.1'):
 
 
 def test_schema(db):
-    assert db.conn.execute('PRAGMA user_version').fetchone()[0]==5
+    assert db.conn.execute('PRAGMA user_version').fetchone()[0]==6
     assert db.conn.execute('PRAGMA journal_mode').fetchone()[0]=='wal'
     assert db.conn.execute('PRAGMA foreign_keys').fetchone()[0]==1
 
@@ -30,7 +30,7 @@ def test_migrate_v1(tmp_path):
     c.execute('PRAGMA user_version=1'); c.execute('INSERT INTO sources(chat_id) VALUES(-1001)'); c.commit(); c.close()
     s=StateV2(p)
     assert s.conn.execute('SELECT chat_id FROM sources').fetchone()[0]==-1001
-    assert s.conn.execute('PRAGMA user_version').fetchone()[0]==5
+    assert s.conn.execute('PRAGMA user_version').fetchone()[0]==6
     s.close()
 
 
