@@ -54,7 +54,7 @@ def test_brand_priority_and_three_claims(db,tmp_path):
 
 def test_disk_reservation(db,tmp_path):
     catalog(db,[(1,"a.edz","edz",6*GIB),(2,"b.edz","edz",6*GIB)])
-    m=manager(db,tmp_path,free=30*GIB)
+    m=manager(db,tmp_path,free=38*GIB)
     assert m.claim()
     assert m.claim() is None
 
@@ -121,14 +121,14 @@ def test_truncate_uncommitted_tail(db,tmp_path):
 
 
 def test_oversize_and_missing_volume_plan(db,tmp_path):
-    catalog(db,[(1,"huge.7z","7z",61*GIB),(2,"a.7z.001","volume",1)])
+    catalog(db,[(1,"huge.7z","7z",91*GIB),(2,"a.7z.001","volume",1)])
     m=manager(db,tmp_path)
     assert m.claim() is None
     assert db.conn.execute("SELECT state FROM jobs WHERE message_id=1").fetchone()[0]=="held"
 
 
 def test_group_cap_and_gaps(db,tmp_path):
-    catalog(db,[(1,"a.7z.001","volume",31*GIB),(2,"a.7z.002","volume",30*GIB),(3,"b.7z.001","volume",1),(4,"b.7z.003","volume",1)])
+    catalog(db,[(1,"a.7z.001","volume",46*GIB),(2,"a.7z.002","volume",45*GIB),(3,"b.7z.001","volume",1),(4,"b.7z.003","volume",1)])
     db.conn.execute("INSERT INTO source_scan_status(chat_id,initial_complete) VALUES(-101,1)")
     m=manager(db,tmp_path)
     with pytest.raises(DownloadHeld): m.plan_volumes(-101,"a.7z",2)
@@ -139,11 +139,11 @@ def test_group_cap_and_gaps(db,tmp_path):
 def test_group_capacity_reservation(db,tmp_path):
     catalog(db,[(1,"SIE.7z.001","volume",6*GIB),(2,"SIE.7z.002","volume",6*GIB),(3,"z.edz","edz",1*GIB)])
     db.conn.execute("INSERT INTO source_scan_status(chat_id,initial_complete) VALUES(-101,1)")
-    m=manager(db,tmp_path,free=31*GIB)
+    m=manager(db,tmp_path,free=39*GIB)
     m.plan_volumes(-101,"SIE.7z",2)
     assert m.claim()["message_id"]==3
     assert m.claim() is None
-    m.free_bytes=lambda:33*GIB
+    m.free_bytes=lambda:41*GIB
     assert m.claim()["message_id"]==1
     assert m.claim()["message_id"]==2
     assert m.claim() is None
