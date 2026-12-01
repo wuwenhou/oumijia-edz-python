@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily check for one completed Docker image backup per Vietnam calendar month
+
+[Timer]
+OnCalendar=*-*-* 03:10:00 Asia/Ho_Chi_Minh
+Persistent=true
+Unit=edz-image-backup.service
+
+[Install]
+WantedBy=timers.target
