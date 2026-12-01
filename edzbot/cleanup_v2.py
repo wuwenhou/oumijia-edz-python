@@ -1,0 +1,222 @@
+"""Phase 7: conservative, journaled deletion of tracked local artifacts only.
+
+Call under the exclusive runtime owner. No recursive removal, no remote
+deletion, no deletion of untracked work. The destination writer interlock
+must be maintained by the supervisor.
+"""
+from __future__ import annotations
+import hashlib
+import json
+import os
+import stat
+import time
+from pathlib import Path
+
+from .archive import sha256_file
+from .destination_inventory import verified_manifest_keys
+from .download_manager import VOLUME, MAX_GROUP, _fsync_dir
+from .publisher_v2 import _inventory_ready
+from .state_v2 import StateError, StateV2
+
+
+class CleanupHeld(StateError):
+    pass
+
+
+class Cleanup:
+    def __init__(self, db: StateV2, incoming: Path, work: Path, destination_id: int,
+                 *, enabled=False, manifest_reader=verified_manifest_keys, clock=time.time):
+        self.db,self.dest=db,destination_id
+        self.incoming=Path(incoming).resolve(strict=True)
+        self.work=Path(work).resolve(strict=True)
+        if self.incoming==self.work or self.incoming.is_relative_to(self.work) or self.work.is_relative_to(self.incoming):
+            raise ValueError("Cleanup roots must be separate")
+        self.enabled,self.reader,self.clock=enabled,manifest_reader,clock
+
+    def _path(self, path):
+        p=Path(path)
+        if not p.is_absolute() or ".." in p.parts:
+            raise CleanupHeld("Noncanonical path")
+        root=next((r for r in (self.incoming,self.work) if p!=r and p.is_relative_to(r)),None)
+        if root is None:
+            raise CleanupHeld("Outside cleanup roots")
+        # Reject links at every component, not only the leaf.
+        for parent in p.parents:
+            if parent==root:
+                break
+            if parent.is_symlink() or not parent.is_dir():
+                raise CleanupHeld("Unsafe parent")
+        if p.is_symlink() or p.resolve()!=p:
+            raise CleanupHeld("Unsafe file path")
+        return p
+
+    def _receipt(self,key):
+        # An unresolved send is never silently satisfied by another receipt.
+        if self.db.conn.execute("SELECT 1 FROM publish WHERE part_key=? AND state<>'posted'",(key,)).fetchone():
+            return False
+        return self.db.conn.execute("""SELECT 1 FROM receipts r
+            WHERE r.destination_id=? AND r.part_key=? AND
+            (r.origin='inventory' OR EXISTS(
+                SELECT 1 FROM upload_proofs u JOIN publish p ON p.destination_id=u.destination_id AND p.part_key=u.part_key
+                JOIN publish_attempts a ON a.token=p.token JOIN outputs o ON o.id=p.output_id
+                WHERE u.destination_id=r.destination_id AND u.message_id=r.message_id AND u.part_key=r.part_key
+                AND p.state='posted' AND a.stage='posted' AND a.candidate_message_id=r.message_id
+                AND u.sha256=o.sha256))
+            LIMIT 1""",(self.dest,key)).fetchone() is not None
+
+    def _parent_complete(self,chat,mid,identity):
+        p=self.db.conn.execute("""SELECT j.id,p.input_sha,p.member_count
+            FROM jobs j JOIN process_plan p ON p.job_id=j.id
+            WHERE j.chat_id=? AND j.message_id=? AND j.stage='process' AND j.state='done'""",(chat,mid)).fetchone()
+        if p is None or p["input_sha"]!=identity:
+            return False
+        members=self.db.conn.execute("SELECT ordinal,state FROM process_members WHERE job_id=?",(p["id"],)).fetchall()
+        if len(members)!=p["member_count"] or any(m["state"]!="done" for m in members):
+            return False
+        for m in members:
+            rows=self.db.conn.execute("""SELECT mp.part_key,o.part_key AS output_key
+                FROM member_parts mp JOIN outputs o ON o.id=mp.output_id WHERE mp.job_id=? AND mp.ordinal=?""",
+                (p["id"],m["ordinal"])).fetchall()
+            if not rows or any(r["part_key"]!=r["output_key"] or not self._receipt(r["part_key"]) for r in rows):
+                return False
+        return True
+
+    def _download_eligible(self,row):
+        if row["state"]!="done" or not row["final_sha"] or row["durable_bytes"]!=row["size_bytes"]:
+            return False
+        if row["kind"]!="volume":
+            return self._parent_complete(row["chat_id"],row["message_id"],row["final_sha"])
+        group=self.db.conn.execute("""SELECT v.* FROM volume_plan_members m
+            JOIN volume_plan v USING(chat_id,group_name) WHERE m.job_id=?""",(row["id"],)).fetchone()
+        if group is None or not group["admitted"]:
+            return False
+        rows=self.db.conn.execute("""SELECT m.volume_index,j.message_id,j.state,f.size_bytes,d.final_sha,d.durable_bytes
+            FROM volume_plan_members m JOIN jobs j ON j.id=m.job_id
+            JOIN source_files f ON f.chat_id=j.chat_id AND f.message_id=j.message_id
+            LEFT JOIN download_state d ON d.job_id=j.id WHERE m.chat_id=? AND m.group_name=? ORDER BY m.volume_index""",
+            (row["chat_id"],group["group_name"])).fetchall()
+        observed=[]
+        for f in self.db.conn.execute("SELECT name,size_bytes FROM source_files WHERE chat_id=? AND kind='volume'",(row["chat_id"],)):
+            match=VOLUME.fullmatch(f["name"])
+            if match and match.group(1).casefold()==group["group_name"]:
+                observed.append((int(match.group(2)),f["size_bytes"]))
+        if (len(rows)!=group["member_count"] or
+            [r["volume_index"] for r in rows]!=list(range(1,group["member_count"]+1)) or
+            sorted(observed)!=[(r["volume_index"],r["size_bytes"]) for r in rows] or
+            sum(r["size_bytes"] for r in rows)!=group["total_bytes"] or group["total_bytes"]>MAX_GROUP or
+            any(r["state"]!="done" or not r["final_sha"] or r["durable_bytes"]!=r["size_bytes"] for r in rows)):
+            return False
+        fingerprint=hashlib.sha256(json.dumps([(r["volume_index"],r["final_sha"]) for r in rows]).encode()).hexdigest()
+        return self._parent_complete(row["chat_id"],rows[0]["message_id"],fingerprint)
+
+    def _evidence(self,path):
+        if not self.enabled or not _inventory_ready(self.db,self.dest):
+            raise CleanupHeld("Cleanup or inventory gate closed")
+        if self.db.conn.execute("SELECT 1 FROM jobs WHERE stage='process' AND state='active'").fetchone():
+            raise CleanupHeld("Processor active")
+        out=self.db.conn.execute("SELECT * FROM outputs WHERE path=?",(str(path),)).fetchall()
+        downloads=self.db.conn.execute("""SELECT j.*,f.kind,f.size_bytes,d.final_sha,d.durable_bytes
+            FROM jobs j JOIN source_files f USING(chat_id,message_id)
+            LEFT JOIN download_state d ON d.job_id=j.id WHERE j.stage='download' AND j.path=?""",(str(path),)).fetchall()
+        if not out and not downloads:
+            raise CleanupHeld("Untracked file")
+        if path.is_relative_to(self.incoming) and not downloads:
+            raise CleanupHeld("Incoming file lacks download record")
+        if any(not self._receipt(r["part_key"]) for r in out):
+            raise CleanupHeld("Unconfirmed Part")
+        if any(not self._download_eligible(r) for r in downloads):
+            raise CleanupHeld("Parent processing or delivery incomplete")
+        hashes={r["sha256"] for r in out}|{r["final_sha"] for r in downloads}
+        if len(hashes)!=1 or None in hashes:
+            raise CleanupHeld("Conflicting file identity")
+        # Every registered output at this physical path must be the same Part.
+        parts={r["part_key"] for r in out}
+        if len(parts)>1:
+            raise CleanupHeld("Conflicting Part references")
+        return next(iter(hashes)),parts
+
+    def _stat_verified(self,path,sha,parts):
+        st=path.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_size<=0:
+            raise CleanupHeld("Unsafe file type or hardlink")
+        if sha256_file(path)!=sha:
+            raise CleanupHeld("Local hash mismatch")
+        if parts and set(self.reader(path))!=parts:
+            raise CleanupHeld("Local Part mismatch")
+        after=path.lstat()
+        if (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)!=(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns):
+            raise CleanupHeld("File changed during verification")
+        return st
+
+    def clean(self,path):
+        """Commit intent before unlink. Missing files without intent are incidents."""
+        path=self._path(path)
+        with self.db.tx():
+            existing=self.db.conn.execute("SELECT * FROM cleanup_journal WHERE path=?",(str(path),)).fetchone()
+            if existing and existing["state"]=="cleaned":
+                if path.exists():
+                    raise CleanupHeld("Cleaned path was reused")
+                return "cleaned"
+            if existing and existing["state"]=="held":
+                return "held"
+            sha,parts=self._evidence(path)
+            if existing is None:
+                if not path.exists():
+                    raise CleanupHeld("Missing file without durable delete intent")
+                st=self._stat_verified(path,sha,parts)
+                self.db.conn.execute("INSERT INTO cleanup_journal VALUES(?,?,?,?,?,'pending',NULL,?)",
+                    (str(path),sha,st.st_size,st.st_dev,st.st_ino,self.clock()))
+        return self._finish_pending(path)
+
+    def _finish_pending(self,path):
+        # A second transaction fences new processor/publisher claims.
+        with self.db.tx():
+            row=self.db.conn.execute("SELECT * FROM cleanup_journal WHERE path=?",(str(path),)).fetchone()
+            if row is None or row["state"]!="pending":
+                raise CleanupHeld("No pending delete intent")
+            sha,parts=self._evidence(path)
+            if sha!=row["sha256"]:
+                raise CleanupHeld("Delete intent identity changed")
+            if path.exists():
+                st=self._stat_verified(path,sha,parts)
+                if (st.st_size,st.st_dev,st.st_ino)!=(row["size_bytes"],row["device"],row["inode"]):
+                    raise CleanupHeld("Delete intent inode changed")
+                path.unlink()
+            _fsync_dir(path.parent)
+            self.db.conn.execute("UPDATE cleanup_journal SET state='cleaned',reason=NULL,updated_at=? WHERE path=?",(self.clock(),str(path)))
+            return "cleaned"
+
+    def recover_pending(self):
+        """Retry durable intents; keep unsafe cases pending for review."""
+        results={}
+        for row in self.db.conn.execute("SELECT path FROM cleanup_journal WHERE state='pending'").fetchall():
+            try:
+                results[row["path"]]=self.clean(row["path"])
+            except (OSError,ValueError,StateError):
+                results[row["path"]]="blocked"
+        return results
+
+    def run_once(self,limit=20):
+        if limit<1:
+            raise ValueError("Invalid cleanup limit")
+        if not self.enabled:
+            return {}
+        # Bound successful deletes per cycle. No filesystem glob or recursive unlink.
+        rows=self.db.conn.execute("""SELECT path FROM (
+            SELECT path FROM outputs UNION SELECT path FROM jobs WHERE stage='download' AND state='done'
+            ) WHERE path IS NOT NULL AND NOT EXISTS(
+                SELECT 1 FROM cleanup_journal c WHERE c.path=path AND c.state IN ('cleaned','held')
+            ) ORDER BY path""").fetchall()
+        results={}
+        completed=0
+        for row in rows:
+            if completed>=limit:
+                break
+            try:
+                if self.clean(row["path"])=="cleaned":
+                    results[row["path"]]="cleaned"
+                    completed+=1
+            except (OSError,ValueError,StateError):
+                # Report blocked, but never delete or invent completion.
+                continue
+        return results
