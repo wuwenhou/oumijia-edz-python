@@ -41,6 +41,12 @@ MIGRATIONS = (
     (
         "ALTER TABLE volume_plan ADD COLUMN admitted INTEGER NOT NULL DEFAULT 0 CHECK(admitted IN (0,1))",
     ),
+    (
+        """CREATE TABLE process_plan(job_id INTEGER PRIMARY KEY REFERENCES jobs(id), input_sha TEXT NOT NULL, member_count INTEGER NOT NULL CHECK(member_count>0))""",
+        """CREATE TABLE process_members(job_id INTEGER NOT NULL REFERENCES process_plan(job_id), ordinal INTEGER NOT NULL, name TEXT NOT NULL, size_bytes INTEGER NOT NULL CHECK(size_bytes>0), state TEXT NOT NULL DEFAULT 'queued' CHECK(state IN ('queued','done','held')), reason TEXT, PRIMARY KEY(job_id,ordinal), UNIQUE(job_id,name))""",
+        """CREATE TABLE member_parts(job_id INTEGER NOT NULL, ordinal INTEGER NOT NULL, part_key TEXT NOT NULL REFERENCES parts(part_key), output_id INTEGER NOT NULL REFERENCES outputs(id), PRIMARY KEY(job_id,ordinal,part_key), FOREIGN KEY(job_id,ordinal) REFERENCES process_members(job_id,ordinal))""",
+        """CREATE TABLE process_reservation(job_id INTEGER PRIMARY KEY REFERENCES jobs(id), bytes INTEGER NOT NULL CHECK(bytes>=0))""",
+    ),
 )
 
 
