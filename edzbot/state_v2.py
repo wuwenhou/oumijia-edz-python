@@ -63,6 +63,13 @@ MIGRATIONS = (
         """CREATE TABLE worker_heartbeats(worker TEXT PRIMARY KEY, state TEXT NOT NULL, last_seen REAL NOT NULL)""",
         """CREATE TABLE incidents(id INTEGER PRIMARY KEY, worker TEXT NOT NULL, reason TEXT NOT NULL, created_at REAL NOT NULL, resolved INTEGER NOT NULL DEFAULT 0 CHECK(resolved IN (0,1)))""",
     ),
+    (
+        """CREATE TABLE manual_sources(chat_id INTEGER PRIMARY KEY REFERENCES sources(chat_id))""",
+        """CREATE TABLE control_events(chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, sender_id INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('running','done','failed')), result TEXT, PRIMARY KEY(chat_id,message_id))""",
+        """CREATE TABLE update_requests(id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, part_key TEXT NOT NULL REFERENCES parts(part_key), requested_by INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'requested' CHECK(state IN ('requested','authorized','preparing','sending','ambiguous','held','posted')), output_id INTEGER REFERENCES outputs(id), sha256 TEXT, token TEXT UNIQUE, slot INTEGER REFERENCES publisher_accounts(slot), candidate_message_id INTEGER CHECK(candidate_message_id>0), reason TEXT, created_at REAL NOT NULL, UNIQUE(chat_id,message_id,part_key), FOREIGN KEY(chat_id,message_id) REFERENCES source_files(chat_id,message_id))""",
+        "CREATE UNIQUE INDEX update_pending_part ON update_requests(part_key) WHERE state<>'posted'",
+        "CREATE UNIQUE INDEX update_active_slot ON update_requests(slot) WHERE state IN ('preparing','sending')",
+    ),
 )
 
 
@@ -255,3 +262,4 @@ class StateV2:
             self.conn.execute("UPDATE jobs SET state='queued',token=NULL WHERE state='active'")
             self.conn.execute("UPDATE publish SET state='ambiguous',updated_at=? WHERE state='claimed'",(time.time(),))
             self.conn.execute("UPDATE publish_attempts SET stage='ambiguous',reason='Interrupted before durable confirmation' WHERE stage IN ('preparing','sending')")
+            self.conn.execute("UPDATE update_requests SET state='ambiguous',reason='Interrupted before durable confirmation' WHERE state IN ('preparing','sending')")
