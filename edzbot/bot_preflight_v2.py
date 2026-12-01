@@ -1,4 +1,4 @@
-"""Read-only preflight for the two publisher bots and control bot.
+"""Read-only preflight for the three publisher bots and control bot.
 
 No send, getUpdates, webhook modification, or change to Telegram permissions.
 Credentials remain in the local environment; errors never contain token URLs.
@@ -42,14 +42,14 @@ def api(token, method, **params):
 
 
 def probe_bots(tokens,destination,control_chat,admins,*,call=api):
-    if len(tokens)!=3 or len(set(tokens))!=3 or destination>=0 or control_chat>=0 or destination==control_chat:
-        raise PreflightError("Three distinct bot tokens and two distinct chats required")
+    if len(tokens)!=4 or len(set(tokens))!=4 or destination>=0 or control_chat>=0 or destination==control_chat:
+        raise PreflightError("Four distinct bot tokens and two distinct chats required")
     if not admins or any(type(x) is not int or x<=0 for x in admins):
         raise PreflightError("Explicit control admin IDs required")
     results=[]
     ids=set()
     for index,token in enumerate(tokens):
-        role=f"publisher{index+1}" if index<2 else "control"
+        role=f"publisher{index+1}" if index<3 else "control"
         def request(method, **params):
             try:
                 return call(token,method,**params)
@@ -60,25 +60,25 @@ def probe_bots(tokens,destination,control_chat,admins,*,call=api):
         if type(uid) is not int or uid<=0 or not me.get("is_bot") or uid in ids:
             raise PreflightError(role+": bot identity not distinct")
         ids.add(uid)
-        chat=destination if index<2 else control_chat
+        chat=destination if index<3 else control_chat
         member=request("getChatMember",chat_id=chat,user_id=uid)
         if member.get("user",{}).get("id")!=uid or member.get("status") not in ("administrator","creator"):
             raise PreflightError(role+": bot administrator membership required")
-        if index<2 and member.get("status")!="creator" and member.get("can_post_messages") is not True:
+        if index<3 and member.get("status")!="creator" and member.get("can_post_messages") is not True:
             raise PreflightError(role+": missing channel posting permission")
-        if index==2:
+        if index==3:
             if request("getWebhookInfo").get("url"):
                 raise PreflightError(role+": existing webhook; operator review required")
             for admin in admins:
                 a=request("getChatMember",chat_id=chat,user_id=admin)
                 if a.get("user",{}).get("id")!=admin or a.get("status") not in ("administrator","creator"):
                     raise PreflightError(role+": whitelisted user must be group administrator")
-        results.append({"role":f"publisher{index+1}" if index<2 else "control","bot_id":uid,
+        results.append({"role":f"publisher{index+1}" if index<3 else "control","bot_id":uid,
                         "chat_id":chat,"permission_probe":"ok"})
     return results
 
 
-TOKEN_NAMES=("PUBLISHER1_BOT_TOKEN","PUBLISHER2_BOT_TOKEN","EDZ_NOTIFY_BOT_TOKEN")
+TOKEN_NAMES=("PUBLISHER1_BOT_TOKEN","PUBLISHER2_BOT_TOKEN","PUBLISHER3_BOT_TOKEN","EDZ_NOTIFY_BOT_TOKEN")
 
 
 def configuration(env):
@@ -90,7 +90,7 @@ def configuration(env):
     for key,token in zip(TOKEN_NAMES,tokens):
         if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+",token):
             raise PreflightError("Invalid token format: "+key)
-    if len(set(tokens))!=3:
+    if len(set(tokens))!=4:
         raise PreflightError("Publisher and control bot tokens must be distinct")
     chats=[]
     for key in ("DEST_CHAT","EDZ_INBOX_CHAT"):
