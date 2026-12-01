@@ -134,7 +134,8 @@ class DownloadManager:
                 FROM volume_plan_members m JOIN volume_plan v USING(chat_id,group_name)
                 JOIN jobs j ON j.id=m.job_id JOIN source_files f ON f.chat_id=j.chat_id AND f.message_id=j.message_id
                 WHERE v.admitted=1 AND j.state IN ('queued','held')""").fetchone()[0]
-            available=self.free_bytes()-self.reserve-reserved-group_reserved
+            process_reserved=self.db.conn.execute("SELECT COALESCE(SUM(p.bytes),0) FROM process_reservation p JOIN jobs j ON j.id=p.job_id WHERE j.state='active'").fetchone()[0]
+            available=self.free_bytes()-self.reserve-reserved-group_reserved-process_reserved
             rows=self.db.conn.execute("""SELECT j.*,f.name,f.kind,f.size_bytes
                 FROM jobs j JOIN source_files f USING(chat_id,message_id) JOIN sources s USING(chat_id)
                 LEFT JOIN download_state d ON d.job_id=j.id
