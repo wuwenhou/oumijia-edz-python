@@ -108,6 +108,7 @@ class Publisher:
                 return None
             row=self.db.conn.execute("""SELECT o.* FROM outputs o JOIN output_validation v ON v.output_id=o.id
                 WHERE v.sha256=o.sha256 AND (v.generated=0 OR v.approval IS NOT NULL)
+                AND NOT EXISTS(SELECT 1 FROM update_requests u WHERE u.chat_id=o.chat_id AND u.message_id=o.message_id)
                 AND NOT EXISTS(SELECT 1 FROM publish p WHERE p.part_key=o.part_key)
                 AND NOT EXISTS(SELECT 1 FROM receipts r WHERE r.destination_id=? AND r.part_key=o.part_key)
                 ORDER BY o.id LIMIT 1""",(self.dest,)).fetchone()
