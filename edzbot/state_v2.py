@@ -47,6 +47,14 @@ MIGRATIONS = (
         """CREATE TABLE member_parts(job_id INTEGER NOT NULL, ordinal INTEGER NOT NULL, part_key TEXT NOT NULL REFERENCES parts(part_key), output_id INTEGER NOT NULL REFERENCES outputs(id), PRIMARY KEY(job_id,ordinal,part_key), FOREIGN KEY(job_id,ordinal) REFERENCES process_members(job_id,ordinal))""",
         """CREATE TABLE process_reservation(job_id INTEGER PRIMARY KEY REFERENCES jobs(id), bytes INTEGER NOT NULL CHECK(bytes>=0))""",
     ),
+    (
+        """CREATE TABLE output_validation(output_id INTEGER PRIMARY KEY REFERENCES outputs(id), sha256 TEXT NOT NULL, generated INTEGER NOT NULL CHECK(generated IN (0,1)), approval TEXT)""",
+        """CREATE TABLE publisher_accounts(slot INTEGER PRIMARY KEY CHECK(slot IN (1,2)), account_id INTEGER NOT NULL UNIQUE CHECK(account_id>0))""",
+        """CREATE TABLE publish_policy(id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0,1)))""",
+        "INSERT INTO publish_policy(id) VALUES(1)",
+        """CREATE TABLE publish_attempts(token TEXT PRIMARY KEY REFERENCES publish(token), slot INTEGER NOT NULL REFERENCES publisher_accounts(slot), stage TEXT NOT NULL CHECK(stage IN ('preparing','sending','ambiguous','held','posted')), candidate_message_id INTEGER CHECK(candidate_message_id>0), reason TEXT, started_at REAL NOT NULL)""",
+        "CREATE UNIQUE INDEX publish_active_slot ON publish_attempts(slot) WHERE stage IN ('preparing','sending')",
+    ),
 )
 
 
@@ -238,3 +246,4 @@ class StateV2:
         with self.tx():
             self.conn.execute("UPDATE jobs SET state='queued',token=NULL WHERE state='active'")
             self.conn.execute("UPDATE publish SET state='ambiguous',updated_at=? WHERE state='claimed'",(time.time(),))
+            self.conn.execute("UPDATE publish_attempts SET stage='ambiguous',reason='Interrupted before durable confirmation' WHERE stage IN ('preparing','sending')")
