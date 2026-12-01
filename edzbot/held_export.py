@@ -118,7 +118,8 @@ class HeldExporter:
             if existing!=sha:
                 raise ExportDeferred("Existing diagnostic copy mismatch")
             return str(dest.relative_to(case)),sha,st.st_size
-        if self.free_bytes()-self.reserve-self._group_reserve()<st.st_size:
+        group_reserved=self._group_reserve()
+        if self.free_bytes()-self.reserve-group_reserved<st.st_size:
             raise ExportDeferred("Disk reserve: copy deferred")
         temp=dest.parent/(".copy-"+uuid.uuid4().hex)
         h=hashlib.sha256()
@@ -128,7 +129,7 @@ class HeldExporter:
                 if _identity(os.fstat(src.fileno()))!=_identity(st):
                     raise ExportDeferred("Source changed before copy")
                 for chunk in iter(lambda:src.read(1024*1024),b""):
-                    if self.free_bytes()-self.reserve-self._group_reserve()<len(chunk):
+                    if self.free_bytes()-self.reserve-group_reserved<len(chunk):
                         raise ExportDeferred("Disk reserve reached")
                     out.write(chunk)
                     h.update(chunk)
@@ -160,7 +161,15 @@ class HeldExporter:
             WHERE o.chat_id=? AND o.message_id=? AND p.state='ambiguous'""",(chat,mid))]
         result["update_errors"]=[dict(r) for r in self.db.conn.execute("""SELECT part_key,state,reason FROM update_requests
             WHERE chat_id=? AND message_id=? AND state IN ('held','ambiguous')""",(chat,mid))]
-        for job in jobs:
+        # Include all locally known volumes belonging to the affected group.
+        related=self.db.conn.execute("""SELECT DISTINCT j.id,j.stage,j.state,d.reason
+            FROM jobs original JOIN volume_plan_members first ON first.job_id=original.id
+            JOIN volume_plan_members m ON m.chat_id=first.chat_id AND m.group_name=first.group_name
+            JOIN jobs j ON j.id=m.job_id LEFT JOIN download_state d ON d.job_id=j.id
+            WHERE original.chat_id=? AND original.message_id=? AND original.stage='download'""",(chat,mid)).fetchall()
+        export_jobs={j["id"]:j for j in [*jobs,*related]}
+        result["related_volume_jobs"]=[dict(j) for j in related]
+        for job in export_jobs.values():
             root=self.incoming if job["stage"]=="download" else self.work
             base=root/str(job["id"])
             bucket="downloads" if job["stage"]=="download" else "work"
