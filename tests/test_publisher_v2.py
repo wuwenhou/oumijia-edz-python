@@ -58,6 +58,7 @@ def system(tmp_path):
                          roots=[tmp_path],max_upload_bytes=100,
                          manifest_reader=lambda p:(p.read_text(),),**kwargs)
     a,b=publisher(1),publisher(2)
+    publisher(3)
     yield db,remote,a,b,tmp_path
     db.close()
 
