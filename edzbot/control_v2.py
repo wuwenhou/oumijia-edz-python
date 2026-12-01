@@ -106,6 +106,9 @@ class Control:
                 SELECT path FROM jobs WHERE chat_id=? AND message_id=?
                 UNION SELECT path FROM outputs WHERE chat_id=? AND message_id=?)""",(chat,mid,chat,mid)).fetchone():
                 raise StateError("Source already cleaned or deletion pending; submit a new document")
+            if self.db.conn.execute("""SELECT 1 FROM publish p JOIN outputs o ON o.id=p.output_id
+                WHERE o.chat_id=? AND o.message_id=? AND p.state<>'posted'""",(chat,mid)).fetchone():
+                raise StateError("Source has an unsettled ordinary publication")
             if self.db.conn.execute("SELECT 1 FROM update_requests WHERE part_key=? AND state<>'posted'",(part,)).fetchone():
                 raise StateError("Part already has a pending update")
             if self.db.conn.execute("SELECT 1 FROM update_requests WHERE chat_id=? AND message_id=? AND part_key=?",(chat,mid,part)).fetchone():
@@ -158,6 +161,20 @@ class Control:
         if cmd=="/queue" and len(args)==1:
             rows=self.db.conn.execute("SELECT id,stage,state FROM jobs WHERE state<>'done' ORDER BY id LIMIT 30").fetchall()
             return "\n".join(f"{r[0]} {r[1]} {r[2]}" for r in rows) or "Queue empty"
+        if cmd=="/downloads" and len(args)==1:
+            rows=self.db.conn.execute("""SELECT j.id,j.state,f.size_bytes,COALESCE(d.durable_bytes,0),d.reason
+                FROM jobs j JOIN source_files f USING(chat_id,message_id)
+                LEFT JOIN download_state d ON d.job_id=j.id WHERE j.stage='download' AND j.state<>'done'
+                ORDER BY CASE j.state WHEN 'active' THEN 0 WHEN 'held' THEN 1 ELSE 2 END,j.id LIMIT 30""").fetchall()
+            return "\n".join(f"{r[0]} {r[1]} {r[3]}/{r[2]} bytes {r[4] or ''}" for r in rows) or "No pending downloads"
+        if cmd=="/publishers" and len(args)==1:
+            rows=self.db.conn.execute("""SELECT a.slot,
+                (SELECT count(*) FROM publish_attempts p WHERE p.slot=a.slot AND p.stage IN ('preparing','sending')),
+                (SELECT count(*) FROM publish_attempts p WHERE p.slot=a.slot AND p.stage='ambiguous'),
+                (SELECT count(*) FROM update_requests u WHERE u.slot=a.slot AND u.state IN ('preparing','sending')),
+                (SELECT count(*) FROM update_requests u WHERE u.slot=a.slot AND u.state='ambiguous')
+                FROM publisher_accounts a ORDER BY a.slot""").fetchall()
+            return "\n".join(f"Publisher {r[0]} active={r[1]+r[3]} ambiguous={r[2]+r[4]}" for r in rows) or "No publisher accounts"
         if cmd=="/errors" and len(args)==1:
             rows=self.db.conn.execute("SELECT id,worker,reason FROM incidents WHERE resolved=0 ORDER BY id DESC LIMIT 20").fetchall()
             return "\n".join(f"{r[0]} {r[1]} {r[2][:120]}" for r in rows) or "No unresolved incidents"
@@ -225,7 +242,7 @@ class Control:
                     return old["result"] or "COMMAND_PENDING_REVIEW"
                 self.db.conn.execute("INSERT INTO control_events(chat_id,message_id,sender_id,state) VALUES(?,?,?,'running')",(chat_id,message_id,sender_id))
             try:
-                result=await self._dispatch(text,sender_id)
+                result=(await self._dispatch(text,sender_id))[:3500]
                 state="done"
             except asyncio.CancelledError:
                 raise
