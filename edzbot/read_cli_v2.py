@@ -19,6 +19,47 @@ from .inventory_verifier_v2 import InventoryVerifier
 import time
 
 
+# Only reviewed, constant messages may be disclosed. Never print arbitrary
+# Telethon exceptions, which may contain credentials or user data.
+SAFE_STATE_REASONS = {
+    "Expected reader user ID required": "EXPECTED_USER_ID_REQUIRED",
+    "Reader login required": "LOGIN_REQUIRED",
+    "Reader identity mismatch": "IDENTITY_MISMATCH",
+    "Chat not allowed": "CHAT_NOT_ALLOWED",
+    "Resolved chat identity mismatch": "CHAT_IDENTITY_MISMATCH",
+    "Protected channel is not eligible": "PROTECTED_CHANNEL",
+    "Channel membership required": "MEMBERSHIP_REQUIRED",
+    "Message chat identity mismatch": "MESSAGE_CHAT_MISMATCH",
+    "Protected message": "PROTECTED_MESSAGE",
+    "Message ID mismatch": "MESSAGE_ID_MISMATCH",
+    "Unsafe session path": "UNSAFE_SESSION_PATH",
+    "Telegram cooldown active": "COOLDOWN_ACTIVE",
+}
+
+
+def diagnostic_reason(exc):
+    if isinstance(exc, StateError):
+        return SAFE_STATE_REASONS.get(str(exc), "STATE_ERROR")
+    if isinstance(exc, BlockingIOError):
+        return "LOCK_BUSY"
+    if isinstance(exc, TimeoutError):
+        return "TIMEOUT"
+    if isinstance(exc, ValueError):
+        return "VALUE_ERROR"
+    return type(exc).__name__
+
+
+async def checked_probe(operation, *, slot, stage, chat=None):
+    try:
+        return await operation
+    except Exception as exc:
+        result={"reader_slot":slot,"stage":stage,"reason":diagnostic_reason(exc)}
+        if chat is not None:
+            result["chat_id"]=chat
+        print(json.dumps(result),file=sys.stderr,flush=True)
+        raise
+
+
 def configuration(slot=1):
     if type(slot) is not int or slot not in (1,2):
         raise ValueError("Reader slot must be 1 or 2")
@@ -86,14 +127,14 @@ async def run(command,data,api_id,api_hash,message_id=None,*,slot=1):
                 cooldown_db.close()
         await asyncio.wait_for(client.connect(),90)
         transport=ReadTransport(client,(*sources,dest))
-        account=await transport.check_account(int(os.environ.get("READER_USER_ID","0")))
+        account=await checked_probe(transport.check_account(int(os.environ.get("READER_USER_ID","0"))),slot=slot,stage="account")
         # Populate the session's peer cache from already accessible dialogs;
         # no dialog messages, captions or titles are printed or stored by us.
-        await asyncio.wait_for(client.get_dialogs(),180)
+        await checked_probe(asyncio.wait_for(client.get_dialogs(),180),slot=slot,stage="dialogs")
         peers=(dest,) if command in ('inventory','retry-inventory') else (*sources,dest)
         for peer in peers:
-            newest=await transport.get_messages(peer,limit=1)
-            print(json.dumps({"chat_id":peer,"role":"destination" if peer==dest else "source",
+            newest=await checked_probe(transport.get_messages(peer,limit=1),slot=slot,stage="destination" if peer==dest else "source",chat=peer)
+            print(json.dumps({"reader_slot":slot,"chat_id":peer,"role":"destination" if peer==dest else "source",
                               "latest_message_id":newest[0].id if newest else 0,"read_access":"ok"}),flush=True)
         if command=="probe":
             print(json.dumps({"reader_slot":slot,"reader_user_id":account,"mode":"read-only","result":"ok"}))
@@ -169,7 +210,7 @@ def main():
             asyncio.run(run(args.command,data,api_id,api_hash,args.message_id,slot=args.reader))
     except (Exception,KeyboardInterrupt) as exc:
         # Do not leak credentials, phone numbers or Telegram exception payloads.
-        print("READ_ONLY_STOPPED: "+type(exc).__name__,file=sys.stderr)
+        print("READ_ONLY_STOPPED: "+diagnostic_reason(exc),file=sys.stderr)
         raise SystemExit(1)
 
 
