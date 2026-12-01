@@ -178,11 +178,14 @@ class Processor:
             # Canonical names ensure 7z sees one consistent, ordered set.
             name="archive.7z."+str(r["volume_index"]).zfill(3)
             target=stage/name
-            if target.exists():
-                if target.is_symlink() or not os.path.samefile(source,target):
+            # incoming and work are distinct bind mounts; hardlinks can fail
+            # with EXDEV. Only our private, verified read-only volume aliases
+            # are symlinks; archive member links remain forbidden.
+            if target.exists() or target.is_symlink():
+                if not target.is_symlink() or target.resolve(strict=True)!=source:
                     raise ProcessingHeld("Unexpected staged volume")
             else:
-                os.link(source,target)
+                target.symlink_to(source)
             fingerprints.append((r["volume_index"],r["final_sha"]))
             first=first or target
         _fsync_dir(stage)
