@@ -203,17 +203,21 @@ class Control:
         if cmd=="/pause" and len(args)==1:
             with self.db.tx():
                 self.db.conn.execute("UPDATE runtime_control SET paused=1 WHERE id=1")
+                self.db.conn.execute("INSERT INTO scanner_control VALUES('operator_paused',1) ON CONFLICT(key) DO UPDATE SET value=1")
             return "PAUSED: active work may finish; no new claims"
         if cmd=="/pause_upload" and len(args)==1:
             set_publish_enabled(self.db,self.dest,False)
+            with self.db.tx(): self.db.conn.execute("INSERT INTO scanner_control VALUES('operator_upload',0) ON CONFLICT(key) DO UPDATE SET value=0")
             return "UPLOAD_DISABLED"
         if cmd=="/resume_upload" and len(args)==1:
             set_publish_enabled(self.db,self.dest,True)
+            with self.db.tx(): self.db.conn.execute("INSERT INTO scanner_control VALUES('operator_upload',1) ON CONFLICT(key) DO UPDATE SET value=1")
             return "UPLOAD_ENABLED"
         if cmd=="/resume" and len(args)==1:
             if self.resume is None:
                 raise StateError("Supervisor not connected")
             self.resume()
+            with self.db.tx(): self.db.conn.execute("INSERT INTO scanner_control VALUES('operator_paused',0) ON CONFLICT(key) DO UPDATE SET value=0")
             return "RESUMED (upload policy unchanged)"
         if cmd=="/scan" and len(args)==1:
             if self.notify_scan is None:

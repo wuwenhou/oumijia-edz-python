@@ -16,7 +16,7 @@ from .state_v2 import StateV2, StateError
 from .supervisor_v2 import InstanceLock, Supervisor
 from .source_scanner import SourceScanner
 from .telegram_read_v2 import ReadTransport
-from .destination_inventory import DestinationInventory
+from .destination_inventory import DestinationInventory, InventoryResult
 from .caption_inventory_v2 import CaptionInventoryVerifier
 from .download_manager import DownloadManager
 from .processor_v2 import Processor
@@ -125,9 +125,11 @@ async def run(db,data,owner):
         updates=[UpdatePublisher(p) for p in publishers]
         supervisor=Supervisor(db,owner)
         cleanup=Cleanup(db,incoming,work,dest,enabled=True,caption_duplicates=caption_duplicates)
-        prior_pause=bool(db.conn.execute("SELECT paused FROM runtime_control").fetchone()[0])
-        prior_upload=bool(db.conn.execute("SELECT enabled FROM publish_policy").fetchone()[0])
-        first=not db.conn.execute("SELECT 1 FROM scanner_control WHERE key='production_started'").fetchone()
+        with db.tx():
+            db.conn.execute("INSERT OR IGNORE INTO scanner_control VALUES('operator_paused',0)")
+            db.conn.execute("INSERT OR IGNORE INTO scanner_control VALUES('operator_upload',1)")
+        def wanted(key):
+            return bool(db.conn.execute("SELECT value FROM scanner_control WHERE key=?",(key,)).fetchone()[0])
         supervisor.startup(cleanup)
         with db.tx():
             db.conn.execute("UPDATE publish_policy SET enabled=0")
@@ -147,9 +149,24 @@ async def run(db,data,owner):
             result=await inventory.scan(dest)
             log(worker="inventory",cursor=result.cursor,complete=result.complete,unresolved=result.unresolved)
             return result
-        result=await catchup()
-        while not result.complete and result.unresolved==0 and not cooldown(db):
-            result=await catchup()
+        def unsettled():
+            return bool(db.conn.execute("SELECT 1 FROM publish WHERE state IN ('claimed','ambiguous')").fetchone()
+                or db.conn.execute("SELECT 1 FROM update_requests WHERE state IN ('preparing','sending','ambiguous')").fetchone())
+        def inventory_state():
+            p=db.conn.execute("SELECT cursor FROM inventory_progress WHERE chat_id=?",(dest,)).fetchone()
+            return InventoryResult(p[0] if p else 0,stat(db,dest)["unresolved"],_inventory_ready(db,dest))
+        result=inventory_state()
+        if not unsettled():
+            try:
+                result=await catchup()
+                while not result.complete and result.unresolved==0 and not cooldown(db):
+                    result=await catchup()
+            except Exception as exc:
+                record_flood(db,exc)
+                log(worker="inventory",error=diagnostic_reason(exc))
+                result=inventory_state()
+        else:
+            log(worker="inventory",state="deferred_pending_reconciliation")
         scanner=SourceScanner(db,readers[0])
         def enable_source(chat):
             for r in readers:
@@ -189,17 +206,20 @@ async def run(db,data,owner):
                     log(worker="control",error=diagnostic_reason(exc))
         # Only successful inventory opens the duplicate gate. A bad caption is
         # not silently promoted to a verified historical Part.
-        if result.complete and (first or prior_upload):
+        if result.complete and wanted("operator_upload"):
             set_publish_enabled(db,dest,True)
-        if (first or not prior_pause) and not db.conn.execute("SELECT 1 FROM incidents WHERE resolved=0").fetchone():
+        if not wanted("operator_paused") and not db.conn.execute("SELECT 1 FROM incidents WHERE resolved=0").fetchone():
             supervisor.resume()
         with db.tx():
             db.conn.execute("INSERT OR IGNORE INTO scanner_control VALUES('production_started',1)")
         log(state="started",structural_auto=structural,caption_duplicate_cleanup=caption_duplicates,**stat(db,dest))
         async def worker(name,operation,idle):
+            supervisor.expect(name,86400)
             while True:
                 try:
+                    supervisor.heartbeat(name)
                     result=await operation()
+                    supervisor.heartbeat(name,"idle")
                     if result not in (None,False,{},[]):
                         log(worker=name,result=str(result)[:300])
                 except asyncio.CancelledError: raise
@@ -208,19 +228,57 @@ async def run(db,data,owner):
                     log(worker=name,error=diagnostic_reason(exc))
                     await asyncio.sleep(15)
                 await asyncio.sleep(max(idle,cooldown(db)) if name.startswith(("reader","publisher")) else idle)
+        local_lock=asyncio.Lock()
         async def process():
             def job():
                 own=StateV2(data/"state-v2.sqlite3")
                 try: return Processor(own,incoming,work).run_once()
                 finally: own.close()
-            return await asyncio.to_thread(job)
+            async with local_lock:
+                return await asyncio.to_thread(job)
         async def clean():
             def job():
                 own=StateV2(data/"state-v2.sqlite3")
                 try: return Cleanup(own,incoming,work,dest,enabled=True,caption_duplicates=caption_duplicates).run_once()
                 finally: own.close()
-            result=await asyncio.to_thread(job)
+            async with local_lock:
+                result=await asyncio.to_thread(job)
             return len(result) or None
+        async def export_held():
+            if not db.conn.execute("SELECT 1 FROM jobs WHERE state='held'").fetchone() and not unsettled():
+                return None
+            if not db.conn.execute("SELECT paused FROM runtime_control").fetchone()[0]:
+                supervisor.pause()
+            try:
+                for _ in range(60):
+                    if not (db.conn.execute("SELECT 1 FROM jobs WHERE state='active'").fetchone()
+                        or db.conn.execute("SELECT 1 FROM publish_attempts WHERE stage IN ('preparing','sending')").fetchone()
+                        or db.conn.execute("SELECT 1 FROM update_requests WHERE state IN ('preparing','sending')").fetchone()):
+                        break
+                    await asyncio.sleep(5)
+                else:
+                    return "held_export_deferred_active_work"
+                def export():
+                    own=StateV2(data/"state-v2.sqlite3")
+                    try: return len(HeldExporter(own,incoming,work,held).run_once())
+                    finally: own.close()
+                async with local_lock:
+                    return await asyncio.to_thread(export)
+            finally:
+                if not wanted("operator_paused") and not db.conn.execute("SELECT 1 FROM incidents WHERE resolved=0").fetchone():
+                    supervisor.resume()
+        async def retry_inventory():
+            if _inventory_ready(db,dest) or unsettled() or cooldown(db):
+                return None
+            # Only historical metadata, no media downloads. Keep publish disabled
+            # until the initial bounded inventory is complete and conflicts resolved.
+            with db.tx(): db.conn.execute("UPDATE publish_policy SET enabled=0")
+            for row in db.conn.execute("SELECT message_id FROM inventory_unresolved WHERE destination_id=? ORDER BY message_id LIMIT 100",(dest,)).fetchall():
+                await inventory.retry_unresolved(dest,row[0])
+            result=await catchup()
+            if result.complete and wanted("operator_upload"):
+                set_publish_enabled(db,dest,True)
+            return {"cursor":result.cursor,"complete":result.complete,"unresolved":result.unresolved}
         async def send(p,u):
             # Reconcile at most one pending request per cycle before admitting new ones.
             for table,field,adapter in (("publish_attempts","stage",p),("update_requests","state",u)):
@@ -239,6 +297,8 @@ async def run(db,data,owner):
             if not cooldown(db) and _inventory_ready(db,dest):
                 await plan_observed(db,managers[0],readers[0],seen)
         async def report():
+            stale=supervisor.watchdog()
+            if stale: log(worker="watchdog",stale=stale)
             status=stat(db,dest)
             log(worker="status",**status)
             if not cooldown(db):
@@ -259,7 +319,9 @@ async def run(db,data,owner):
         tasks.extend([asyncio.create_task(worker("cleanup",clean,10)),
             asyncio.create_task(worker("volumes",volumes,300)),
             asyncio.create_task(worker("status",report,900)),
-            asyncio.create_task(worker("backup",backup,3600))])
+            asyncio.create_task(worker("backup",backup,3600)),
+            asyncio.create_task(worker("held_export",export_held,3600)),
+            asyncio.create_task(worker("inventory_retry",retry_inventory,900))])
         await asyncio.gather(*tasks)
     finally:
         for task in tasks: task.cancel()
@@ -276,10 +338,15 @@ def main():
     with InstanceLock(data/"edzbot.lock"),InstanceLock(data/"runtime.lock") as owner:
         db=StateV2(data/"state-v2.sqlite3")
         try:
+            if cooldown(db):
+                log(state="cooldown",seconds=round(cooldown(db)))
+                time.sleep(cooldown(db))
             asyncio.run(run(db,data,owner))
         except KeyboardInterrupt: pass
         except Exception as exc:
+            record_flood(db,exc)
             log(state="stopped",error=diagnostic_reason(exc))
+            time.sleep(max(30,min(3600,cooldown(db))))
             raise SystemExit(1) from None
         finally: db.close()
 

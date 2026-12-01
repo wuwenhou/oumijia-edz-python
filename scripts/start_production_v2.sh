@@ -64,6 +64,7 @@ try:
 finally:
     for fd in reversed(fds): os.close(fd)
 PY
+install -d -m 0750 -o 10001 -g 10001 "$base/held"
 docker run -d --name edz-v2-production --restart unless-stopped \
   --read-only --tmpfs /tmp:rw,nosuid,nodev,size=512m,mode=1777 \
   --memory 5g --cpus 2 --security-opt no-new-privileges \
@@ -71,6 +72,6 @@ docker run -d --name edz-v2-production --restart unless-stopped \
   --env-file "$base/config/edz.env" -e DATA_DIR=/data -e MAX_GROUP_GIB=150 \
   -e READER_USER_ID_1="$1" -e READER_USER_ID_2="$2" \
   -e EDZ_AUTO_STRUCTURAL=true -e EDZ_CAPTION_DUPLICATE_CLEANUP=true \
-  -v "$data:/data" "$image" python -m edzbot.production_runtime_v2
+  -v "$data:/data" -v "$base/held:/data/held" "$image" python -m edzbot.production_runtime_v2
 docker ps --filter name=edz-v2-production
 echo "Follow actual production status: docker logs -f --tail 50 edz-v2-production"

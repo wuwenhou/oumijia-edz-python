@@ -54,8 +54,9 @@ class TelegramPublisherTransport:
         caption=f"EPLAN EDZ\nPart: {key}\nFile: {filename}\nSHA-256: {sha}\nRequest: {token}"
         if len(caption)>1024:
             raise PublishHeld("Caption exceeds Telegram limit")
+        uploaded=await self.bot.upload_file(str(path))
         await self.pacer.wait()
-        sent=await self.bot.send_file(self.peer,str(path),caption=caption,parse_mode=None,
+        sent=await self.bot.send_file(self.peer,uploaded,caption=caption,parse_mode=None,
             force_document=True,attributes=[DocumentAttributeFilename(filename)])
         if not sent or sent.chat_id!=self.dest or not sent.document or sent.document.size!=path.stat().st_size:
             raise PublishHeld("Upload acknowledgement mismatch")
