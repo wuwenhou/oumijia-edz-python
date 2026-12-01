@@ -59,7 +59,7 @@ class SourceScanner:
 
     def _begin(self, chat_id):
         with self.db.tx():
-            row = self.db.conn.execute("SELECT checkpoint FROM sources WHERE chat_id=? AND enabled=1", (chat_id,)).fetchone()
+            row = self.db.conn.execute("SELECT checkpoint FROM sources WHERE chat_id=? AND enabled=1 AND chat_id NOT IN (SELECT chat_id FROM manual_sources)", (chat_id,)).fetchone()
             if row is None:
                 raise StateError("Source unknown or disabled")
             self.db.conn.execute("INSERT OR IGNORE INTO source_scan_status(chat_id) VALUES(?)", (chat_id,))
@@ -135,7 +135,7 @@ class SourceScanner:
             raise ValueError("poll_seconds must be positive")
         while True:
             self._wake.clear()
-            ids = [r[0] for r in self.db.conn.execute("SELECT chat_id FROM sources WHERE enabled=1 ORDER BY chat_id")]
+            ids = [r[0] for r in self.db.conn.execute("SELECT chat_id FROM sources WHERE enabled=1 AND chat_id NOT IN (SELECT chat_id FROM manual_sources) ORDER BY chat_id")]
             for chat_id in ids:
                 if self._cooldown() > self.clock():
                     break
