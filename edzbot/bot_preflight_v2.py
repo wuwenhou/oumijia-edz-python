@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -27,10 +28,16 @@ def api(token, method, **params):
     try:
         with urllib.request.urlopen(req,timeout=45) as reply:
             result=json.load(reply)
+    except urllib.error.HTTPError as exc:
+        # Never echo HTTPError, response text, or the URL containing the token.
+        code=exc.code
+        hint={400:"invalid request or chat ID",401:"invalid or revoked token",403:"bot access denied",
+              404:"invalid API endpoint or token",429:"rate limited; stop and respect Telegram cooldown"}.get(code,"HTTP failure")
+        raise PreflightError(f"{method}: HTTP {code} ({hint})") from None
     except Exception:
-        raise PreflightError("Bot API request failed: "+method) from None
-    if not result.get("ok"):
-        raise PreflightError("Bot API rejected "+method)
+        raise PreflightError("Bot API connection or response failure: "+method) from None
+    if not isinstance(result,dict) or not result.get("ok") or not isinstance(result.get("result"),dict):
+        raise PreflightError("Bot API rejected or malformed response: "+method)
     return result["result"]
 
 
@@ -42,40 +49,76 @@ def probe_bots(tokens,destination,control_chat,admins,*,call=api):
     results=[]
     ids=set()
     for index,token in enumerate(tokens):
-        me=call(token,"getMe")
+        role=f"publisher{index+1}" if index<2 else "control"
+        def request(method, **params):
+            try:
+                return call(token,method,**params)
+            except PreflightError as exc:
+                raise PreflightError(role+": "+str(exc)) from None
+        me=request("getMe")
         uid=me.get("id")
         if type(uid) is not int or uid<=0 or not me.get("is_bot") or uid in ids:
-            raise PreflightError("Bot identity not distinct")
+            raise PreflightError(role+": bot identity not distinct")
         ids.add(uid)
         chat=destination if index<2 else control_chat
-        member=call(token,"getChatMember",chat_id=chat,user_id=uid)
+        member=request("getChatMember",chat_id=chat,user_id=uid)
         if member.get("user",{}).get("id")!=uid or member.get("status") not in ("administrator","creator"):
-            raise PreflightError("Bot administrator membership required")
+            raise PreflightError(role+": bot administrator membership required")
         if index<2 and member.get("status")!="creator" and member.get("can_post_messages") is not True:
-            raise PreflightError("Publisher lacks channel posting permission")
+            raise PreflightError(role+": missing channel posting permission")
         if index==2:
-            if call(token,"getWebhookInfo").get("url"):
-                raise PreflightError("Control bot already has webhook; operator review required")
+            if request("getWebhookInfo").get("url"):
+                raise PreflightError(role+": existing webhook; operator review required")
             for admin in admins:
-                a=call(token,"getChatMember",chat_id=chat,user_id=admin)
+                a=request("getChatMember",chat_id=chat,user_id=admin)
                 if a.get("user",{}).get("id")!=admin or a.get("status") not in ("administrator","creator"):
-                    raise PreflightError("Whitelisted user must be control group administrator")
+                    raise PreflightError(role+": whitelisted user must be group administrator")
         results.append({"role":f"publisher{index+1}" if index<2 else "control","bot_id":uid,
                         "chat_id":chat,"permission_probe":"ok"})
     return results
 
 
+TOKEN_NAMES=("PUBLISHER1_BOT_TOKEN","PUBLISHER2_BOT_TOKEN","EDZ_NOTIFY_BOT_TOKEN")
+
+
+def configuration(env):
+    required=(*TOKEN_NAMES,"DEST_CHAT","EDZ_INBOX_CHAT","EDZ_INBOX_USER_IDS")
+    missing=[key for key in required if not env.get(key,"").strip()]
+    if missing:
+        raise PreflightError("Missing configuration: "+", ".join(missing))
+    tokens=[env[key].strip() for key in TOKEN_NAMES]
+    for key,token in zip(TOKEN_NAMES,tokens):
+        if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+",token):
+            raise PreflightError("Invalid token format: "+key)
+    if len(set(tokens))!=3:
+        raise PreflightError("Publisher and control bot tokens must be distinct")
+    chats=[]
+    for key in ("DEST_CHAT","EDZ_INBOX_CHAT"):
+        raw=env[key].strip()
+        if not re.fullmatch(r"-[1-9][0-9]*",raw):
+            raise PreflightError("Expected negative numeric chat ID: "+key)
+        chats.append(int(raw))
+    if chats[0]==chats[1]:
+        raise PreflightError("Destination and control chat must differ")
+    raw=env["EDZ_INBOX_USER_IDS"].split(",")
+    if any(not re.fullmatch(r"[1-9][0-9]*",item.strip()) for item in raw):
+        raise PreflightError("Expected positive comma-separated IDs: EDZ_INBOX_USER_IDS")
+    return tokens,*chats,[int(item.strip()) for item in raw]
+
+
 def main():
     try:
-        tokens=[os.environ.get(k,"") for k in ("PUBLISHER1_BOT_TOKEN","PUBLISHER2_BOT_TOKEN","EDZ_NOTIFY_BOT_TOKEN")]
-        dest=int(os.environ["DEST_CHAT"])
-        control=int(os.environ["EDZ_INBOX_CHAT"])
-        admins=[int(x.strip()) for x in os.environ["EDZ_INBOX_USER_IDS"].split(",") if x.strip()]
+        tokens,dest,control,admins=configuration(os.environ)
         for row in probe_bots(tokens,dest,control,admins):
             print(json.dumps(row),flush=True)
+    except PreflightError as exc:
+        # All PreflightError messages above are static or contain only safe
+        # variable names, fixed role/method names and numeric HTTP status.
+        print("BOT_PREFLIGHT_STOPPED: "+str(exc),flush=True)
+        raise SystemExit(1) from None
     except Exception as exc:
-        print("BOT_PREFLIGHT_STOPPED: "+type(exc).__name__)
-        raise SystemExit(1)
+        print("BOT_PREFLIGHT_STOPPED: "+type(exc).__name__,flush=True)
+        raise SystemExit(1) from None
 
 
 if __name__=="__main__":
