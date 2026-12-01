@@ -1,7 +1,6 @@
 """Phase 3: read-only, resumable destination inventory.
 
-The verifier is an async adapter returning manifest keys after inspecting the
-actual remote EDZ. Never pass a filename/caption-derived implementation.
+The verifier returns Part keys. Caption-only evidence is marked separately.
 Run under an exclusive instance lock with destination writers disabled.
 """
 from __future__ import annotations
@@ -54,8 +53,9 @@ class InventoryResult:
 
 
 class DestinationInventory:
-    def __init__(self, db: StateV2, client, verifier, *, on_progress=None):
+    def __init__(self, db: StateV2, client, verifier, *, on_progress=None, caption_only=False):
         self.db, self.client, self.verifier = db, client, verifier
+        self.caption_only=caption_only
         self.lock = asyncio.Lock()
         self.on_progress = on_progress
 
@@ -118,7 +118,11 @@ class DestinationInventory:
             elif keys is not None:
                 for key in keys:
                     self.db._part(key)
-                    self.db.conn.execute("INSERT OR IGNORE INTO receipts VALUES(?,?,?,'inventory')",(chat,mid,key))
+                    inserted=self.db.conn.execute("INSERT OR IGNORE INTO receipts VALUES(?,?,?,'inventory')",(chat,mid,key))
+                    if self.caption_only and inserted.rowcount:
+                        self.db.conn.execute("INSERT INTO inventory_caption_evidence VALUES(?,?,?)",(chat,mid,key))
+                    elif not self.caption_only:
+                        self.db.conn.execute("DELETE FROM inventory_caption_evidence WHERE destination_id=? AND message_id=? AND part_key=?",(chat,mid,key))
                 self.db.conn.execute("DELETE FROM inventory_unresolved WHERE destination_id=? AND message_id=?",(chat,mid))
             elif not advance:
                 raise StateError("Unresolved document cannot become a non-document")

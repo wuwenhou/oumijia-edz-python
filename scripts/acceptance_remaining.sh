@@ -37,7 +37,8 @@ try:
     with sqlite3.connect(f"file:{data/'state-v2.sqlite3'}?mode=ro",uri=True) as src:
         assert src.execute("PRAGMA integrity_check").fetchall()==[("ok",)],"SQLite integrity failure"
         assert not src.execute("PRAGMA foreign_key_check").fetchall(),"Foreign key failure"
-        assert src.execute("PRAGMA user_version").fetchone()[0]==13,"Unexpected schema"
+        schema=src.execute("PRAGMA user_version").fetchone()[0]
+        assert schema in (13,14),"Unexpected schema"
         assert src.execute("SELECT paused FROM runtime_control WHERE id=1").fetchone()==(1,),"Runtime not paused"
         assert src.execute("SELECT enabled FROM publish_policy WHERE id=1").fetchone()==(0,),"Upload enabled"
         assert not src.execute("SELECT 1 FROM jobs WHERE state='active'").fetchone(),"Active jobs"
@@ -53,7 +54,7 @@ try:
         dfd=os.open(backups,os.O_RDONLY|os.O_DIRECTORY)
         try: os.fsync(dfd)
         finally: os.close(dfd)
-        print(json.dumps({"backup":str(path),"integrity":"ok","schema":13,"catalog_files":src.execute("SELECT count(*) FROM source_files").fetchone()[0]}))
+        print(json.dumps({"backup":str(path),"integrity":"ok","schema":schema,"catalog_files":src.execute("SELECT count(*) FROM source_files").fetchone()[0]}))
 finally:
     for fd in reversed(fds): os.close(fd)
 PY
@@ -66,8 +67,8 @@ echo "===== EXISTING SESSIONS AND BOT PERMISSIONS ====="
 "${live[@]}" -e "READER_USER_ID=$reader2" "$image" python -m edzbot.read_cli_v2 probe --reader 2
 echo "===== CATALOG / CHECKPOINT REFRESH ====="
 "${live[@]}" -e "READER_USER_ID=$reader1" "$image" python -m edzbot.read_cli_v2 catalog --reader 1
-echo "===== DESTINATION MANIFEST INVENTORY ====="
-echo "This downloads destination EDZ files one at a time for manifest verification, potentially a large transfer."
+echo "===== DESTINATION CAPTION INVENTORY ====="
+echo "Reads Part: lines in destination EDZ captions. No document downloads."
 echo "Stop all destination writers, edits and deletions; proceed only with authorization to inspect these documents."
 read -r -p "Type FROZEN to confirm: " answer
 [[ "$answer" == FROZEN ]] || { echo "Inventory not started; production remains stopped"; exit 2; }
@@ -85,7 +86,7 @@ with sqlite3.connect("file:/data/state-v2.sqlite3?mode=ro",uri=True) as db:
     paused=db.execute("SELECT paused FROM runtime_control WHERE id=1").fetchone()[0]
     upload=db.execute("SELECT enabled FROM publish_policy WHERE id=1").fetchone()[0]
     ok=bool(integrity and sources.issubset(complete) and row and row[0]==1 and unresolved==0 and paused==1 and upload==0)
-    print(json.dumps({"sqlite_integrity":integrity,"catalog_complete":sources.issubset(complete),"inventory_complete":bool(row and row[0]),"unresolved":unresolved,"destination_highwater":row[1] if row else None,"verified_destination_parts":db.execute("SELECT count(DISTINCT part_key) FROM receipts WHERE destination_id=?",(dest,)).fetchone()[0],"control_source_overlap":control in sources,"offline_integration":"pass","source_live_download":"not_tested","runtime_foundation":"not_implemented","live_runtime_integration":"not_accepted","production":"stopped","paused":paused,"publish_enabled":bool(upload),"available_acceptance_complete":ok}))
+    print(json.dumps({"sqlite_integrity":integrity,"catalog_complete":sources.issubset(complete),"inventory_complete":bool(row and row[0]),"unresolved":unresolved,"destination_highwater":row[1] if row else None,"indexed_destination_parts":db.execute("SELECT count(DISTINCT part_key) FROM receipts WHERE destination_id=?",(dest,)).fetchone()[0],"control_source_overlap":control in sources,"offline_integration":"pass","source_live_download":"not_tested","runtime_foundation":"not_implemented","live_runtime_integration":"not_accepted","production":"stopped","paused":paused,"publish_enabled":bool(upload),"available_acceptance_complete":ok}))
     sys.exit(0 if ok else 2)
 '
 echo "Available acceptance complete. Production remains stopped; live source download and runtime implementation are outstanding."

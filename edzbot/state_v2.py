@@ -112,6 +112,14 @@ MIGRATIONS = (
         "CREATE UNIQUE INDEX update_pending_part ON update_requests(part_key) WHERE state<>'posted'",
         "CREATE UNIQUE INDEX update_active_slot ON update_requests(slot) WHERE state IN ('preparing','sending')",
     ),
+    (
+        """CREATE TABLE inventory_caption_evidence(
+            destination_id INTEGER NOT NULL, message_id INTEGER NOT NULL, part_key TEXT NOT NULL,
+            PRIMARY KEY(destination_id,message_id,part_key),
+            FOREIGN KEY(destination_id,message_id,part_key) REFERENCES receipts(destination_id,message_id,part_key))""",
+        "UPDATE publish_policy SET enabled=0",
+        "UPDATE runtime_control SET paused=1",
+    ),
 )
 
 

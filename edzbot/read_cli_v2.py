@@ -15,7 +15,7 @@ from .supervisor_v2 import InstanceLock
 from .source_scanner import SourceScanner
 from .telegram_read_v2 import ReadTransport
 from .destination_inventory import DestinationInventory
-from .inventory_verifier_v2 import InventoryVerifier
+from .caption_inventory_v2 import CaptionInventoryVerifier
 import time
 
 
@@ -193,16 +193,16 @@ async def run(command,data,api_id,api_hash,message_id=None,*,slot=1):
                 db.conn.execute("UPDATE publish_policy SET enabled=0 WHERE id=1")
             db.bind_destination(dest)
             if command in ("inventory","retry-inventory"):
-                verifier=InventoryVerifier(transport,dest,data/"inventory-scratch")
-                inventory=DestinationInventory(db,transport,verifier,on_progress=lambda cursor,snapshot:
-                    print(json.dumps({"inventory_cursor":cursor,"snapshot":snapshot}),flush=True))
+                verifier=CaptionInventoryVerifier(dest)
+                inventory=DestinationInventory(db,transport,verifier,caption_only=True,on_progress=lambda cursor,snapshot:
+                    print(json.dumps({"inventory_cursor":cursor,"snapshot":snapshot,"mode":"caption-only"}),flush=True))
                 if command=="retry-inventory":
                     try:
                         result=await inventory.retry_unresolved(dest,message_id)
                     except Exception as exc:
                         record_flood(db,exc)
                         raise
-                    print(json.dumps({"message_id":message_id,"verified":result}))
+                    print(json.dumps({"message_id":message_id,"caption_indexed":result}))
                     return
                 current=db.conn.execute("SELECT complete,highwater FROM destination WHERE chat_id=?",(dest,)).fetchone()
                 if current["complete"]:
@@ -220,7 +220,7 @@ async def run(command,data,api_id,api_hash,message_id=None,*,slot=1):
                     record_flood(db,exc)
                     raise
                 print(json.dumps({"cursor":result.cursor,"unresolved":result.unresolved,
-                                  "inventory_complete":result.complete,"publish_enabled":False}),flush=True)
+                                  "inventory_complete":result.complete,"mode":"caption-only","downloaded_bytes":0,"publish_enabled":False}),flush=True)
                 return
             scanner=SourceScanner(db,transport)
             for peer in sources:

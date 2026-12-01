@@ -19,7 +19,7 @@ def populate(s, chat=-1001, mid=1, part='ABC.1'):
 
 
 def test_schema(db):
-    assert db.conn.execute('PRAGMA user_version').fetchone()[0]==13
+    assert db.conn.execute('PRAGMA user_version').fetchone()[0]==14
     assert db.conn.execute('PRAGMA journal_mode').fetchone()[0]=='wal'
     assert db.conn.execute('PRAGMA foreign_keys').fetchone()[0]==1
 
@@ -30,7 +30,7 @@ def test_migrate_v1(tmp_path):
     c.execute('PRAGMA user_version=1'); c.execute('INSERT INTO sources(chat_id) VALUES(-1001)'); c.commit(); c.close()
     s=StateV2(p)
     assert s.conn.execute('SELECT chat_id FROM sources').fetchone()[0]==-1001
-    assert s.conn.execute('PRAGMA user_version').fetchone()[0]==13
+    assert s.conn.execute('PRAGMA user_version').fetchone()[0]==14
     s.close()
 
 
@@ -133,7 +133,7 @@ def test_four_publisher_migration_preserves_uncertain_attempts(tmp_path,old_vers
         c.execute("UPDATE publish_policy SET enabled=1")
     db=StateV2(p)
     try:
-        assert db.conn.execute("PRAGMA user_version").fetchone()[0]==13
+        assert db.conn.execute("PRAGMA user_version").fetchone()[0]==14
         assert not db.conn.execute("PRAGMA foreign_key_check").fetchall()
         assert tuple(db.conn.execute("SELECT slot,stage,candidate_message_id FROM publish_attempts").fetchone())==(1,"ambiguous",99)
         assert tuple(db.conn.execute("SELECT slot,state FROM update_requests").fetchone())==(2,"ambiguous")

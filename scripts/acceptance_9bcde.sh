@@ -78,7 +78,7 @@ read -r -p "Type BACKED_UP only after verifying an offline SQLite backup (or con
 [[ "$backup_answer" == BACKED_UP ]] || { echo "Catalog not started"; exit 2; }
 echo "===== 9E: SOURCE METADATA CATALOG ====="
 "${live[@]}" -e "READER_USER_ID=$reader" "$image" python -m edzbot.read_cli_v2 catalog --reader 1
-echo "===== 9E: DESTINATION MANIFEST INVENTORY ====="
+echo "===== 9E: DESTINATION CAPTION INVENTORY (NO DOWNLOADS) ====="
 echo "Stop ALL other writers/edits/deletions on destination before continuing."
 read -r -p "Type FROZEN only if destination is actually frozen and redistribution is authorized: " answer
 [[ "$answer" == FROZEN ]] || { echo "Destination inventory not started"; exit 2; }

@@ -58,7 +58,7 @@ class Cleanup:
             return False
         return self.db.conn.execute("""SELECT 1 FROM receipts r
             WHERE r.destination_id=? AND r.part_key=? AND
-            (r.origin='inventory' OR EXISTS(
+            ((r.origin='inventory' AND NOT EXISTS(SELECT 1 FROM inventory_caption_evidence e WHERE e.destination_id=r.destination_id AND e.message_id=r.message_id AND e.part_key=r.part_key)) OR EXISTS(
                 SELECT 1 FROM upload_proofs u JOIN publish p ON p.destination_id=u.destination_id AND p.part_key=u.part_key
                 JOIN publish_attempts a ON a.token=p.token JOIN outputs o ON o.id=p.output_id
                 WHERE u.destination_id=r.destination_id AND u.message_id=r.message_id AND u.part_key=r.part_key
