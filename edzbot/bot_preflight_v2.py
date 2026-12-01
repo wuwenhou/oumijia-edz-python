@@ -87,7 +87,7 @@ TOKEN_NAMES=tuple(f"PUBLISHER_BOT_TOKEN_{slot}" for slot in range(1,5))
 
 
 def configuration(env):
-    required=(*TOKEN_NAMES,"EDZ_NOTIFY_BOT_TOKEN","DEST_CHAT","EDZ_INBOX_CHAT","EDZ_INBOX_USER_IDS")
+    required=(*TOKEN_NAMES,"DEST_CHAT","EDZ_INBOX_CHAT","EDZ_INBOX_USER_IDS")
     missing=[key for key in required if not env.get(key,"").strip()]
     if missing:
         raise PreflightError("Missing configuration: "+", ".join(missing))
@@ -97,8 +97,7 @@ def configuration(env):
             raise PreflightError("Invalid token format: "+key)
     if len(set(tokens))!=4:
         raise PreflightError("Four publisher tokens must be distinct")
-    if env["EDZ_NOTIFY_BOT_TOKEN"].strip()!=tokens[3]:
-        raise PreflightError("EDZ_NOTIFY_BOT_TOKEN must equal PUBLISHER_BOT_TOKEN_4")
+    # Publisher 4 is the control identity; ignore any obsolete notify token.
     chats=[]
     for key in ("DEST_CHAT","EDZ_INBOX_CHAT"):
         raw=env[key].strip()

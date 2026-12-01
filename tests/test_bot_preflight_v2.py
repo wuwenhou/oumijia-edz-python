@@ -100,14 +100,36 @@ def test_fourth_bot_token_required():
         configuration(env)
 
 
-def test_shared_control_token_required():
+@pytest.mark.parametrize("obsolete_token",[None,"","5:abc","4:abc","invalid-old-token"])
+def test_control_uses_fourth_without_separate_token(obsolete_token):
     from edzbot.bot_preflight_v2 import configuration
     env={f"PUBLISHER_BOT_TOKEN_{i}":f"{i}:abc" for i in range(1,5)}
-    env.update(EDZ_NOTIFY_BOT_TOKEN="5:abc",DEST_CHAT="-100123",EDZ_INBOX_CHAT="-100456",EDZ_INBOX_USER_IDS="99")
-    with pytest.raises(PreflightError,match="must equal PUBLISHER_BOT_TOKEN_4"):
-        configuration(env)
-    env["EDZ_NOTIFY_BOT_TOKEN"]="4:abc"
-    assert configuration(env)[0]==["1:abc","2:abc","3:abc","4:abc"]
+    env.update(DEST_CHAT="-100123",EDZ_INBOX_CHAT="-100456",EDZ_INBOX_USER_IDS="99")
+    if obsolete_token is not None:
+        env["EDZ_NOTIFY_BOT_TOKEN"]=obsolete_token
+    tokens,dest,control,admins=configuration(env)
+    assert tokens==["1:abc","2:abc","3:abc","4:abc"]
+    rows=probe_bots(tokens,dest,control,admins,call=FakeWithConfiguredTokens())
+    assert rows[3]["bot_id"]==rows[4]["bot_id"]
+
+
+class FakeWithConfiguredTokens(Fake):
+    def __init__(self):
+        super().__init__()
+        self.ids={f"{i}:abc":i for i in range(1,5)}
+
+    def __call__(self,token,method,**kw):
+        uid=self.ids[token]
+        if method=="getChatMember" and kw["chat_id"]==CONTROL:
+            assert uid==4
+        if method=="getMe":
+            return {"id":uid,"is_bot":True}
+        if method=="getWebhookInfo":
+            assert uid==4
+            return {"url":""}
+        if method=="getChatMember":
+            return {"user":{"id":kw["user_id"]},"status":"administrator","can_post_messages":True}
+        raise AssertionError("Unexpected API method")
 
 
 def test_fourth_requires_post_and_control_membership():

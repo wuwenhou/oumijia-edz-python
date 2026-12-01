@@ -372,7 +372,8 @@ def _bot_api_failure_notice(root: Path, message: str) -> bool:
     from urllib.parse import urlencode
     from urllib.request import Request, urlopen
     settings = dotenv_values(root / '.env')
-    token = (settings.get('EDZ_NOTIFY_BOT_TOKEN') or '').strip()
+    token = ((settings.get('PUBLISHER_BOT_TOKEN_4') if 'PUBLISHER_BOT_TOKEN_4' in settings
+              else settings.get('EDZ_NOTIFY_BOT_TOKEN')) or '').strip()
     if not token:
         return False
     chat_id = group_chat(root)

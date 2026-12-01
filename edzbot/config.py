@@ -112,7 +112,8 @@ class Config:
             alert_chat=_channel(os.getenv('ERROR_CHAT', 'me')) if os.getenv('ERROR_CHAT', 'me').strip() else 'me',
             inbox_chat=_channel(os.getenv('EDZ_INBOX_CHAT', '')) if os.getenv('EDZ_INBOX_CHAT', '').strip() else None,
             inbox_user_ids=valid_ids(os.getenv('EDZ_INBOX_USER_IDS', '')),
-            notify_bot_token=os.getenv('EDZ_NOTIFY_BOT_TOKEN', '').strip(),
+            notify_bot_token=(os.getenv('PUBLISHER_BOT_TOKEN_4') if 'PUBLISHER_BOT_TOKEN_4' in os.environ
+                               else os.getenv('EDZ_NOTIFY_BOT_TOKEN', '')).strip(),
             notify_chat_id=os.getenv('EDZ_NOTIFY_CHAT_ID', '').strip(),
             plan_max_pending_artifacts=int(os.getenv('PLAN_MAX_PENDING_ARTIFACTS', '20')),
             plan_max_single_bytes=int(os.getenv('PLAN_MAX_SINGLE_MIB', '50')) * 1024**2,
@@ -149,7 +150,7 @@ class Config:
             if not cfg.inbox_user_ids:
                 raise ValueError('Cần EDZ_INBOX_USER_IDS để chỉ quản trị viên được ra lệnh')
             if not cfg.notify_bot_token:
-                raise ValueError('Cần EDZ_NOTIFY_BOT_TOKEN để bot trả lời trong cùng nhóm')
+                raise ValueError('Cần PUBLISHER_BOT_TOKEN_4 (hoặc EDZ_NOTIFY_BOT_TOKEN cho cấu hình legacy) để bot trả lời trong cùng nhóm')
             if cfg.notify_chat_id and str(cfg.notify_chat_id) != str(cfg.inbox_chat):
                 raise ValueError('EDZ_NOTIFY_CHAT_ID phải trùng EDZ_INBOX_CHAT (một nhóm duy nhất)')
         elif cfg.notify_bot_token and cfg.notify_chat_id:
