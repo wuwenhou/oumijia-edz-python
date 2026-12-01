@@ -109,3 +109,37 @@ def test_source_destination_disjoint(db):
     with pytest.raises(StateError): db.bind_destination(-1001)
     db.bind_destination(-2001)
     with pytest.raises(StateError): db.add_source(-2001)
+
+
+def test_v11_three_publisher_migration_preserves_uncertain_attempts(tmp_path):
+    p=tmp_path/"v11.sqlite"
+    with sqlite3.connect(p) as c:
+        c.execute("PRAGMA foreign_keys=ON")
+        for migration in MIGRATIONS[:11]:
+            for sql in migration:
+                c.execute(sql)
+        c.execute("PRAGMA user_version=11")
+        c.execute("INSERT INTO sources(chat_id) VALUES(-1001)")
+        c.execute("INSERT INTO source_files VALUES(-1001,1,'a.edz','edz',1)")
+        c.execute("INSERT INTO destination(chat_id) VALUES(-2001)")
+        c.execute("INSERT INTO parts VALUES('P1')")
+        c.execute("INSERT INTO outputs VALUES(1,'P1',-1001,1,'/test/a',?)",("a"*64,))
+        c.execute("INSERT INTO publisher_accounts VALUES(1,101)")
+        c.execute("INSERT INTO publisher_accounts VALUES(2,102)")
+        c.execute("INSERT INTO publish VALUES('P1',-2001,1,'ambiguous','oldtoken',1)")
+        c.execute("INSERT INTO publish_attempts VALUES('oldtoken',1,'ambiguous',99,'lost ack',1)")
+        c.execute("INSERT INTO update_requests(id,chat_id,message_id,part_key,requested_by,state,slot,created_at) VALUES(1,-1001,1,'P1',99,'ambiguous',2,1)")
+        c.execute("UPDATE publish_policy SET enabled=1")
+    db=StateV2(p)
+    try:
+        assert db.conn.execute("PRAGMA user_version").fetchone()[0]==12
+        assert not db.conn.execute("PRAGMA foreign_key_check").fetchall()
+        assert tuple(db.conn.execute("SELECT slot,stage,candidate_message_id FROM publish_attempts").fetchone())==(1,"ambiguous",99)
+        assert tuple(db.conn.execute("SELECT slot,state FROM update_requests").fetchone())==(2,"ambiguous")
+        assert db.conn.execute("SELECT enabled FROM publish_policy").fetchone()[0]==0
+        assert db.conn.execute("SELECT paused FROM runtime_control").fetchone()[0]==1
+        db.conn.execute("INSERT INTO publisher_accounts VALUES(3,103)")
+        with pytest.raises(sqlite3.IntegrityError):
+            db.conn.execute("INSERT INTO publisher_accounts VALUES(4,104)")
+    finally:
+        db.close()
