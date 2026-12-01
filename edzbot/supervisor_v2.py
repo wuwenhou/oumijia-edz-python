@@ -82,6 +82,8 @@ class Supervisor:
             for path,result in cleanup.recover_pending().items():
                 if result!="cleaned":
                     self._incident("cleanup","Blocked delete intent: "+path)
+        for row in self.db.conn.execute("SELECT path FROM cleanup_journal WHERE state='pending'").fetchall():
+            self._incident("cleanup","Blocked delete intent: "+row["path"])
         # Check tracked files, not untracked scratch space. Hash verification is
         # repeated by each worker before consuming its own input.
         rows=self.db.conn.execute("""SELECT candidate.path,c.state AS cleanup_state
