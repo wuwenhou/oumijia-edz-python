@@ -1,0 +1,305 @@
+"""Phase 5: bounded batches and durable per-member/Part processing.
+
+Only the future exclusive supervisor may invoke this module. Source files
+and committed EDZ outputs are never deleted here. Paths are private to EDZ.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import uuid
+from pathlib import Path
+
+from .archive import Member, list_members, extract_member, test_archive, sha256_file, safe_member
+from .destination_inventory import verified_manifest_keys, validate_keys
+from .download_manager import GIB, MAX_GROUP, RESERVE, VOLUME, _fsync_dir
+from .state_v2 import StateV2, StateError
+
+
+class ProcessingHeld(StateError):
+    pass
+
+
+class ArchiveBackend:
+    def __init__(self, sevenzip="7z", splitter="edzsplit"):
+        self.sevenzip, self.splitter = sevenzip, splitter
+
+    def members(self, path):
+        result=list_members(path,self.sevenzip,max_files=100000,max_bytes=150*GIB)
+        return [(m.path,m.size) for m in result.nested_edz]
+
+    def integrity(self,path):
+        if not test_archive(path,self.sevenzip):
+            raise ProcessingHeld("Archive integrity check failed")
+
+    def extract(self,path,name,size,target):
+        extract_member(path,self.sevenzip,Member(name,size),target,max_bytes=size)
+
+    def keys(self,path):
+        return verified_manifest_keys(path,self.sevenzip)
+
+    def verify(self,path):
+        subprocess.run([self.splitter,"verify",str(path),"--strict"],check=True,
+                       stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=1800)
+
+    def split_one(self,path,key,target):
+        target.mkdir(mode=0o700)
+        request=target/"part.txt"
+        request.write_text(key+"\n",encoding="utf-8")
+        out=target/"out"
+        subprocess.run([self.splitter,"split",str(path),"--out",str(out),
+                        "--from-file",str(request),"--strict-part","--verify-structural",
+                        "--fix-refs","never","--jobs","1"],check=True,
+                       stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=7200)
+        files=list(out.glob("*.edz"))
+        if len(files)!=1:
+            raise ProcessingHeld("Expected exactly one split output")
+        return files[0]
+
+
+class Processor:
+    def __init__(self, db: StateV2, incoming: Path, work: Path, *, backend=None,
+                 free_bytes=None, reserve_bytes=RESERVE, budget_bytes=8*GIB):
+        self.db=db
+        self.incoming=Path(incoming).resolve(strict=True)
+        work=Path(work)
+        work.mkdir(parents=True,exist_ok=True,mode=0o700)
+        if work.is_symlink() or not work.is_dir():
+            raise ValueError("Unsafe work root")
+        self.work=work.resolve()
+        if budget_bytes<=0 or reserve_bytes<0:
+            raise ValueError("Invalid processing budget")
+        self.backend=backend or ArchiveBackend()
+        self.free_bytes=free_bytes or (lambda:shutil.disk_usage(self.work).free)
+        self.reserve,self.budget=reserve_bytes,budget_bytes
+
+    def _download_reserved(self):
+        active=self.db.conn.execute("""SELECT COALESCE(SUM(d.reserved_bytes),0)
+            FROM download_state d JOIN jobs j ON j.id=d.job_id WHERE j.state='active'""").fetchone()[0]
+        groups=self.db.conn.execute("""SELECT COALESCE(SUM(f.size_bytes),0)
+            FROM volume_plan_members m JOIN volume_plan v USING(chat_id,group_name)
+            JOIN jobs j ON j.id=m.job_id JOIN source_files f ON f.chat_id=j.chat_id AND f.message_id=j.message_id
+            WHERE v.admitted=1 AND j.state IN ('queued','held')""").fetchone()[0]
+        return active+groups
+
+    def enqueue_groups(self):
+        """Only admitted, fully downloaded and unchanged planned groups."""
+        with self.db.tx():
+            for group in self.db.conn.execute("SELECT * FROM volume_plan WHERE admitted=1").fetchall():
+                rows=self._group_rows(group["chat_id"],group["group_name"])
+                if not self._group_ok(group,rows):
+                    continue
+                self.db.conn.execute("INSERT OR IGNORE INTO jobs(chat_id,message_id,stage) VALUES(?,?,'process')",
+                                     (group["chat_id"],rows[0]["message_id"]))
+
+    def _group_rows(self,chat,key):
+        return self.db.conn.execute("""SELECT m.volume_index,j.id,j.message_id,j.state,j.path,
+            f.name,f.size_bytes,d.final_sha FROM volume_plan_members m JOIN jobs j ON j.id=m.job_id
+            JOIN source_files f ON f.chat_id=j.chat_id AND f.message_id=j.message_id
+            LEFT JOIN download_state d ON d.job_id=j.id
+            WHERE m.chat_id=? AND m.group_name=? ORDER BY m.volume_index""",(chat,key)).fetchall()
+
+    def _group_ok(self,group,rows):
+        observed=[]
+        for f in self.db.conn.execute("SELECT name,size_bytes FROM source_files WHERE chat_id=? AND kind='volume'",(group["chat_id"],)):
+            m=VOLUME.fullmatch(f["name"])
+            if m and m.group(1).casefold()==group["group_name"]:
+                observed.append((int(m.group(2)),f["size_bytes"]))
+        return (len(rows)==group["member_count"] and
+                sorted(observed)==[(r["volume_index"],r["size_bytes"]) for r in rows] and
+                [r["volume_index"] for r in rows]==list(range(1,group["member_count"]+1)) and
+                sum(r["size_bytes"] for r in rows)==group["total_bytes"]<=MAX_GROUP and
+                all(r["state"]=="done" and r["final_sha"] and r["path"] for r in rows))
+
+    def claim(self):
+        self.enqueue_groups()
+        with self.db.tx():
+            if self.db.conn.execute("SELECT 1 FROM jobs WHERE stage='process' AND state='active'").fetchone():
+                return None
+            if self.free_bytes()-self.reserve-self._download_reserved()<self.budget:
+                return None
+            row=self.db.conn.execute("""SELECT j.*,f.kind,f.name FROM jobs j
+                JOIN source_files f USING(chat_id,message_id) JOIN sources s USING(chat_id)
+                WHERE j.stage='process' AND j.state='queued' AND s.enabled=1 ORDER BY j.id LIMIT 1""").fetchone()
+            if row is None:
+                return None
+            token=uuid.uuid4().hex
+            self.db.conn.execute("UPDATE jobs SET state='active',token=? WHERE id=?",(token,row["id"]))
+            self.db.conn.execute("INSERT OR REPLACE INTO process_reservation VALUES(?,?)",(row["id"],self.budget))
+            return dict(row,token=token)
+
+    def _assert_claim(self,job):
+        if not self.db.conn.execute("SELECT 1 FROM jobs WHERE id=? AND token=? AND stage='process' AND state='active'",(job["id"],job["token"])).fetchone():
+            raise StateError("Stale processing claim")
+
+    @staticmethod
+    def _regular(path,root):
+        p=Path(path)
+        if p.is_symlink() or not p.is_file() or not p.resolve().is_relative_to(root):
+            raise ProcessingHeld("Unsafe file path")
+        return p.resolve()
+
+    def _verified_input(self,row):
+        if not row["path"] or not row["final_sha"]:
+            raise ProcessingHeld("Download has no durable verification")
+        p=self._regular(row["path"],self.incoming)
+        if p.stat().st_size!=row["size_bytes"] or sha256_file(p)!=row["final_sha"]:
+            raise ProcessingHeld("Downloaded file changed")
+        return p
+
+    def _input(self,job,folder):
+        row=self.db.conn.execute("""SELECT j.id,j.path,j.state,f.size_bytes,d.final_sha
+            FROM jobs j JOIN source_files f USING(chat_id,message_id)
+            LEFT JOIN download_state d ON d.job_id=j.id
+            WHERE j.chat_id=? AND j.message_id=? AND j.stage='download'""",(job["chat_id"],job["message_id"])).fetchone()
+        if row is None or row["state"]!="done":
+            raise ProcessingHeld("Input not downloaded")
+        if job["kind"]!="volume":
+            p=self._verified_input(row)
+            return p,row["final_sha"]
+        group=self.db.conn.execute("""SELECT v.* FROM volume_plan_members m
+            JOIN volume_plan v USING(chat_id,group_name) WHERE m.job_id=?""",(row["id"],)).fetchone()
+        if group is None or not group["admitted"]:
+            raise ProcessingHeld("Unplanned multipart")
+        rows=self._group_rows(group["chat_id"],group["group_name"])
+        if not self._group_ok(group,rows) or rows[0]["id"]!=row["id"]:
+            raise ProcessingHeld("Incomplete or changed multipart")
+        stage=folder/"volumes"
+        stage.mkdir(exist_ok=True,mode=0o700)
+        if stage.is_symlink():
+            raise ProcessingHeld("Unsafe multipart directory")
+        first=None
+        fingerprints=[]
+        for r in rows:
+            source=self._verified_input(r)
+            # Canonical names ensure 7z sees one consistent, ordered set.
+            name="archive.7z."+str(r["volume_index"]).zfill(3)
+            target=stage/name
+            if target.exists():
+                if target.is_symlink() or not os.path.samefile(source,target):
+                    raise ProcessingHeld("Unexpected staged volume")
+            else:
+                os.link(source,target)
+            fingerprints.append((r["volume_index"],r["final_sha"]))
+            first=first or target
+        _fsync_dir(stage)
+        self.backend.integrity(first)
+        return first,hashlib.sha256(json.dumps(fingerprints).encode()).hexdigest()
+
+    def _plan(self,job,source,identity):
+        existing=self.db.conn.execute("SELECT * FROM process_plan WHERE job_id=?",(job["id"],)).fetchone()
+        if existing is not None:
+            if existing["input_sha"]!=identity:
+                raise ProcessingHeld("Input changed after planning")
+            return
+        members=[("@direct",source.stat().st_size)] if job["kind"]=="edz" else self.backend.members(source)
+        if not members or len(members)>100000:
+            raise ProcessingHeld("No EDZ members or member limit exceeded")
+        if len({name.casefold() for name,_ in members})!=len(members):
+            raise ProcessingHeld("Ambiguous member paths")
+        if any(size<=0 or (name!="@direct" and (not safe_member(name) or not name.lower().endswith(".edz"))) for name,size in members):
+            raise ProcessingHeld("Invalid member list")
+        with self.db.tx():
+            self._assert_claim(job)
+            self.db.conn.execute("INSERT INTO process_plan VALUES(?,?,?)",(job["id"],identity,len(members)))
+            self.db.conn.executemany("INSERT INTO process_members(job_id,ordinal,name,size_bytes) VALUES(?,?,?,?)",
+                                     [(job["id"],i,name,size) for i,(name,size) in enumerate(members)])
+
+    def _space(self,needed=0):
+        if self.free_bytes()-self.reserve-self._download_reserved()<needed:
+            raise ProcessingHeld("Insufficient processing headroom")
+
+    def _durable_output(self,path,root):
+        p=self._regular(path,root)
+        with p.open("rb") as f:
+            os.fsync(f.fileno())
+        _fsync_dir(p.parent)
+        return p,sha256_file(p)
+
+    def _register(self,job,member,key,path,sha):
+        with self.db.tx():
+            self._assert_claim(job)
+            self.db._part(key)
+            self.db.conn.execute("""INSERT OR IGNORE INTO outputs(part_key,chat_id,message_id,path,sha256)
+                VALUES(?,?,?,?,?)""",(key,job["chat_id"],job["message_id"],str(path),sha))
+            out=self.db.conn.execute("SELECT id FROM outputs WHERE chat_id=? AND message_id=? AND part_key=?",
+                                     (job["chat_id"],job["message_id"],key)).fetchone()
+            self.db.conn.execute("INSERT OR IGNORE INTO member_parts VALUES(?,?,?,?)",
+                                 (job["id"],member["ordinal"],key,out["id"]))
+
+    def _member(self,job,member,source,folder):
+        # New attempt path, never overwrite a previously registered output.
+        attempt=folder/("member-"+str(member["ordinal"])+"-"+uuid.uuid4().hex)
+        attempt.mkdir(mode=0o700)
+        _fsync_dir(folder)
+        direct=member["name"]=="@direct"
+        if direct:
+            edz=source
+        else:
+            if member["size_bytes"]>self.budget:
+                raise ProcessingHeld("Member exceeds processing budget")
+            self._space(member["size_bytes"])
+            edz=attempt/"input.edz"
+            self.backend.extract(source,member["name"],member["size_bytes"],edz)
+            if edz.stat().st_size!=member["size_bytes"]:
+                raise ProcessingHeld("Extracted member size mismatch")
+        keys=validate_keys(self.backend.keys(edz))
+        completed={r[0] for r in self.db.conn.execute("SELECT part_key FROM member_parts WHERE job_id=? AND ordinal=?",(job["id"],member["ordinal"]))}
+        if not completed.issubset(keys):
+            raise ProcessingHeld("Manifest changed during recovery")
+        for i,key in enumerate(keys):
+            if key in completed:
+                continue
+            self._space()
+            output=edz if len(keys)==1 else self.backend.split_one(edz,key,attempt/("split-"+str(i)))
+            root=self.incoming if direct and len(keys)==1 else self.work
+            output=self._regular(output,root)
+            self.backend.verify(output)
+            if validate_keys(self.backend.keys(output))!=(key,):
+                raise ProcessingHeld("Split output Part mismatch")
+            path,sha=self._durable_output(output,root)
+            self._register(job,member,key,path,sha)
+        with self.db.tx():
+            self._assert_claim(job)
+            self.db.conn.execute("UPDATE process_members SET state='done',reason=NULL WHERE job_id=? AND ordinal=?",(job["id"],member["ordinal"]))
+
+    def _release(self,job,state):
+        with self.db.tx():
+            self._assert_claim(job)
+            self.db.conn.execute("UPDATE jobs SET state=?,token=NULL WHERE id=?",(state,job["id"]))
+            self.db.conn.execute("DELETE FROM process_reservation WHERE job_id=?",(job["id"],))
+
+    def execute(self,job):
+        self._assert_claim(job)
+        folder=self.work/str(job["id"])
+        try:
+            folder.mkdir(mode=0o700,exist_ok=True)
+            if folder.is_symlink():
+                raise ProcessingHeld("Unsafe job directory")
+            _fsync_dir(self.work)
+            source,identity=self._input(job,folder)
+            self._plan(job,source,identity)
+            batch=self.db.conn.execute("""SELECT * FROM process_members WHERE job_id=? AND state='queued'
+                ORDER BY ordinal LIMIT 20""",(job["id"],)).fetchall()
+            for member in batch:
+                try:
+                    self._member(job,member,source,folder)
+                except (ValueError, OSError, StateError, subprocess.SubprocessError) as exc:
+                    with self.db.tx():
+                        self._assert_claim(job)
+                        self.db.conn.execute("UPDATE process_members SET state='held',reason=? WHERE job_id=? AND ordinal=?",
+                                             (type(exc).__name__,job["id"],member["ordinal"]))
+            states={r[0] for r in self.db.conn.execute("SELECT state FROM process_members WHERE job_id=?",(job["id"],))}
+            state="queued" if "queued" in states else "held" if "held" in states else "done"
+            self._release(job,state)
+            return state
+        except (ValueError,OSError,StateError,subprocess.SubprocessError):
+            self._release(job,"held")
+            return "held"
+
+    def run_once(self):
+        job=self.claim()
+        return None if job is None else self.execute(job)
