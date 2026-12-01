@@ -111,6 +111,35 @@ class ScratchCleaner:
                 _fsync_dir(path.parent)
             return removed
 
+    def _sweep_volumes(self, folder, cutoff):
+        stage=folder/"volumes"
+        with self.db.tx():
+            if self.db.conn.execute("SELECT 1 FROM jobs WHERE stage='process' AND state='active'").fetchone():
+                return 0
+            job=self.db.conn.execute("SELECT * FROM jobs WHERE id=? AND stage='process' AND state='done'",(int(folder.name),)).fetchone()
+            if job is None or not stage.is_dir() or stage.is_symlink() or stage.is_mount() or stage.stat().st_mtime>cutoff:
+                return 0
+            rows=self.db.conn.execute("""SELECT m.volume_index,j.path
+                FROM jobs d JOIN volume_plan_members first ON first.job_id=d.id
+                JOIN volume_plan_members m ON m.chat_id=first.chat_id AND m.group_name=first.group_name
+                JOIN jobs j ON j.id=m.job_id
+                WHERE d.chat_id=? AND d.message_id=? AND d.stage='download'
+                AND first.volume_index=1 AND j.state='done'""",(job["chat_id"],job["message_id"])).fetchall()
+            expected={"archive.7z."+str(r["volume_index"]).zfill(3):Path(r["path"]) for r in rows if r["path"]}
+            if not expected:
+                return 0
+            links=list(stage.iterdir())
+            for link in links:
+                if (link.name not in expected or not link.is_symlink() or
+                    link.lstat().st_mtime>cutoff or link.resolve()!=expected[link.name] or link in self._tracked()):
+                    return 0
+            for link in links:
+                link.unlink()  # only private aliases, never their targets
+            _fsync_dir(stage)
+            stage.rmdir()
+            _fsync_dir(folder)
+            return len(links)
+
     def sweep(self, limit=20):
         if not self.enabled:
             return {}
@@ -121,6 +150,14 @@ class ScratchCleaner:
         for folder in sorted(self.work.iterdir()):
             if not re.fullmatch(r"[1-9][0-9]*",folder.name) or folder.is_symlink() or not folder.is_dir() or folder.is_mount():
                 continue
+            try:
+                count=self._sweep_volumes(folder,cutoff)
+                if count:
+                    result[str(folder/"volumes")]=count
+                    if len(result)>=limit:
+                        return result
+            except (OSError,ValueError):
+                pass
             for attempt in sorted(folder.iterdir()):
                 match=ATTEMPT.fullmatch(attempt.name)
                 if not match or attempt.is_symlink() or not attempt.is_dir():
