@@ -202,11 +202,11 @@ class Cleanup:
         if not self.enabled:
             return {}
         # Bound successful deletes per cycle. No filesystem glob or recursive unlink.
-        rows=self.db.conn.execute("""SELECT path FROM (
+        rows=self.db.conn.execute("""SELECT candidate.path FROM (
             SELECT path FROM outputs UNION SELECT path FROM jobs WHERE stage='download' AND state='done'
-            ) WHERE path IS NOT NULL AND NOT EXISTS(
-                SELECT 1 FROM cleanup_journal c WHERE c.path=path AND c.state IN ('cleaned','held')
-            ) ORDER BY path""").fetchall()
+            ) AS candidate WHERE candidate.path IS NOT NULL AND NOT EXISTS(
+                SELECT 1 FROM cleanup_journal c WHERE c.path=candidate.path AND c.state IN ('cleaned','held')
+            ) ORDER BY candidate.path""").fetchall()
         results={}
         completed=0
         for row in rows:
