@@ -120,7 +120,7 @@ class Config:
             plan_batch_max_sources=int(os.getenv('PLAN_BATCH_MAX_SOURCES', '1')),
             backfill=_boolean('BACKFILL_ON_START', True),
             reserve_bytes=int(float(os.getenv('DISK_RESERVE_GB', '10')) * 1024**3),
-            max_group_bytes=int(float(os.getenv('MAX_GROUP_GIB', '90')) * 1024**3),
+            max_group_bytes=int(float(os.getenv('MAX_GROUP_GIB', '150')) * 1024**3),
             max_archive_files=int(os.getenv('MAX_ARCHIVE_FILES', '100000')),
             max_unpack_bytes=int(float(os.getenv('MAX_UNPACK_GB', '150')) * 1024**3),
             max_upload_bytes=int(float(os.getenv('MAX_UPLOAD_GB', '2')) * 1024**3),
