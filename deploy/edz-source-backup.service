@@ -1,0 +1,20 @@
+[Unit]
+Description=OUMIJIA EDZ source-only GitHub backup
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=edzbackup
+Group=edzbackup
+EnvironmentFile=/etc/oumijia/edz-source-backup.env
+Environment="GIT_SSH_COMMAND=/usr/bin/ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/oumijia/backup-known-hosts -i /etc/oumijia/backup-key"
+ExecStart=/usr/bin/python3 /usr/local/lib/oumijia/source_backup_host.py --source /opt/oumijia/edz/source --database /opt/oumijia/edz/data/state-v2.sqlite3 --commit-file /etc/oumijia/edz-deployed-commit --remote ${BACKUP_REMOTE} --lock /run/oumijia-source-backup/worker.lock
+RuntimeDirectory=oumijia-source-backup
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/opt/oumijia/edz/data
+UMask=0077
+TimeoutStartSec=30min
