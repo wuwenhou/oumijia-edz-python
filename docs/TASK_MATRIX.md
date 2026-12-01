@@ -7,7 +7,7 @@
 | 4 | Download manager, brands, group limits, 20 GiB disk reserve | server regression 148 passed; real adapter pending |
 | 5 | 7z batches of 20, multipart group, strict Part, single-part byte preservation | server regression 159 passed; real archive validation pending |
 | 6 | Two real publisher identities, shared SQLite, FloodWait, reconciliation | server regression 171 passed; real adapter pending |
-| 7 | Durable receipts, safe unlink, crash fault injection | tracked-file cleanup, supervisor and 14 tests written; server regression and runtime wiring pending |
-| 8 | Authorized Telegram control, manual links, explicit UPDATE FILE | pending |
+| 7 | Durable receipts, safe unlink, crash fault injection | server regression 185 passed; runtime wiring pending |
+| 8 | Authorized Telegram control, manual links, explicit UPDATE FILE | offline dispatcher and update publisher; 13 tests written; server regression and transport pending |
 | 9 | Full Python 3.12 image tests and deployment gate | pending |
 Do not install backup scheduler or deploy live until approved.
