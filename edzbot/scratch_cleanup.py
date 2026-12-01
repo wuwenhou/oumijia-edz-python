@@ -12,6 +12,7 @@ import stat
 import time
 from pathlib import Path
 
+from .archive import sha256_file
 from .download_manager import _fsync_dir
 from .state_v2 import StateV2
 
@@ -51,14 +52,16 @@ class ScratchCleaner:
             if out["state"] == "cleaned":
                 if p.exists() or p.is_symlink() or out["cleaned_sha"]!=out["sha256"]:
                     return False
-            elif p.is_symlink() or not p.is_file():
+            elif p.is_symlink() or not p.is_file() or sha256_file(p)!=out["sha256"]:
                 return False
         return True
 
     def _tree(self, root, cutoff):
         """Preflight the entire attempt; refuse special files and links."""
         files, dirs = [], []
-        for current, subdirs, names in os.walk(root, topdown=True, followlinks=False):
+        def onerror(exc):
+            raise exc
+        for current, subdirs, names in os.walk(root, topdown=True, followlinks=False,onerror=onerror):
             p = Path(current)
             st = p.lstat()
             if not stat.S_ISDIR(st.st_mode) or p.resolve()!=p or st.st_mtime>cutoff:
