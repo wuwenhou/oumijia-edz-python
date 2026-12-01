@@ -4,8 +4,8 @@
 | 1 | StateV2, schema migrations, atomic claims and offline unit tests | implemented; integration pending |
 | 2 | File-only history/live scan, per-source checkpoints, 24h scan | offline scanner implemented; live adapter and schedule pending |
 | 3 | Destination inventory from verified manifests, fail-closed coverage | server regression 136 passed; real adapter pending |
-| 4 | Download manager, brands, group limits, 20 GiB disk reserve | offline module and 12 tests written; server regression pending |
-| 5 | 7z batches of 20, multipart group, strict Part, single-part byte preservation | pending |
+| 4 | Download manager, brands, group limits, 20 GiB disk reserve | server regression 148 passed; real adapter pending |
+| 5 | 7z batches of 20, multipart group, strict Part, single-part byte preservation | offline module and 11 tests written; server regression pending |
 | 6 | Two real publisher identities, shared SQLite, FloodWait, reconciliation | pending |
 | 7 | Durable receipts, safe unlink, crash fault injection | pending |
 | 8 | Authorized Telegram control, manual links, explicit UPDATE FILE | pending |
