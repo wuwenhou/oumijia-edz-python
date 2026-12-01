@@ -70,6 +70,9 @@ MIGRATIONS = (
         "CREATE UNIQUE INDEX update_pending_part ON update_requests(part_key) WHERE state<>'posted'",
         "CREATE UNIQUE INDEX update_active_slot ON update_requests(slot) WHERE state IN ('preparing','sending')",
     ),
+    (
+        """CREATE TABLE source_backups(request_key TEXT PRIMARY KEY, origin TEXT NOT NULL CHECK(origin IN ('monthly','manual')), requested_by INTEGER, state TEXT NOT NULL DEFAULT 'queued' CHECK(state IN ('queued','running','done','failed')), source_commit TEXT, snapshot_commit TEXT, attempts INTEGER NOT NULL DEFAULT 0, requested_at REAL NOT NULL, finished_at REAL, reason TEXT)""",
+    ),
 )
 
 
