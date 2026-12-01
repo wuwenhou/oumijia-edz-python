@@ -76,7 +76,7 @@ MIGRATIONS = (
     ),
     (
         "UPDATE publish_policy SET enabled=0",
-        "UPDATE runtime_control SET paused=1",
+        "UPDATE runtime_control SET paused=1 WHERE EXISTS(SELECT 1 FROM publisher_accounts) OR EXISTS(SELECT 1 FROM jobs)",
         "ALTER TABLE publish_attempts RENAME TO publish_attempts_v11",
         "ALTER TABLE update_requests RENAME TO update_requests_v11",
         "ALTER TABLE publisher_accounts RENAME TO publisher_accounts_v11",
