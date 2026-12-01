@@ -53,7 +53,7 @@ def approve_generated(db: StateV2, output_id: int, sha: str, evidence: str):
     with db.tx():
         n=db.conn.execute("""UPDATE output_validation SET approval=?
             WHERE output_id=? AND sha256=? AND generated=1
-            AND EXISTS(SELECT 1 FROM outputs o WHERE o.id=output_id AND o.sha256=?)""",
+            AND EXISTS(SELECT 1 FROM outputs o WHERE o.id=output_validation.output_id AND o.sha256=?)""",
             (evidence,output_id,sha,sha)).rowcount
         if n!=1:
             raise StateError("Generated output or hash not found")
