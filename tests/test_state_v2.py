@@ -19,7 +19,7 @@ def populate(s, chat=-1001, mid=1, part='ABC.1'):
 
 
 def test_schema(db):
-    assert db.conn.execute('PRAGMA user_version').fetchone()[0]==12
+    assert db.conn.execute('PRAGMA user_version').fetchone()[0]==13
     assert db.conn.execute('PRAGMA journal_mode').fetchone()[0]=='wal'
     assert db.conn.execute('PRAGMA foreign_keys').fetchone()[0]==1
 
@@ -30,7 +30,7 @@ def test_migrate_v1(tmp_path):
     c.execute('PRAGMA user_version=1'); c.execute('INSERT INTO sources(chat_id) VALUES(-1001)'); c.commit(); c.close()
     s=StateV2(p)
     assert s.conn.execute('SELECT chat_id FROM sources').fetchone()[0]==-1001
-    assert s.conn.execute('PRAGMA user_version').fetchone()[0]==12
+    assert s.conn.execute('PRAGMA user_version').fetchone()[0]==13
     s.close()
 
 
@@ -111,14 +111,15 @@ def test_source_destination_disjoint(db):
     with pytest.raises(StateError): db.add_source(-2001)
 
 
-def test_v11_three_publisher_migration_preserves_uncertain_attempts(tmp_path):
-    p=tmp_path/"v11.sqlite"
+@pytest.mark.parametrize("old_version",[11,12])
+def test_four_publisher_migration_preserves_uncertain_attempts(tmp_path,old_version):
+    p=tmp_path/"old.sqlite"
     with sqlite3.connect(p) as c:
         c.execute("PRAGMA foreign_keys=ON")
-        for migration in MIGRATIONS[:11]:
+        for migration in MIGRATIONS[:old_version]:
             for sql in migration:
                 c.execute(sql)
-        c.execute("PRAGMA user_version=11")
+        c.execute(f"PRAGMA user_version={old_version}")
         c.execute("INSERT INTO sources(chat_id) VALUES(-1001)")
         c.execute("INSERT INTO source_files VALUES(-1001,1,'a.edz','edz',1)")
         c.execute("INSERT INTO destination(chat_id) VALUES(-2001)")
@@ -132,14 +133,16 @@ def test_v11_three_publisher_migration_preserves_uncertain_attempts(tmp_path):
         c.execute("UPDATE publish_policy SET enabled=1")
     db=StateV2(p)
     try:
-        assert db.conn.execute("PRAGMA user_version").fetchone()[0]==12
+        assert db.conn.execute("PRAGMA user_version").fetchone()[0]==13
         assert not db.conn.execute("PRAGMA foreign_key_check").fetchall()
         assert tuple(db.conn.execute("SELECT slot,stage,candidate_message_id FROM publish_attempts").fetchone())==(1,"ambiguous",99)
         assert tuple(db.conn.execute("SELECT slot,state FROM update_requests").fetchone())==(2,"ambiguous")
         assert db.conn.execute("SELECT enabled FROM publish_policy").fetchone()[0]==0
         assert db.conn.execute("SELECT paused FROM runtime_control").fetchone()[0]==1
         db.conn.execute("INSERT INTO publisher_accounts VALUES(3,103)")
+        db.conn.execute("INSERT INTO publisher_accounts VALUES(4,104)")
+        assert db.conn.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
         with pytest.raises(sqlite3.IntegrityError):
-            db.conn.execute("INSERT INTO publisher_accounts VALUES(4,104)")
+            db.conn.execute("INSERT INTO publisher_accounts VALUES(5,105)")
     finally:
         db.close()

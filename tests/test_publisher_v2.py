@@ -59,6 +59,7 @@ def system(tmp_path):
                          manifest_reader=lambda p:(p.read_text(),),**kwargs)
     a,b=publisher(1),publisher(2)
     publisher(3)
+    publisher(4)
     yield db,remote,a,b,tmp_path
     db.close()
 
@@ -225,22 +226,24 @@ def test_floodwait_persists_and_blocks_both(system):
     assert db.conn.execute("SELECT value FROM scanner_control WHERE key='flood_until'").fetchone()[0]>a.clock()
 
 
-def test_three_slots_distinct_parts_and_gate(system):
+def test_four_slots_distinct_parts_and_gate(system):
     db,r,a,b,root=system
-    db.conn.execute("DELETE FROM publisher_accounts WHERE slot=3")
+    db.conn.execute("DELETE FROM publisher_accounts WHERE slot=4")
     with pytest.raises(StateError):
         enable(system)
     c=Publisher(db,r,slot=3,account_id=103,destination_id=DEST,
                 roots=[root],max_upload_bytes=100,manifest_reader=lambda p:(p.read_text(),))
-    for mid,key in enumerate(("P1","P2","P3","P1"),1):
+    d=Publisher(db,r,slot=4,account_id=104,destination_id=DEST,
+                roots=[root],max_upload_bytes=100,manifest_reader=lambda p:(p.read_text(),))
+    for mid,key in enumerate(("P1","P2","P3","P4","P1"),1):
         add(system,mid,key)
     enable(system)
     async def run():
-        return await asyncio.gather(a.run_once(),b.run_once(),c.run_once())
-    assert asyncio.run(run())==["posted","posted","posted"]
-    assert r.calls==3
-    assert c.claim() is None
-    assert db.conn.execute("SELECT count(*) FROM receipts").fetchone()[0]==3
+        return await asyncio.gather(a.run_once(),b.run_once(),c.run_once(),d.run_once())
+    assert asyncio.run(run())==["posted","posted","posted","posted"]
+    assert r.calls==4
+    assert d.claim() is None
+    assert db.conn.execute("SELECT count(*) FROM receipts").fetchone()[0]==4
 
 
 def test_third_slot_obeys_shared_cooldown(system):

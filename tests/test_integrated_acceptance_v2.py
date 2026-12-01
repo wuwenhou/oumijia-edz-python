@@ -72,6 +72,8 @@ def test_integrated_offline_pipeline(tmp_path):
                     max_upload_bytes=100,manifest_reader=lambda p:(p.read_text(),))
         cpub=Publisher(db,remote,slot=3,account_id=103,destination_id=DEST,roots=[incoming,work],
                     max_upload_bytes=100,manifest_reader=lambda p:(p.read_text(),))
+        dpub=Publisher(db,remote,slot=4,account_id=104,destination_id=DEST,roots=[incoming,work],
+                    max_upload_bytes=100,manifest_reader=lambda p:(p.read_text(),))
         set_publish_enabled(db,DEST,True)
         download=DownloadManager(db,remote,incoming,free_bytes=lambda:100*GIB)
         assert download.claim() is None
@@ -79,7 +81,7 @@ def test_integrated_offline_pipeline(tmp_path):
         assert await download.run_once() is True
         proc=Processor(db,incoming,work,backend=SinglePartBackend(),free_bytes=lambda:100*GIB)
         assert proc.run_once()=="done"
-        assert sorted(str(x) for x in await asyncio.gather(a.run_once(),b.run_once(),cpub.run_once()))==["None","None","posted"]
+        assert sorted(str(x) for x in await asyncio.gather(a.run_once(),b.run_once(),cpub.run_once(),dpub.run_once()))==["None","None","None","posted"]
         assert len(remote.posted)==1
         c=Cleanup(db,incoming,work,DEST,enabled=True,manifest_reader=lambda p:(p.read_text(),))
         assert len(c.run_once())==1

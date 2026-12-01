@@ -71,6 +71,7 @@ def system(tmp_path):
                          manifest_reader=lambda p:(p.read_text().split(":")[0],))
     a,b=pub(1),pub(2)
     pub(3)
+    pub(4)
     set_publish_enabled(db,DEST,True)
     yield db,control,remote,a,b,incoming,work,msg,calls,data
     db.close()
