@@ -18,7 +18,7 @@ from pathlib import Path
 from .archive import sha256_file
 from .destination_inventory import verified_manifest_keys
 from .state_v2 import StateError, StateV2
-from .filename_inventory_v2 import file_key, is_file_key, name_ready, record_name
+from .filename_inventory_v2 import file_key, is_file_key, name_ready, record_name, publication_name_key
 
 
 @dataclass(frozen=True)
@@ -80,7 +80,7 @@ def set_publish_enabled(db: StateV2, dest: int, enabled: bool):
 class Publisher:
     def __init__(self, db: StateV2, adapter, *, slot: int, account_id: int,
                  destination_id: int, roots, max_upload_bytes: int,
-                 manifest_reader=verified_manifest_keys, clock=time.time, timeout=3600, structural_auto=False, preserve_archive=False):
+                 manifest_reader=verified_manifest_keys, clock=time.time, timeout=3600, structural_auto=False, preserve_archive=False, filename_only=False):
         if max_upload_bytes<=0 or timeout<=0:
             raise ValueError("Explicit positive upload size limit and timeout required")
         self.db,self.adapter=db,adapter
@@ -91,11 +91,12 @@ class Publisher:
         self.limit,self.reader,self.clock,self.timeout=max_upload_bytes,manifest_reader,clock,timeout
         self.structural_auto=bool(structural_auto)
         self.preserve_archive=bool(preserve_archive)
+        self.filename_only=bool(filename_only)
         bind_publisher(db,slot,account_id)
 
     def _ready(self, *, original=False):
         return (not self.db.conn.execute("SELECT paused FROM runtime_control WHERE id=1").fetchone()[0] and
-                (name_ready(self.db,self.dest) if original else _inventory_ready(self.db,self.dest)) and
+                (name_ready(self.db,self.dest) if original or self.filename_only else _inventory_ready(self.db,self.dest)) and
                 bool(self.db.conn.execute("SELECT enabled FROM publish_policy WHERE id=1").fetchone()[0]))
 
     def _cooldown(self):
@@ -119,8 +120,16 @@ class Publisher:
                      (?=1 AND o.part_key NOT LIKE '@edz-file:%' AND (?=0 OR f.kind='edz')))
                 AND NOT EXISTS(SELECT 1 FROM update_requests u WHERE u.chat_id=o.chat_id AND u.message_id=o.message_id)
                 AND NOT EXISTS(SELECT 1 FROM publish p WHERE p.part_key=o.part_key)
-                AND NOT EXISTS(SELECT 1 FROM receipts r WHERE r.destination_id=? AND r.part_key=o.part_key)
-                ORDER BY o.id LIMIT 1""",(int(self.structural_auto),int(raw_ready),int(part_ready),int(self.preserve_archive),self.dest)).fetchone()
+                AND (?=1 OR NOT EXISTS(SELECT 1 FROM receipts r WHERE r.destination_id=? AND r.part_key=o.part_key))
+                AND (?=0 OR (
+                    NOT EXISTS(SELECT 1 FROM receipts r WHERE r.destination_id=? AND r.part_key=edz_name_key(o.part_key,o.path))
+                    AND NOT EXISTS(SELECT 1 FROM publish p JOIN outputs x ON x.id=p.output_id
+                      WHERE p.destination_id=? AND edz_name_key(x.part_key,x.path)=edz_name_key(o.part_key,o.path))
+                    AND NOT EXISTS(SELECT 1 FROM update_requests u JOIN outputs x ON x.id=u.output_id
+                      WHERE u.state<>'posted' AND edz_name_key(x.part_key,x.path)=edz_name_key(o.part_key,o.path))
+                ))
+                ORDER BY o.id LIMIT 1""",(int(self.structural_auto),int(raw_ready),int(part_ready),int(self.preserve_archive),
+                    int(self.filename_only),self.dest,int(self.filename_only),self.dest,self.dest)).fetchone()
             if row is None:
                 return None
             token=uuid.uuid4().hex
@@ -181,6 +190,8 @@ class Publisher:
                 raise PublishHeld("Remote message already has a receipt")
             self.db.conn.execute("INSERT INTO receipts VALUES(?,?,?,'upload')",(self.dest,receipt.message_id,row["part_key"]))
             self.db.conn.execute("INSERT INTO upload_proofs VALUES(?,?,?,?,?)",(self.dest,receipt.message_id,row["part_key"],receipt.sha256,receipt.size_bytes))
+            if self.filename_only and (receipt.filename is None or file_key(receipt.filename)!=publication_name_key(row["part_key"],row["path"])):
+                raise PublishHeld("Remote filename mismatch")
             if receipt.filename is not None:
                 record_name(self.db,self.dest,receipt.message_id,receipt.filename)
             self.db.conn.execute("UPDATE publish SET state='posted',updated_at=? WHERE token=?",(self.clock(),token))
@@ -197,7 +208,9 @@ class Publisher:
             with self.db.tx():
                 if self._get(token)["stage"]!="preparing":
                     raise StateError("Stale claim")
-                if not self._ready(original=is_file_key(row["part_key"])) or self._cooldown():
+                if (not self._ready(original=is_file_key(row["part_key"])) or self._cooldown()
+                    or (self.filename_only and self.db.conn.execute("SELECT 1 FROM receipts WHERE destination_id=? AND part_key=?",
+                        (self.dest,publication_name_key(row["part_key"],row["path"]))).fetchone())):
                     # No network call occurred: release this unsent claim atomically.
                     self.db.conn.execute("DELETE FROM publish_attempts WHERE token=?",(token,))
                     self.db.conn.execute("DELETE FROM publish WHERE token=?",(token,))

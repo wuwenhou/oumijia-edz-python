@@ -130,6 +130,13 @@ MIGRATIONS = (
         "UPDATE publish_policy SET enabled=0",
         "UPDATE runtime_control SET paused=1",
     ),
+    (
+        """CREATE TABLE caption_fill_queue(destination_id INTEGER NOT NULL REFERENCES destination(chat_id),
+            message_id INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'queued' CHECK(state IN ('queued','done','held')),
+            reason TEXT, PRIMARY KEY(destination_id,message_id))""",
+        "UPDATE publish_policy SET enabled=0",
+        "UPDATE runtime_control SET paused=1",
+    ),
 )
 
 
@@ -145,6 +152,8 @@ class StateV2:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(path, isolation_level=None, timeout=5)
         self.conn.row_factory = sqlite3.Row
+        from .filename_inventory_v2 import publication_name_key
+        self.conn.create_function('edz_name_key',2,publication_name_key,deterministic=True)
         try:
             self.conn.execute('PRAGMA busy_timeout=5000')
             self.conn.execute('PRAGMA foreign_keys=ON')

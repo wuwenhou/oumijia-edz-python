@@ -17,8 +17,6 @@ from .state_v2 import StateV2, StateError
 from .supervisor_v2 import InstanceLock, Supervisor
 from .source_scanner import SourceScanner
 from .telegram_read_v2 import ReadTransport
-from .destination_inventory import DestinationInventory, InventoryResult
-from .caption_inventory_v2 import CaptionInventoryVerifier
 from .download_manager import DownloadManager
 from .processor_v2 import Processor
 from .publisher_v2 import Publisher, set_publish_enabled, _inventory_ready
@@ -152,10 +150,10 @@ async def run(db,data,owner):
         publishers=[Publisher(db,adapter,
             slot=i,account_id=ids[i-1],destination_id=dest,roots=(incoming,work),
             max_upload_bytes=min(cap,int(float(os.getenv("MAX_UPLOAD_GB","2"))*GIB)),
-            structural_auto=structural,preserve_archive=True) for i,(adapter,cap) in enumerate(adapters,1)]
+            structural_auto=structural,preserve_archive=True,filename_only=True) for i,(adapter,cap) in enumerate(adapters,1)]
         updates=[UpdatePublisher(p) for p in publishers]
         supervisor=Supervisor(db,owner)
-        cleanup=Cleanup(db,incoming,work,dest,enabled=True,caption_duplicates=caption_duplicates)
+        cleanup=Cleanup(db,incoming,work,dest,enabled=True,caption_duplicates=caption_duplicates,filename_only=True)
         with db.tx():
             db.conn.execute("INSERT OR IGNORE INTO scanner_control VALUES('operator_paused',0)")
             db.conn.execute("INSERT OR IGNORE INTO scanner_control VALUES('operator_upload',1)")
@@ -216,32 +214,14 @@ async def run(db,data,owner):
                 for row in db.conn.execute("SELECT token FROM update_requests WHERE slot=? AND state='ambiguous'",(p.slot,)).fetchall():
                     await u.reconcile(row[0])
         await reconcile()
-        inventory=DestinationInventory(db,readers[0],CaptionInventoryVerifier(dest),caption_only=True,
-            on_progress=lambda cursor,snapshot:log(worker="inventory",cursor=cursor,snapshot=snapshot))
-        async def catchup():
-            # Never scan concurrently with our sends; called before starting workers.
-            with db.tx(): db.conn.execute("UPDATE destination SET complete=0 WHERE chat_id=?",(dest,))
-            result=await inventory.scan(dest)
-            log(worker="inventory",cursor=result.cursor,complete=result.complete,unresolved=result.unresolved)
-            return result
         def unsettled():
             return bool(db.conn.execute("SELECT 1 FROM publish WHERE state IN ('claimed','ambiguous')").fetchone()
                 or db.conn.execute("SELECT 1 FROM update_requests WHERE state IN ('preparing','sending','ambiguous')").fetchone())
-        def inventory_state():
-            p=db.conn.execute("SELECT cursor FROM inventory_progress WHERE chat_id=?",(dest,)).fetchone()
-            return InventoryResult(p[0] if p else 0,stat(db,dest)["unresolved"],_inventory_ready(db,dest))
-        result=inventory_state()
-        if not unsettled():
-            try:
-                result=await catchup()
-                while not result.complete and result.unresolved==0 and not cooldown(db):
-                    result=await catchup()
-            except Exception as exc:
-                record_flood(db,exc)
-                log(worker="inventory",error=diagnostic_reason(exc))
-                result=inventory_state()
-        else:
-            log(worker="inventory",state="deferred_pending_reconciliation")
+        # Old caption errors are retained as historical diagnostics only.
+        # Targeted optional caption maintenance must not gate publication.
+        with db.tx():
+            db.conn.execute("""INSERT OR IGNORE INTO caption_fill_queue(destination_id,message_id)
+                SELECT destination_id,message_id FROM inventory_unresolved WHERE destination_id=?""",(dest,))
         scanner=SourceScanner(db,readers[0])
         def enable_source(chat):
             for r in readers:
@@ -288,7 +268,7 @@ async def run(db,data,owner):
                     db.conn.execute("INSERT INTO scanner_control VALUES('control_update_offset',?) ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)",(item["update_id"]+1,))
         # Only successful inventory opens the duplicate gate. A bad caption is
         # not silently promoted to a verified historical Part.
-        if result.complete and name_ready(db,dest) and wanted("operator_upload"):
+        if name_ready(db,dest) and wanted("operator_upload"):
             set_publish_enabled(db,dest,True)
         if not wanted("operator_paused") and not db.conn.execute("SELECT 1 FROM incidents WHERE resolved=0").fetchone():
             supervisor.resume()
@@ -321,7 +301,7 @@ async def run(db,data,owner):
         async def clean():
             def job():
                 own=StateV2(data/"state-v2.sqlite3")
-                try: return Cleanup(own,incoming,work,dest,enabled=True,caption_duplicates=caption_duplicates).run_once()
+                try: return Cleanup(own,incoming,work,dest,enabled=True,caption_duplicates=caption_duplicates,filename_only=True).run_once()
                 finally: own.close()
             async with local_lock:
                 result=await asyncio.to_thread(job)
@@ -350,46 +330,41 @@ async def run(db,data,owner):
                 if not wanted("operator_paused") and not db.conn.execute("SELECT 1 FROM incidents WHERE resolved=0").fetchone():
                     supervisor.resume()
         inventory_busy=False
-        async def retry_inventory():
+        async def filename_index():
             nonlocal inventory_busy
-            if inventory_busy or _inventory_ready(db,dest) or unsettled() or cooldown(db):
+            if name_ready(db,dest) or unsettled() or cooldown(db):
                 return None
             inventory_busy=True
             try:
-                return await retry_inventory_batch()
+                if await index_filenames(db,readers[0],dest,lambda c,s:log(worker="filename_index",cursor=c,snapshot=s)):
+                    if wanted("operator_upload"):
+                        set_publish_enabled(db,dest,True)
+                    return "complete"
+                return "catchup_required"
             finally:
                 inventory_busy=False
-        async def retry_inventory_batch():
-            # Keep the publishing gate strict; source downloads and processing
-            # do not depend on historical caption completeness.
-            if not name_ready(db,dest):
-                with db.tx(): db.conn.execute("UPDATE publish_policy SET enabled=0")
-            last=db.conn.execute("SELECT value FROM scanner_control WHERE key='inventory_retry_cursor'").fetchone()
-            cursor=int(last[0]) if last else 0
-            rows=db.conn.execute("SELECT message_id FROM inventory_unresolved WHERE destination_id=? AND message_id>? ORDER BY message_id LIMIT 100",(dest,cursor)).fetchall()
-            if not rows:
-                with db.tx(): db.conn.execute("INSERT INTO scanner_control VALUES('inventory_retry_cursor',0) ON CONFLICT(key) DO UPDATE SET value=0")
-                rows=db.conn.execute("SELECT message_id FROM inventory_unresolved WHERE destination_id=? ORDER BY message_id LIMIT 100",(dest,)).fetchall()
-            for row in rows:
-                try:
-                    await inventory.retry_unresolved(dest,row[0])
-                except StateError as exc:
-                    log(worker="inventory_retry",message_id=row[0],error=diagnostic_reason(exc))
-                with db.tx():
-                    db.conn.execute("INSERT INTO scanner_control VALUES('inventory_retry_cursor',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(row[0],))
-            result=await catchup()
-            if name_ready(db,dest) and wanted("operator_upload"):
-                set_publish_enabled(db,dest,True)
-            reasons={r[0]:r[1] for r in db.conn.execute("SELECT reason,count(*) FROM inventory_unresolved WHERE destination_id=? GROUP BY reason",(dest,))}
-            return {"cursor":result.cursor,"complete":result.complete,"unresolved":result.unresolved,"reasons":reasons}
-        async def filename_index():
-            if name_ready(db,dest) or unsettled() or cooldown(db):
+        async def fill_caption():
+            if not name_ready(db,dest) or inventory_busy or cooldown(db):
                 return None
-            if await index_filenames(db,readers[0],dest,lambda c,s:log(worker="filename_index",cursor=c,snapshot=s)):
-                if wanted("operator_upload"):
-                    set_publish_enabled(db,dest,True)
-                return "complete"
-            return "catchup_required"
+            row=db.conn.execute("SELECT message_id FROM caption_fill_queue WHERE destination_id=? AND state='queued' ORDER BY message_id LIMIT 1",(dest,)).fetchone()
+            if row is None:
+                return None
+            mid=row[0]
+            msg=await readers[0].get_messages(dest,ids=mid)
+            name=getattr(getattr(msg,"file",None),"name",None)
+            state,reason="done",None
+            if msg is not None and getattr(msg,"document",None) and isinstance(name,str) and name.lower().endswith(".edz") and not (msg.raw_text or "").strip():
+                caption="EPLAN EDZ\\nFile: "+name
+                # Only edit a missing caption, never replace existing descriptions.
+                try:
+                    await asyncio.wait_for(readers[0].client.edit_message(dest,mid,caption,parse_mode=None),60)
+                except Exception as exc:
+                    if type(exc).__name__ in ("FloodWaitError","FloodWait","FloodPremiumWaitError"):
+                        raise
+                    state,reason="held",type(exc).__name__
+            with db.tx():
+                db.conn.execute("UPDATE caption_fill_queue SET state=?,reason=? WHERE destination_id=? AND message_id=?",(state,reason,dest,mid))
+            return {"message_id":mid,"state":state,"reason":reason}
         async def send(p,u):
             # Reconcile at most one pending request per cycle before admitting new ones.
             for table,field,adapter in (("publish_attempts","stage",p),("update_requests","state",u)):
@@ -414,8 +389,7 @@ async def run(db,data,owner):
             if stale: log(worker="watchdog",stale=stale)
             status=stat(db,dest)
             log(worker="status",**status)
-            if status["unresolved"]:
-                log(worker="inventory_gaps",reasons={r[0]:r[1] for r in db.conn.execute("SELECT reason,count(*) FROM inventory_unresolved WHERE destination_id=? GROUP BY reason",(dest,))})
+            log(worker="caption_fill_status",counts={r[0]:r[1] for r in db.conn.execute("SELECT state,count(*) FROM caption_fill_queue GROUP BY state")})
             if not cooldown(db):
                 await asyncio.to_thread(control_api.call,"sendMessage",chat_id=control_chat,text="OUMIJIA V2\n"+control.status())
         async def backup():
@@ -436,7 +410,7 @@ async def run(db,data,owner):
             asyncio.create_task(worker("status",report,900)),
             asyncio.create_task(worker("backup",backup,3600)),
             asyncio.create_task(worker("held_export",export_held,3600)),
-            asyncio.create_task(worker("inventory_retry",retry_inventory,60)),
+            asyncio.create_task(worker("caption_fill",fill_caption,10)),
             asyncio.create_task(worker("filename_index",filename_index,60)),
             asyncio.create_task(worker("control",control_poll,1))])
         await asyncio.gather(*tasks)

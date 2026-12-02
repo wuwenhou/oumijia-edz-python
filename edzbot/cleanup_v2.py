@@ -16,7 +16,7 @@ from .archive import sha256_file
 from .destination_inventory import verified_manifest_keys
 from .download_manager import VOLUME, MAX_GROUP, _fsync_dir
 from .publisher_v2 import _inventory_ready
-from .filename_inventory_v2 import file_key, is_file_key, name_ready
+from .filename_inventory_v2 import file_key, is_file_key, name_ready, publication_name_key
 from .state_v2 import StateError, StateV2
 from .scratch_cleanup import ScratchCleaner
 
@@ -27,7 +27,7 @@ class CleanupHeld(StateError):
 
 class Cleanup:
     def __init__(self, db: StateV2, incoming: Path, work: Path, destination_id: int,
-                 *, enabled=False, manifest_reader=verified_manifest_keys, clock=time.time, caption_duplicates=False):
+                 *, enabled=False, manifest_reader=verified_manifest_keys, clock=time.time, caption_duplicates=False, filename_only=False):
         self.db,self.dest=db,destination_id
         self.incoming=Path(incoming).resolve(strict=True)
         self.work=Path(work).resolve(strict=True)
@@ -35,6 +35,7 @@ class Cleanup:
             raise ValueError("Cleanup roots must be separate")
         self.enabled,self.reader,self.clock=enabled,manifest_reader,clock
         self.caption_duplicates=bool(caption_duplicates)
+        self.filename_only=bool(filename_only)
         self.last_scratch_result={}
 
     def _path(self, path):
@@ -68,6 +69,13 @@ class Cleanup:
                 AND u.sha256=o.sha256))
             LIMIT 1""",(self.dest,key,int(self.caption_duplicates))).fetchone() is not None
 
+    def _output_receipt(self,key,path):
+        if not self.filename_only:
+            return self._receipt(key)
+        if self.db.conn.execute("SELECT 1 FROM publish WHERE part_key=? AND state<>'posted'",(key,)).fetchone():
+            return False
+        return self._receipt(publication_name_key(key,path))
+
     def _parent_complete(self,chat,mid,identity):
         p=self.db.conn.execute("""SELECT j.id,p.input_sha,p.member_count
             FROM jobs j JOIN process_plan p ON p.job_id=j.id
@@ -83,10 +91,10 @@ class Cleanup:
                 if not name_ready(self.db,self.dest) or not self._receipt(skipped[0]):
                     return False
                 continue
-            rows=self.db.conn.execute("""SELECT mp.part_key,o.part_key AS output_key
+            rows=self.db.conn.execute("""SELECT mp.part_key,o.part_key AS output_key,o.path
                 FROM member_parts mp JOIN outputs o ON o.id=mp.output_id WHERE mp.job_id=? AND mp.ordinal=?""",
                 (p["id"],m["ordinal"])).fetchall()
-            if not rows or any(r["part_key"]!=r["output_key"] or not self._receipt(r["part_key"]) for r in rows):
+            if not rows or any(r["part_key"]!=r["output_key"] or not self._output_receipt(r["part_key"],r["path"]) for r in rows):
                 return False
         return True
 
@@ -131,7 +139,7 @@ class Cleanup:
             raise CleanupHeld("Untracked file")
         # Name-based cleanup never depends on completeness of legacy Part captions.
         raw_only=all(is_file_key(r["part_key"]) for r in out) and all(r["kind"] in ("7z","volume") for r in downloads)
-        if not (_inventory_ready(self.db,self.dest) or (raw_only and name_ready(self.db,self.dest))):
+        if not (name_ready(self.db,self.dest) if self.filename_only else (_inventory_ready(self.db,self.dest) or (raw_only and name_ready(self.db,self.dest)))):
             raise CleanupHeld("Cleanup or inventory gate closed")
         if path.is_relative_to(self.incoming) and not downloads:
             raise CleanupHeld("Incoming file lacks download record")
@@ -141,7 +149,7 @@ class Cleanup:
                  AND p.message_id=u.candidate_message_id AND p.part_key=u.part_key AND p.sha256=u.sha256))""",
                 (r["chat_id"],r["message_id"],self.dest)).fetchone():
                 raise CleanupHeld("Manual update still pending")
-        if any(not self._receipt(r["part_key"]) for r in out):
+        if any(not self._output_receipt(r["part_key"],r["path"]) for r in out):
             raise CleanupHeld("Unconfirmed Part")
         if any(not self._download_eligible(r) for r in downloads):
             raise CleanupHeld("Parent processing or delivery incomplete")

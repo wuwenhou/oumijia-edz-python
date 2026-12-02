@@ -14,7 +14,7 @@ from .archive import sha256_file
 from .destination_inventory import verified_manifest_keys
 from .publisher_v2 import PublishHeld
 from .telegram_publish_transport_v2 import TelegramPublisherTransport
-from .filename_inventory_v2 import file_key
+from .filename_inventory_v2 import file_key, publication_filename
 
 class FloodWaitError(RuntimeError):
     def __init__(self,seconds):
@@ -90,7 +90,9 @@ class BotAPIPublisher(TelegramPublisherTransport):
             raise PublishHeld("Expected one Part")
         key=keys[0]
         sha=await asyncio.to_thread(sha256_file,path)
-        filename=re.sub(r'[^A-Za-z0-9._-]',"_",key).strip(". ")[:180]+".edz"
+        filename=publication_filename(key,path)
+        if not re.fullmatch(r"[A-Za-z0-9._-]+",filename):
+            raise PublishHeld("Filename requires MTProto")
         caption=f"EPLAN EDZ\nPart: {key}\nFile: {filename}\nSHA-256: {sha}\nRequest: {token}"
         if len(caption)>1024:
             raise PublishHeld("Caption exceeds Telegram limit")

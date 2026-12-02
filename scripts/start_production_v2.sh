@@ -58,7 +58,9 @@ try:
         for folder in scratch.iterdir():
             if folder.name.startswith("inventory-") and folder.is_dir() and not folder.is_symlink():
                 entries=list(folder.iterdir())
-                if len(entries)==1 and entries[0].name=="document.edz" and entries[0].is_file() and not entries[0].is_symlink():
+                if not entries:
+                    folder.rmdir()
+                elif len(entries)==1 and entries[0].name=="document.edz" and entries[0].is_file() and not entries[0].is_symlink():
                     entries[0].unlink();folder.rmdir()
                     print("Removed old inventory scratch:",folder.name)
 finally:

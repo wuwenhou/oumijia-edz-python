@@ -13,7 +13,7 @@ from .archive import sha256_file
 from .destination_inventory import verified_manifest_keys
 from .publisher_v2 import RemoteReceipt, PublishHeld
 from .caption_inventory_v2 import CaptionInventoryVerifier
-from .filename_inventory_v2 import file_key
+from .filename_inventory_v2 import file_key, publication_filename
 
 def field(text,name):
     values=re.findall(r"^"+re.escape(name)+r":[ \t]*([^\r\n]+)$",text or "",re.M)
@@ -49,7 +49,7 @@ class TelegramPublisherTransport:
             raise PublishHeld("Expected one Part")
         key=keys[0]
         sha=await asyncio.to_thread(sha256_file,path)
-        filename=re.sub(r'[\\/:*?"<>|\x00-\x1f]',"_",key).strip(". ")[:180]+".edz"
+        filename=publication_filename(key,path)
         if not filename or filename==".edz":
             raise PublishHeld("Invalid filename")
         caption=f"EPLAN EDZ\nPart: {key}\nFile: {filename}\nSHA-256: {sha}\nRequest: {token}"
