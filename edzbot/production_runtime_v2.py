@@ -161,6 +161,20 @@ async def run(db,data,owner):
         supervisor.startup(cleanup)
         with db.tx():
             db.conn.execute("UPDATE publish_policy SET enabled=0")
+            # One-time retry after restoring the legacy structural verification.
+            # Reuse durable downloads and committed outputs, never replay sends.
+            if not db.conn.execute("SELECT 1 FROM scanner_control WHERE key='processor_legacy_verify_retry_v1'").fetchone():
+                db.conn.execute("""UPDATE process_members SET state='queued',reason=NULL
+                    WHERE state='held' AND job_id IN (
+                      SELECT p.id FROM jobs p JOIN jobs d ON d.chat_id=p.chat_id AND d.message_id=p.message_id
+                      WHERE p.stage='process' AND p.state='held' AND d.stage='download' AND d.state='done'
+                    )""")
+                n=db.conn.execute("""UPDATE jobs SET state='queued',token=NULL
+                    WHERE stage='process' AND state='held' AND EXISTS(
+                      SELECT 1 FROM jobs d WHERE d.chat_id=jobs.chat_id AND d.message_id=jobs.message_id
+                      AND d.stage='download' AND d.state='done')""").rowcount
+                db.conn.execute("INSERT INTO scanner_control VALUES('processor_legacy_verify_retry_v1',1)")
+                log(worker="processor",state="retry_existing_downloads",count=n)
         # Positive reconciliation before catch-up indexing. Never resend uncertain claims.
         async def reconcile():
             for p,u in zip(publishers,updates):

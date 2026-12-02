@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -18,6 +19,9 @@ from .destination_inventory import verified_manifest_keys, validate_keys
 from .download_manager import GIB, MAX_GROUP, RESERVE, VOLUME, _fsync_dir
 from .state_v2 import StateV2, StateError
 from .limits_v2 import PROCESS_HEADROOM
+
+
+LOG=logging.getLogger(__name__)
 
 
 class ProcessingHeld(StateError):
@@ -42,19 +46,29 @@ class ArchiveBackend:
     def keys(self,path):
         return verified_manifest_keys(path,self.sevenzip)
 
+    @staticmethod
+    def _checked(command,timeout):
+        result=subprocess.run(command,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,timeout=timeout,check=False)
+        if result.returncode:
+            detail=result.stdout.decode("utf-8",errors="replace")
+            # Keep the diagnostic bounded; credentials are never passed to this tool.
+            raise ProcessingHeld(f"edzsplit {command[1]} exit={result.returncode}: "+detail[-1000:].strip())
+        return result
+
     def verify(self,path):
-        subprocess.run([self.splitter,"verify",str(path),"--strict"],check=True,
-                       stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=1800)
+        # Match the legacy structural verifier: warnings are not fatal.
+        # A nonzero exit (actual archive/manifest error) is still held.
+        self._checked([self.splitter,"verify",str(path)],1800)
 
     def split_one(self,path,key,target):
         target.mkdir(mode=0o700)
         request=target/"part.txt"
         request.write_text(key+"\n",encoding="utf-8")
         out=target/"out"
-        subprocess.run([self.splitter,"split",str(path),"--out",str(out),
+        self._checked([self.splitter,"split",str(path),"--out",str(out),
                         "--from-file",str(request),"--strict-part","--verify-structural",
-                        "--fix-refs","never","--jobs","1"],check=True,
-                       stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=7200)
+                        "--fix-refs","never","--jobs","1"],7200)
         files=list(out.glob("*.edz"))
         if len(files)!=1:
             raise ProcessingHeld("Expected exactly one split output")
@@ -297,15 +311,20 @@ class Processor:
                 try:
                     self._member(job,member,source,folder)
                 except (ValueError, OSError, StateError, subprocess.SubprocessError) as exc:
+                    reason=(type(exc).__name__+": "+str(exc))[:1200]
+                    LOG.warning("PROCESS_MEMBER_HELD job=%s source=%s message=%s member=%s reason=%r",
+                        job["id"],job["chat_id"],job["message_id"],member["ordinal"],reason)
                     with self.db.tx():
                         self._assert_claim(job)
                         self.db.conn.execute("UPDATE process_members SET state='held',reason=? WHERE job_id=? AND ordinal=?",
-                                             (type(exc).__name__,job["id"],member["ordinal"]))
+                                             (reason,job["id"],member["ordinal"]))
             states={r[0] for r in self.db.conn.execute("SELECT state FROM process_members WHERE job_id=?",(job["id"],))}
             state="queued" if "queued" in states else "held" if "held" in states else "done"
             self._release(job,state)
             return state
-        except (ValueError,OSError,StateError,subprocess.SubprocessError):
+        except (ValueError,OSError,StateError,subprocess.SubprocessError) as exc:
+            LOG.warning("PROCESS_JOB_HELD job=%s source=%s message=%s reason=%r",
+                job["id"],job["chat_id"],job["message_id"],(type(exc).__name__+": "+str(exc))[:1200])
             self._release(job,"held")
             return "held"
 

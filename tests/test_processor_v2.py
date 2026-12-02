@@ -190,3 +190,26 @@ def test_complete_multipart_processed_once(setup):
     assert p.run_once()=="done"
     assert p.run_once() is None
     assert set(outputs(db))=={"P1"}
+
+def test_legacy_verify_keeps_errors_fatal(monkeypatch):
+    from edzbot.processor_v2 import ArchiveBackend
+    import subprocess
+    calls=[]
+    def fake_run(command,**kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(command,0,stdout=b"warn: example")
+    monkeypatch.setattr(subprocess,"run",fake_run)
+    ArchiveBackend().verify(Path("/tmp/example.edz"))
+    assert calls==[["edzsplit","verify","/tmp/example.edz"]]
+    def failed(command,**kwargs):
+        return subprocess.CompletedProcess(command,4,stdout=b"error: missing manifest")
+    monkeypatch.setattr(subprocess,"run",failed)
+    with pytest.raises(ProcessingHeld,match="missing manifest"):
+        ArchiveBackend().verify(Path("/tmp/example.edz"))
+
+def test_held_member_records_diagnostic(setup):
+    db,_,backend,p=setup
+    add_input(setup,1,"a.edz","edz",b"P1")
+    backend.bad="P1"
+    assert p.run_once()=="held"
+    assert "Invalid output" in db.conn.execute("SELECT reason FROM process_members").fetchone()[0]
