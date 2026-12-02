@@ -44,7 +44,9 @@ class ArchiveBackend:
         extract_member(path,self.sevenzip,Member(name,size),target,max_bytes=size)
 
     def keys(self,path):
-        return verified_manifest_keys(path,self.sevenzip)
+        # Input manifests may have repeated Part packages. Output checks below
+        # still require exactly one package, not just one distinct key.
+        return verified_manifest_keys(path,self.sevenzip,allow_duplicate_packages=True)
 
     @staticmethod
     def _checked(command,timeout):
@@ -269,7 +271,12 @@ class Processor:
             self.backend.extract(source,member["name"],member["size_bytes"],edz)
             if edz.stat().st_size!=member["size_bytes"]:
                 raise ProcessingHeld("Extracted member size mismatch")
-        keys=validate_keys(self.backend.keys(edz))
+        packages=validate_keys(self.backend.keys(edz),allow_duplicate_packages=True)
+        keys=tuple(dict.fromkeys(packages))
+        if len({k.casefold() for k in keys})!=len(keys):
+            raise ProcessingHeld("Case-conflicting Part keys require review")
+        if len(packages)!=len(keys):
+            LOG.warning("PROCESS_DUPLICATE_PACKAGES job=%s member=%s packages=%s unique_parts=%s; splitter applies legacy duplicate resolution",job["id"],member["ordinal"],len(packages),len(keys))
         completed={r[0] for r in self.db.conn.execute("SELECT part_key FROM member_parts WHERE job_id=? AND ordinal=?",(job["id"],member["ordinal"]))}
         if not completed.issubset(keys):
             raise ProcessingHeld("Manifest changed during recovery")
@@ -277,14 +284,14 @@ class Processor:
             if key in completed:
                 continue
             self._space()
-            output=edz if len(keys)==1 else self.backend.split_one(edz,key,attempt/("split-"+str(i)))
-            root=self.incoming if direct and len(keys)==1 else self.work
+            output=edz if len(packages)==1 else self.backend.split_one(edz,key,attempt/("split-"+str(i)))
+            root=self.incoming if direct and len(packages)==1 else self.work
             output=self._regular(output,root)
             self.backend.verify(output)
             if validate_keys(self.backend.keys(output))!=(key,):
                 raise ProcessingHeld("Split output Part mismatch")
             path,sha=self._durable_output(output,root)
-            self._register(job,member,key,path,sha,len(keys)>1)
+            self._register(job,member,key,path,sha,len(packages)>1)
         with self.db.tx():
             self._assert_claim(job)
             self.db.conn.execute("UPDATE process_members SET state='done',reason=NULL WHERE job_id=? AND ordinal=?",(job["id"],member["ordinal"]))

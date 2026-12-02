@@ -213,3 +213,12 @@ def test_held_member_records_diagnostic(setup):
     backend.bad="P1"
     assert p.run_once()=="held"
     assert "Invalid output" in db.conn.execute("SELECT reason FROM process_members").fetchone()[0]
+
+@pytest.mark.parametrize("data,expected",[(b"P1,P1",["P1"]),(b"P1,P2,P1",["P1","P2"])])
+def test_duplicate_packages_split_into_unique_parts(setup,data,expected):
+    db,_,b,p=setup
+    source=add_input(setup,1,"a.edz","edz",data)
+    assert p.run_once()=="done"
+    assert b.splits==expected
+    assert set(outputs(db))==set(expected)
+    assert all(Path(out["path"])!=source for out in outputs(db).values())

@@ -175,6 +175,17 @@ async def run(db,data,owner):
                       AND d.stage='download' AND d.state='done')""").rowcount
                 db.conn.execute("INSERT INTO scanner_control VALUES('processor_legacy_verify_retry_v1',1)")
                 log(worker="processor",state="retry_existing_downloads",count=n)
+            # Retry only members rejected by the previous duplicate-package gate.
+            if not db.conn.execute("SELECT 1 FROM scanner_control WHERE key='processor_duplicate_package_retry_v1'").fetchone():
+                ids=[r[0] for r in db.conn.execute("""SELECT DISTINCT m.job_id FROM process_members m
+                    JOIN jobs p ON p.id=m.job_id JOIN jobs d ON d.chat_id=p.chat_id AND d.message_id=p.message_id
+                    WHERE m.state='held' AND m.reason='ValueError: Duplicate Part packages in manifest'
+                    AND p.stage='process' AND p.state='held' AND d.stage='download' AND d.state='done'""")]
+                for job_id in ids:
+                    db.conn.execute("UPDATE process_members SET state='queued',reason=NULL WHERE job_id=? AND state='held' AND reason='ValueError: Duplicate Part packages in manifest'",(job_id,))
+                    db.conn.execute("UPDATE jobs SET state='queued',token=NULL WHERE id=? AND state='held'",(job_id,))
+                db.conn.execute("INSERT INTO scanner_control VALUES('processor_duplicate_package_retry_v1',1)")
+                log(worker="processor",state="retry_duplicate_packages",count=len(ids))
         # Positive reconciliation before catch-up indexing. Never resend uncertain claims.
         async def reconcile():
             for p,u in zip(publishers,updates):
@@ -382,7 +393,7 @@ async def run(db,data,owner):
             asyncio.create_task(worker("status",report,900)),
             asyncio.create_task(worker("backup",backup,3600)),
             asyncio.create_task(worker("held_export",export_held,3600)),
-            asyncio.create_task(worker("inventory_retry",retry_inventory,900)),
+            asyncio.create_task(worker("inventory_retry",retry_inventory,60)),
             asyncio.create_task(worker("control",control_poll,1))])
         await asyncio.gather(*tasks)
     finally:

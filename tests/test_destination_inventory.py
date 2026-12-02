@@ -163,3 +163,13 @@ def test_empty_history(db):
         raise AssertionError("No file")
     result=asyncio.run(DestinationInventory(db,FakeTelegram([]),verify).scan(CHAT))
     assert result.complete and result.cursor==0
+
+def test_source_manifest_duplicate_packages_preserved_for_planning(monkeypatch):
+    from edzbot.archive import Member,Inspection
+    import edzbot.destination_inventory as inv
+    m=Member("manifest.xml",100)
+    monkeypatch.setattr(inv,"list_members",lambda *a,**kw: Inspection([m],100,[]))
+    monkeypatch.setattr(inv,"read_member",lambda *a,**kw: b'<manifest><package type="part" key="A"/><package type="part" key="A"/></manifest>')
+    with pytest.raises(ValueError,match="Duplicate Part"):
+        verified_manifest_keys(Path("a.edz"))
+    assert verified_manifest_keys(Path("a.edz"),allow_duplicate_packages=True)==("A","A")

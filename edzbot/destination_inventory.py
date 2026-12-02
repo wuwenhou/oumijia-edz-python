@@ -16,7 +16,7 @@ from .state_v2 import StateError, StateV2
 from .source_scanner import SourceScanner
 
 
-def verified_manifest_keys(path: Path, sevenzip: str = "7z") -> tuple[str, ...]:
+def verified_manifest_keys(path: Path, sevenzip: str = "7z", *, allow_duplicate_packages=False) -> tuple[str, ...]:
     """Extract exact manifest keys, rejecting malformed or ambiguous manifests."""
     listing = list_members(path, sevenzip, max_files=100000, max_bytes=150*1024**3)
     entries = [m for m in listing.members if m.path.casefold() == "manifest.xml"]
@@ -31,16 +31,16 @@ def verified_manifest_keys(path: Path, sevenzip: str = "7z") -> tuple[str, ...]:
         raise ValueError("Invalid manifest root")
     keys = tuple(n.attrib.get("key", "") for n in root.iter()
                  if local(n.tag) == "package" and n.attrib.get("type","").lower() == "part")
-    return validate_keys(keys)
+    return validate_keys(keys,allow_duplicate_packages=allow_duplicate_packages)
 
 
-def validate_keys(keys):
+def validate_keys(keys, *, allow_duplicate_packages=False):
     if not isinstance(keys, (tuple,list)) or not keys:
         raise ValueError("No verified Part keys")
     for key in keys:
         if not isinstance(key,str) or not key or key != key.strip() or any(ord(c)<32 or ord(c)==127 for c in key):
             raise ValueError("Malformed Part key")
-    if len(set(keys)) != len(keys):
+    if not allow_duplicate_packages and len(set(keys)) != len(keys):
         raise ValueError("Duplicate Part packages in manifest")
     return tuple(keys)
 

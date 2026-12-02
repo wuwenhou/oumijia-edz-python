@@ -24,6 +24,17 @@ class CaptionInventoryVerifier:
         if len(parts)!=1 or parts[0].casefold() in ("","unknown","n/a","none","null","multi-part"):
             raise CaptionProblem("CAPTION_PART_MISSING_OR_AMBIGUOUS")
         key=parts[0]
-        if len(key)>512 or any(c in key for c in (",",";","\n","\r")):
+        if len(key)>512 or any(ord(c)<32 or ord(c)==127 for c in key):
             raise CaptionProblem("CAPTION_PART_AMBIGUOUS")
+        if any(c in key for c in (",",";")):
+            # The legacy single-Part publisher writes the exact Part key, not a
+            # CSV list. Only accept punctuation literally for recognizable
+            # single-Part captions with matching File and SHA fields.
+            lines=raw.splitlines()
+            files=re.findall(r"^File:[ \t]*([^\r\n]+)$",raw,re.M)
+            hashes=re.findall(r"^SHA-256:[ \t]*([a-fA-F0-9]{64})[ \t]*$",raw,re.M)
+            legacy=bool(lines and lines[0].startswith("EPLAN EDZ | "))
+            current=bool(lines and lines[0]=="EPLAN EDZ" and re.search(r"^Request: [a-f0-9]{32}$",raw,re.M))
+            if not ((legacy or current) and len(files)==1 and files[0].strip()==name and len(hashes)==1):
+                raise CaptionProblem("CAPTION_PART_AMBIGUOUS")
         return validate_keys((key,))
