@@ -18,6 +18,7 @@ from pathlib import Path
 from .archive import sha256_file
 from .destination_inventory import verified_manifest_keys
 from .state_v2 import StateError, StateV2
+from .filename_inventory_v2 import file_key, is_file_key, name_ready, record_name
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,7 @@ class RemoteReceipt:
     part_key: str
     sha256: str
     size_bytes: int
+    filename: str | None = None
 
 
 class PublishHeld(StateError):
@@ -69,7 +71,7 @@ def _inventory_ready(db, dest):
 def set_publish_enabled(db: StateV2, dest: int, enabled: bool):
     """Explicit operator interlock. Not a production startup command."""
     with db.tx():
-        if enabled and (not _inventory_ready(db,dest) or
+        if enabled and (not (_inventory_ready(db,dest) or name_ready(db,dest)) or
                        db.conn.execute("SELECT count(*) FROM publisher_accounts").fetchone()[0]!=4):
             raise StateError("Inventory or account gate closed")
         db.conn.execute("UPDATE publish_policy SET enabled=? WHERE id=1",(int(enabled),))
@@ -78,7 +80,7 @@ def set_publish_enabled(db: StateV2, dest: int, enabled: bool):
 class Publisher:
     def __init__(self, db: StateV2, adapter, *, slot: int, account_id: int,
                  destination_id: int, roots, max_upload_bytes: int,
-                 manifest_reader=verified_manifest_keys, clock=time.time, timeout=3600, structural_auto=False):
+                 manifest_reader=verified_manifest_keys, clock=time.time, timeout=3600, structural_auto=False, preserve_archive=False):
         if max_upload_bytes<=0 or timeout<=0:
             raise ValueError("Explicit positive upload size limit and timeout required")
         self.db,self.adapter=db,adapter
@@ -88,11 +90,12 @@ class Publisher:
             raise ValueError("No permitted artifact roots")
         self.limit,self.reader,self.clock,self.timeout=max_upload_bytes,manifest_reader,clock,timeout
         self.structural_auto=bool(structural_auto)
+        self.preserve_archive=bool(preserve_archive)
         bind_publisher(db,slot,account_id)
 
-    def _ready(self):
+    def _ready(self, *, original=False):
         return (not self.db.conn.execute("SELECT paused FROM runtime_control WHERE id=1").fetchone()[0] and
-                _inventory_ready(self.db,self.dest) and
+                (name_ready(self.db,self.dest) if original else _inventory_ready(self.db,self.dest)) and
                 bool(self.db.conn.execute("SELECT enabled FROM publish_policy WHERE id=1").fetchone()[0]))
 
     def _cooldown(self):
@@ -101,18 +104,23 @@ class Publisher:
 
     def claim(self):
         with self.db.tx():
-            if not self._ready() or self._cooldown():
+            part_ready=self._ready()
+            raw_ready=self.preserve_archive and self._ready(original=True)
+            if not (part_ready or raw_ready) or self._cooldown():
                 return None
             if self.db.conn.execute("SELECT 1 FROM publish_attempts WHERE slot=? AND stage IN ('preparing','sending')",(self.slot,)).fetchone():
                 return None
             if self.db.conn.execute("SELECT 1 FROM update_requests WHERE slot=? AND state IN ('preparing','sending')",(self.slot,)).fetchone():
                 return None
             row=self.db.conn.execute("""SELECT o.* FROM outputs o JOIN output_validation v ON v.output_id=o.id
+                JOIN source_files f ON f.chat_id=o.chat_id AND f.message_id=o.message_id
                 WHERE v.sha256=o.sha256 AND (v.generated=0 OR v.approval IS NOT NULL OR ?=1)
+                AND ((?=1 AND o.part_key LIKE '@edz-file:%') OR
+                     (?=1 AND o.part_key NOT LIKE '@edz-file:%' AND (?=0 OR f.kind='edz')))
                 AND NOT EXISTS(SELECT 1 FROM update_requests u WHERE u.chat_id=o.chat_id AND u.message_id=o.message_id)
                 AND NOT EXISTS(SELECT 1 FROM publish p WHERE p.part_key=o.part_key)
                 AND NOT EXISTS(SELECT 1 FROM receipts r WHERE r.destination_id=? AND r.part_key=o.part_key)
-                ORDER BY o.id LIMIT 1""",(int(self.structural_auto),self.dest)).fetchone()
+                ORDER BY o.id LIMIT 1""",(int(self.structural_auto),int(raw_ready),int(part_ready),int(self.preserve_archive),self.dest)).fetchone()
             if row is None:
                 return None
             token=uuid.uuid4().hex
@@ -138,7 +146,8 @@ class Publisher:
         size=path.stat().st_size
         if not 0<size<=self.limit:
             raise PublishHeld("Artifact exceeds account upload limit")
-        if sha256_file(path)!=row["sha256"] or tuple(self.reader(path))!=(row["part_key"],):
+        actual=(file_key(path.name),) if is_file_key(row["part_key"]) else tuple(self.reader(path))
+        if sha256_file(path)!=row["sha256"] or actual!=(row["part_key"],):
             raise PublishHeld("Artifact hash or Part changed")
         return path,size
 
@@ -172,6 +181,8 @@ class Publisher:
                 raise PublishHeld("Remote message already has a receipt")
             self.db.conn.execute("INSERT INTO receipts VALUES(?,?,?,'upload')",(self.dest,receipt.message_id,row["part_key"]))
             self.db.conn.execute("INSERT INTO upload_proofs VALUES(?,?,?,?,?)",(self.dest,receipt.message_id,row["part_key"],receipt.sha256,receipt.size_bytes))
+            if receipt.filename is not None:
+                record_name(self.db,self.dest,receipt.message_id,receipt.filename)
             self.db.conn.execute("UPDATE publish SET state='posted',updated_at=? WHERE token=?",(self.clock(),token))
             self.db.conn.execute("UPDATE publish_attempts SET stage='posted',reason=NULL WHERE token=?",(token,))
 
@@ -186,14 +197,15 @@ class Publisher:
             with self.db.tx():
                 if self._get(token)["stage"]!="preparing":
                     raise StateError("Stale claim")
-                if not self._ready() or self._cooldown():
+                if not self._ready(original=is_file_key(row["part_key"])) or self._cooldown():
                     # No network call occurred: release this unsent claim atomically.
                     self.db.conn.execute("DELETE FROM publish_attempts WHERE token=?",(token,))
                     self.db.conn.execute("DELETE FROM publish WHERE token=?",(token,))
                     return "paused"
                 self.db.conn.execute("UPDATE publish_attempts SET stage='sending' WHERE token=?",(token,))
             sending=True
-            mid=await asyncio.wait_for(self.adapter.send(self.dest,path,token),self.timeout)
+            sender=self.adapter.send_original if is_file_key(row["part_key"]) else self.adapter.send
+            mid=await asyncio.wait_for(sender(self.dest,path,token),self.timeout)
             if not isinstance(mid,int) or mid<=0:
                 raise PublishHeld("No positive upload acknowledgement")
             with self.db.tx():

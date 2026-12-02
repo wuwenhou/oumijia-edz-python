@@ -16,6 +16,7 @@ from .archive import sha256_file
 from .destination_inventory import verified_manifest_keys
 from .download_manager import VOLUME, MAX_GROUP, _fsync_dir
 from .publisher_v2 import _inventory_ready
+from .filename_inventory_v2 import file_key, is_file_key, name_ready
 from .state_v2 import StateError, StateV2
 from .scratch_cleanup import ScratchCleaner
 
@@ -77,6 +78,11 @@ class Cleanup:
         if len(members)!=p["member_count"] or any(m["state"]!="done" for m in members):
             return False
         for m in members:
+            skipped=self.db.conn.execute("SELECT name_key FROM archive_member_skips WHERE job_id=? AND ordinal=?",(p["id"],m["ordinal"])).fetchone()
+            if skipped:
+                if not name_ready(self.db,self.dest) or not self._receipt(skipped[0]):
+                    return False
+                continue
             rows=self.db.conn.execute("""SELECT mp.part_key,o.part_key AS output_key
                 FROM member_parts mp JOIN outputs o ON o.id=mp.output_id WHERE mp.job_id=? AND mp.ordinal=?""",
                 (p["id"],m["ordinal"])).fetchall()
@@ -113,8 +119,8 @@ class Cleanup:
         return self._parent_complete(row["chat_id"],rows[0]["message_id"],fingerprint)
 
     def _evidence(self,path):
-        if not self.enabled or not _inventory_ready(self.db,self.dest):
-            raise CleanupHeld("Cleanup or inventory gate closed")
+        if not self.enabled:
+            raise CleanupHeld("Cleanup disabled")
         if self.db.conn.execute("SELECT 1 FROM jobs WHERE stage='process' AND state='active'").fetchone():
             raise CleanupHeld("Processor active")
         out=self.db.conn.execute("SELECT * FROM outputs WHERE path=?",(str(path),)).fetchall()
@@ -123,6 +129,10 @@ class Cleanup:
             LEFT JOIN download_state d ON d.job_id=j.id WHERE j.stage='download' AND j.path=?""",(str(path),)).fetchall()
         if not out and not downloads:
             raise CleanupHeld("Untracked file")
+        # Name-based cleanup never depends on completeness of legacy Part captions.
+        raw_only=all(is_file_key(r["part_key"]) for r in out) and all(r["kind"] in ("7z","volume") for r in downloads)
+        if not (_inventory_ready(self.db,self.dest) or (raw_only and name_ready(self.db,self.dest))):
+            raise CleanupHeld("Cleanup or inventory gate closed")
         if path.is_relative_to(self.incoming) and not downloads:
             raise CleanupHeld("Incoming file lacks download record")
         for r in [*out,*downloads]:
@@ -150,7 +160,7 @@ class Cleanup:
             raise CleanupHeld("Unsafe file type or hardlink")
         if sha256_file(path)!=sha:
             raise CleanupHeld("Local hash mismatch")
-        if parts and set(self.reader(path))!=parts:
+        if parts and (set((file_key(path.name),)) if all(is_file_key(k) for k in parts) else set(self.reader(path)))!=parts:
             raise CleanupHeld("Local Part mismatch")
         after=path.lstat()
         if (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)!=(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns):

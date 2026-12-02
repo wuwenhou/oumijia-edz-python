@@ -120,6 +120,16 @@ MIGRATIONS = (
         "UPDATE publish_policy SET enabled=0",
         "UPDATE runtime_control SET paused=1",
     ),
+    (
+        """CREATE TABLE filename_inventory(destination_id INTEGER PRIMARY KEY REFERENCES destination(chat_id),
+            cursor INTEGER NOT NULL DEFAULT 0, complete INTEGER NOT NULL DEFAULT 0 CHECK(complete IN (0,1)))""",
+        """CREATE TABLE archive_member_skips(job_id INTEGER NOT NULL, ordinal INTEGER NOT NULL, name_key TEXT NOT NULL REFERENCES parts(part_key),
+            PRIMARY KEY(job_id,ordinal), FOREIGN KEY(job_id,ordinal) REFERENCES process_members(job_id,ordinal))""",
+        """CREATE TABLE archive_superseded_members(job_id INTEGER NOT NULL, ordinal INTEGER NOT NULL, part_key TEXT NOT NULL, output_id INTEGER NOT NULL REFERENCES outputs(id),
+            PRIMARY KEY(job_id,ordinal,part_key))""",
+        "UPDATE publish_policy SET enabled=0",
+        "UPDATE runtime_control SET paused=1",
+    ),
 )
 
 

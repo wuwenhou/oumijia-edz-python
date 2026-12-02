@@ -1,6 +1,7 @@
 """Destination-only Part caption reader. No file downloads."""
 import re
 from .destination_inventory import validate_keys
+from .filename_inventory_v2 import file_key, is_file_key
 
 _PART=re.compile(r"^[ \t]*Part[ \t]*:[ \t]*(.*)$",re.I|re.M)
 
@@ -20,10 +21,18 @@ class CaptionInventoryVerifier:
         raw=getattr(message,"raw_text",None)
         if not isinstance(raw,str):
             raise CaptionProblem("CAPTION_MISSING")
+        if "Mode: original-edz" in raw.splitlines():
+            files=re.findall(r"^File:[ \t]*([^\r\n]+)$",raw,re.M)
+            hashes=re.findall(r"^SHA-256:[ \t]*([a-f0-9]{64})[ \t]*$",raw,re.M)
+            if len(files)!=1 or files[0].strip()!=name or len(hashes)!=1:
+                raise CaptionProblem("ORIGINAL_EDZ_CAPTION_MISMATCH")
+            return (file_key(name),)
         parts=[p.strip() for p in _PART.findall(raw)]
         if len(parts)!=1 or parts[0].casefold() in ("","unknown","n/a","none","null","multi-part"):
             raise CaptionProblem("CAPTION_PART_MISSING_OR_AMBIGUOUS")
         key=parts[0]
+        if is_file_key(key):
+            raise CaptionProblem("RESERVED_PART_KEY")
         if len(key)>512 or any(ord(c)<32 or ord(c)==127 for c in key):
             raise CaptionProblem("CAPTION_PART_AMBIGUOUS")
         if any(c in key for c in (",",";")):

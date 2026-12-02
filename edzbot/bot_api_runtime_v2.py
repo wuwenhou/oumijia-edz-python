@@ -14,6 +14,7 @@ from .archive import sha256_file
 from .destination_inventory import verified_manifest_keys
 from .publisher_v2 import PublishHeld
 from .telegram_publish_transport_v2 import TelegramPublisherTransport
+from .filename_inventory_v2 import file_key
 
 class FloodWaitError(RuntimeError):
     def __init__(self,seconds):
@@ -91,6 +92,24 @@ class BotAPIPublisher(TelegramPublisherTransport):
         sha=await asyncio.to_thread(sha256_file,path)
         filename=re.sub(r'[^A-Za-z0-9._-]',"_",key).strip(". ")[:180]+".edz"
         caption=f"EPLAN EDZ\nPart: {key}\nFile: {filename}\nSHA-256: {sha}\nRequest: {token}"
+        if len(caption)>1024:
+            raise PublishHeld("Caption exceeds Telegram limit")
+        await self.pacer.wait()
+        sent=await asyncio.to_thread(self.api.document,destination,path,caption,filename)
+        if sent.get("chat",{}).get("id")!=destination or sent.get("document",{}).get("file_size")!=path.stat().st_size:
+            raise PublishHeld("Upload acknowledgement mismatch")
+        return sent["message_id"]
+
+    async def send_original(self,destination,path,token):
+        if destination!=self.dest:
+            raise PublishHeld("Destination mismatch")
+        filename=path.name
+        file_key(filename)
+        # Cloud Bot API fallback cannot silently rename a manufacturer's file.
+        if not re.fullmatch(r"[A-Za-z0-9._-]+",filename):
+            raise PublishHeld("Original filename requires MTProto")
+        sha=await asyncio.to_thread(sha256_file,path)
+        caption=f"EPLAN EDZ\nMode: original-edz\nFile: {filename}\nSHA-256: {sha}\nRequest: {token}"
         if len(caption)>1024:
             raise PublishHeld("Caption exceeds Telegram limit")
         await self.pacer.wait()

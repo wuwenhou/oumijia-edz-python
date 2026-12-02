@@ -19,6 +19,7 @@ from .destination_inventory import verified_manifest_keys, validate_keys
 from .download_manager import GIB, MAX_GROUP, RESERVE, VOLUME, _fsync_dir
 from .state_v2 import StateV2, StateError
 from .limits_v2 import PROCESS_HEADROOM
+from .filename_inventory_v2 import file_key, has_name
 
 
 LOG=logging.getLogger(__name__)
@@ -79,7 +80,7 @@ class ArchiveBackend:
 
 class Processor:
     def __init__(self, db: StateV2, incoming: Path, work: Path, *, backend=None,
-                 free_bytes=None, reserve_bytes=RESERVE, budget_bytes=PROCESS_HEADROOM):
+                 free_bytes=None, reserve_bytes=RESERVE, budget_bytes=PROCESS_HEADROOM, preserve_archive=False, destination_id=None):
         self.db=db
         self.incoming=Path(incoming).resolve(strict=True)
         work=Path(work)
@@ -92,6 +93,7 @@ class Processor:
         self.backend=backend or ArchiveBackend()
         self.free_bytes=free_bytes or (lambda:shutil.disk_usage(self.work).free)
         self.reserve,self.budget=reserve_bytes,budget_bytes
+        self.preserve_archive,self.destination_id=preserve_archive,destination_id
 
     def _download_reserved(self):
         active=self.db.conn.execute("""SELECT COALESCE(SUM(d.reserved_bytes),0)
@@ -142,7 +144,12 @@ class Processor:
                 return None
             row=self.db.conn.execute("""SELECT j.*,f.kind,f.name FROM jobs j
                 JOIN source_files f USING(chat_id,message_id) JOIN sources s USING(chat_id)
-                WHERE j.stage='process' AND j.state='queued' AND s.enabled=1 ORDER BY j.id LIMIT 1""").fetchone()
+                WHERE j.stage='process' AND j.state='queued' AND s.enabled=1
+                AND (?=0 OR f.kind='edz' OR NOT EXISTS(
+                    SELECT 1 FROM member_parts mp
+                    WHERE mp.job_id=j.id AND mp.part_key LIKE '@edz-file:%'
+                    AND NOT EXISTS(SELECT 1 FROM receipts r WHERE r.destination_id=? AND r.part_key=mp.part_key)
+                )) ORDER BY j.id LIMIT 1""",(int(self.preserve_archive),self.destination_id)).fetchone()
             if row is None:
                 return None
             token=uuid.uuid4().hex
@@ -255,7 +262,36 @@ class Processor:
             self.db.conn.execute("INSERT OR IGNORE INTO member_parts VALUES(?,?,?,?)",
                                  (job["id"],member["ordinal"],key,out["id"]))
 
+    def _original_member(self,job,member,source,folder):
+        key=file_key(member["name"])
+        with self.db.tx():
+            self._assert_claim(job)
+            if has_name(self.db,self.destination_id,key):
+                self.db.conn.execute("INSERT OR IGNORE INTO archive_member_skips VALUES(?,?,?)",(job["id"],member["ordinal"],key))
+                self.db.conn.execute("UPDATE process_members SET state='done',reason=NULL WHERE job_id=? AND ordinal=?",(job["id"],member["ordinal"]))
+                LOG.warning("ARCHIVE_SKIP_NAME job=%s member=%s",job["id"],member["ordinal"])
+                return
+        if member["size_bytes"]>self.budget:
+            raise ProcessingHeld("Member exceeds processing budget")
+        self._space(member["size_bytes"])
+        attempt=folder/("member-"+str(member["ordinal"])+"-"+uuid.uuid4().hex)
+        attempt.mkdir(mode=0o700)
+        _fsync_dir(folder)
+        from .archive import safe_basename
+        path=attempt/safe_basename(member["name"])
+        self.backend.extract(source,member["name"],member["size_bytes"],path)
+        if path.stat().st_size!=member["size_bytes"]:
+            raise ProcessingHeld("Extracted member size mismatch")
+        path,sha=self._durable_output(path,self.work)
+        self._register(job,member,key,path,sha,False)
+        with self.db.tx():
+            self._assert_claim(job)
+            self.db.conn.execute("UPDATE process_members SET state='done',reason=NULL WHERE job_id=? AND ordinal=?",(job["id"],member["ordinal"]))
+        LOG.warning("ARCHIVE_ORIGINAL_READY job=%s member=%s bytes=%s",job["id"],member["ordinal"],member["size_bytes"])
+
     def _member(self,job,member,source,folder):
+        if self.preserve_archive and member["name"]!="@direct":
+            return self._original_member(job,member,source,folder)
         # New attempt path, never overwrite a previously registered output.
         attempt=folder/("member-"+str(member["ordinal"])+"-"+uuid.uuid4().hex)
         attempt.mkdir(mode=0o700)

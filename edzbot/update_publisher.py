@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .publisher_v2 import Publisher, RemoteReceipt, PublishHeld
 from .state_v2 import StateError
+from .filename_inventory_v2 import record_name
 
 
 class UpdatePublisher:
@@ -79,6 +80,8 @@ class UpdatePublisher:
                 raise PublishHeld("Update message already registered")
             self.db.conn.execute("INSERT INTO receipts VALUES(?,?,?,'upload')",(self.p.dest,receipt.message_id,row["part_key"]))
             self.db.conn.execute("INSERT INTO upload_proofs VALUES(?,?,?,?,?)",(self.p.dest,receipt.message_id,row["part_key"],receipt.sha256,receipt.size_bytes))
+            if receipt.filename is not None:
+                record_name(self.db,self.p.dest,receipt.message_id,receipt.filename)
             self.db.conn.execute("UPDATE update_requests SET state='posted',reason=NULL WHERE token=?",(token,))
 
     async def execute(self,token):

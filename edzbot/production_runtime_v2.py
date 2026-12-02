@@ -30,6 +30,7 @@ from .telegram_publish_transport_v2 import TelegramPublisherTransport, SendPacer
 from .bot_api_runtime_v2 import BotAPIPublisher, BotAPI
 from .volume_runtime_v2 import plan_observed
 from .limits_v2 import GIB
+from .filename_inventory_v2 import index_filenames, name_ready
 
 def log(**fields):
     print(json.dumps({"ts":time.time(),**fields},ensure_ascii=False),flush=True)
@@ -40,7 +41,9 @@ def cooldown(db):
 
 def stat(db,dest):
     return {"queue":{f"{r[0]}:{r[1]}":r[2] for r in db.conn.execute("SELECT stage,state,count(*) FROM jobs GROUP BY stage,state")},
-        "parts":db.conn.execute("SELECT count(DISTINCT part_key) FROM receipts WHERE destination_id=?",(dest,)).fetchone()[0],
+        "parts":db.conn.execute("SELECT count(DISTINCT part_key) FROM receipts WHERE destination_id=? AND part_key NOT LIKE '@edz-file:%'",(dest,)).fetchone()[0],
+        "filenames":db.conn.execute("SELECT count(DISTINCT part_key) FROM receipts WHERE destination_id=? AND part_key LIKE '@edz-file:%'",(dest,)).fetchone()[0],
+        "filename_ready":name_ready(db,dest),
         "posted":db.conn.execute("SELECT count(*) FROM publish WHERE state='posted'").fetchone()[0],
         "ambiguous":db.conn.execute("SELECT count(*) FROM publish WHERE state='ambiguous'").fetchone()[0],
         "unresolved":db.conn.execute("SELECT count(*) FROM inventory_unresolved WHERE destination_id=?",(dest,)).fetchone()[0],
@@ -149,7 +152,7 @@ async def run(db,data,owner):
         publishers=[Publisher(db,adapter,
             slot=i,account_id=ids[i-1],destination_id=dest,roots=(incoming,work),
             max_upload_bytes=min(cap,int(float(os.getenv("MAX_UPLOAD_GB","2"))*GIB)),
-            structural_auto=structural) for i,(adapter,cap) in enumerate(adapters,1)]
+            structural_auto=structural,preserve_archive=True) for i,(adapter,cap) in enumerate(adapters,1)]
         updates=[UpdatePublisher(p) for p in publishers]
         supervisor=Supervisor(db,owner)
         cleanup=Cleanup(db,incoming,work,dest,enabled=True,caption_duplicates=caption_duplicates)
@@ -186,6 +189,25 @@ async def run(db,data,owner):
                     db.conn.execute("UPDATE jobs SET state='queued',token=NULL WHERE id=? AND state='held'",(job_id,))
                 db.conn.execute("INSERT INTO scanner_control VALUES('processor_duplicate_package_retry_v1',1)")
                 log(worker="processor",state="retry_duplicate_packages",count=len(ids))
+            # Preserve old rows/files; replan only unposted archive members.
+            db.conn.execute("UPDATE filename_inventory SET complete=0 WHERE destination_id=?",(dest,))
+            if not db.conn.execute("SELECT 1 FROM scanner_control WHERE key='archive_original_migration_v1'").fetchone():
+                candidates=db.conn.execute("""SELECT m.job_id,m.ordinal FROM process_members m JOIN jobs j ON j.id=m.job_id
+                    JOIN source_files f USING(chat_id,message_id)
+                    WHERE f.kind IN ('7z','volume') AND NOT EXISTS(
+                        SELECT 1 FROM member_parts mp JOIN publish p ON p.output_id=mp.output_id
+                        WHERE mp.job_id=m.job_id AND mp.ordinal=m.ordinal)
+                    AND NOT EXISTS(SELECT 1 FROM member_parts mp JOIN outputs o ON o.id=mp.output_id
+                        JOIN cleanup_journal c ON c.path=o.path WHERE mp.job_id=m.job_id AND mp.ordinal=m.ordinal)
+                    AND NOT EXISTS(SELECT 1 FROM jobs d JOIN cleanup_journal c ON c.path=d.path
+                        WHERE d.chat_id=j.chat_id AND d.message_id=j.message_id AND d.stage='download')""").fetchall()
+                for member in candidates:
+                    db.conn.execute("INSERT OR IGNORE INTO archive_superseded_members SELECT * FROM member_parts WHERE job_id=? AND ordinal=?",tuple(member))
+                    db.conn.execute("DELETE FROM member_parts WHERE job_id=? AND ordinal=?",tuple(member))
+                    db.conn.execute("UPDATE process_members SET state='queued',reason=NULL WHERE job_id=? AND ordinal=?",tuple(member))
+                    db.conn.execute("UPDATE jobs SET state='queued',token=NULL WHERE id=? AND state IN ('done','held')",(member[0],))
+                db.conn.execute("INSERT INTO scanner_control VALUES('archive_original_migration_v1',1)")
+                log(worker="processor",state="archive_original_migration",members=len(candidates))
         # Positive reconciliation before catch-up indexing. Never resend uncertain claims.
         async def reconcile():
             for p,u in zip(publishers,updates):
@@ -266,7 +288,7 @@ async def run(db,data,owner):
                     db.conn.execute("INSERT INTO scanner_control VALUES('control_update_offset',?) ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)",(item["update_id"]+1,))
         # Only successful inventory opens the duplicate gate. A bad caption is
         # not silently promoted to a verified historical Part.
-        if result.complete and wanted("operator_upload"):
+        if result.complete and name_ready(db,dest) and wanted("operator_upload"):
             set_publish_enabled(db,dest,True)
         if not wanted("operator_paused") and not db.conn.execute("SELECT 1 FROM incidents WHERE resolved=0").fetchone():
             supervisor.resume()
@@ -292,7 +314,7 @@ async def run(db,data,owner):
         async def process():
             def job():
                 own=StateV2(data/"state-v2.sqlite3")
-                try: return Processor(own,incoming,work).run_once()
+                try: return Processor(own,incoming,work,preserve_archive=True,destination_id=dest).run_once()
                 finally: own.close()
             async with local_lock:
                 return await asyncio.to_thread(job)
@@ -332,7 +354,8 @@ async def run(db,data,owner):
                 return None
             # Keep the publishing gate strict; source downloads and processing
             # do not depend on historical caption completeness.
-            with db.tx(): db.conn.execute("UPDATE publish_policy SET enabled=0")
+            if not name_ready(db,dest):
+                with db.tx(): db.conn.execute("UPDATE publish_policy SET enabled=0")
             last=db.conn.execute("SELECT value FROM scanner_control WHERE key='inventory_retry_cursor'").fetchone()
             cursor=int(last[0]) if last else 0
             rows=db.conn.execute("SELECT message_id FROM inventory_unresolved WHERE destination_id=? AND message_id>? ORDER BY message_id LIMIT 100",(dest,cursor)).fetchall()
@@ -347,16 +370,26 @@ async def run(db,data,owner):
                 with db.tx():
                     db.conn.execute("INSERT INTO scanner_control VALUES('inventory_retry_cursor',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(row[0],))
             result=await catchup()
-            if result.complete and wanted("operator_upload"):
+            if name_ready(db,dest) and wanted("operator_upload"):
                 set_publish_enabled(db,dest,True)
             reasons={r[0]:r[1] for r in db.conn.execute("SELECT reason,count(*) FROM inventory_unresolved WHERE destination_id=? GROUP BY reason",(dest,))}
             return {"cursor":result.cursor,"complete":result.complete,"unresolved":result.unresolved,"reasons":reasons}
+        async def filename_index():
+            if name_ready(db,dest) or unsettled() or cooldown(db):
+                return None
+            if await index_filenames(db,readers[0],dest,lambda c,s:log(worker="filename_index",cursor=c,snapshot=s)):
+                if wanted("operator_upload"):
+                    set_publish_enabled(db,dest,True)
+                return "complete"
+            return "catchup_required"
         async def send(p,u):
             # Reconcile at most one pending request per cycle before admitting new ones.
             for table,field,adapter in (("publish_attempts","stage",p),("update_requests","state",u)):
                 row=db.conn.execute(f"SELECT token FROM {table} WHERE slot=? AND {field}='ambiguous' ORDER BY token LIMIT 1",(p.slot,)).fetchone()
                 if row and not cooldown(db):
                     await adapter.reconcile(row[0])
+            if not name_ready(db,dest):
+                return None
             outcome=await u.run_once()
             return outcome if outcome is not None else await p.run_once()
         async def download(manager):
@@ -394,6 +427,7 @@ async def run(db,data,owner):
             asyncio.create_task(worker("backup",backup,3600)),
             asyncio.create_task(worker("held_export",export_held,3600)),
             asyncio.create_task(worker("inventory_retry",retry_inventory,60)),
+            asyncio.create_task(worker("filename_index",filename_index,60)),
             asyncio.create_task(worker("control",control_poll,1))])
         await asyncio.gather(*tasks)
     finally:

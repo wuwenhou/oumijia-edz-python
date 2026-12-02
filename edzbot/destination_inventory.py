@@ -14,6 +14,7 @@ from xml.etree.ElementTree import ParseError
 from .archive import list_members, read_member
 from .state_v2 import StateError, StateV2
 from .source_scanner import SourceScanner
+from .filename_inventory_v2 import is_file_key
 
 
 def verified_manifest_keys(path: Path, sevenzip: str = "7z", *, allow_duplicate_packages=False) -> tuple[str, ...]:
@@ -31,6 +32,8 @@ def verified_manifest_keys(path: Path, sevenzip: str = "7z", *, allow_duplicate_
         raise ValueError("Invalid manifest root")
     keys = tuple(n.attrib.get("key", "") for n in root.iter()
                  if local(n.tag) == "package" and n.attrib.get("type","").lower() == "part")
+    if any(is_file_key(k) for k in keys):
+        raise ValueError("Reserved filename identity in manifest")
     return validate_keys(keys,allow_duplicate_packages=allow_duplicate_packages)
 
 
@@ -116,6 +119,8 @@ class DestinationInventory:
             if not advance and not self.db.conn.execute("SELECT 1 FROM inventory_unresolved WHERE destination_id=? AND message_id=?",(chat,mid)).fetchone():
                 raise StateError("Message not unresolved")
             old = {r[0] for r in self.db.conn.execute("SELECT part_key FROM receipts WHERE destination_id=? AND message_id=?",(chat,mid))}
+            # Filename observations are independent of historical Part receipts.
+            old={k for k in old if is_file_key(k)==bool(keys and all(is_file_key(v) for v in keys))}
             if old and (keys is None or old != set(keys)):
                 error = "Previously verified manifest changed"
             if error:

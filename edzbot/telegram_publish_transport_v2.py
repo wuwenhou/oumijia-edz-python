@@ -13,6 +13,7 @@ from .archive import sha256_file
 from .destination_inventory import verified_manifest_keys
 from .publisher_v2 import RemoteReceipt, PublishHeld
 from .caption_inventory_v2 import CaptionInventoryVerifier
+from .filename_inventory_v2 import file_key
 
 def field(text,name):
     values=re.findall(r"^"+re.escape(name)+r":[ \t]*([^\r\n]+)$",text or "",re.M)
@@ -61,6 +62,23 @@ class TelegramPublisherTransport:
         if not sent or sent.chat_id!=self.dest or not sent.document or sent.document.size!=path.stat().st_size:
             raise PublishHeld("Upload acknowledgement mismatch")
         return sent.id
+    async def send_original(self,destination,path,token):
+        if destination!=self.dest:
+            raise PublishHeld("Destination mismatch")
+        filename=path.name
+        file_key(filename)
+        sha=await asyncio.to_thread(sha256_file,path)
+        caption=f"EPLAN EDZ\nMode: original-edz\nFile: {filename}\nSHA-256: {sha}\nRequest: {token}"
+        if len(caption)>1024:
+            raise PublishHeld("Caption exceeds Telegram limit")
+        uploaded=await self.bot.upload_file(str(path))
+        await self.pacer.wait()
+        sent=await self.bot.send_file(self.peer,uploaded,caption=caption,parse_mode=None,
+            force_document=True,attributes=[DocumentAttributeFilename(filename)])
+        if not sent or sent.chat_id!=self.dest or not sent.document or sent.document.size!=path.stat().st_size:
+            raise PublishHeld("Upload acknowledgement mismatch")
+        return sent.id
+
     async def verify(self,destination,message_id):
         if destination!=self.dest:
             raise PublishHeld("Destination mismatch")
@@ -79,7 +97,7 @@ class TelegramPublisherTransport:
             digest.update(chunk)
         if count!=size or digest.hexdigest()!=expected:
             raise PublishHeld("Remote bytes do not match caption")
-        return RemoteReceipt(destination,message_id,key,expected,size)
+        return RemoteReceipt(destination,message_id,key,expected,size,msg.file.name)
     async def find(self,destination,token):
         if destination!=self.dest or not re.fullmatch(r"[0-9a-f]{32}",token):
             raise PublishHeld("Invalid reconciliation identity")
