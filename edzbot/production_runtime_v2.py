@@ -305,15 +305,27 @@ async def run(db,data,owner):
         async def retry_inventory():
             if _inventory_ready(db,dest) or unsettled() or cooldown(db):
                 return None
-            # Only historical metadata, no media downloads. Keep publish disabled
-            # until the initial bounded inventory is complete and conflicts resolved.
+            # Keep the publishing gate strict; source downloads and processing
+            # do not depend on historical caption completeness.
             with db.tx(): db.conn.execute("UPDATE publish_policy SET enabled=0")
-            for row in db.conn.execute("SELECT message_id FROM inventory_unresolved WHERE destination_id=? ORDER BY message_id LIMIT 100",(dest,)).fetchall():
-                await inventory.retry_unresolved(dest,row[0])
+            last=db.conn.execute("SELECT value FROM scanner_control WHERE key='inventory_retry_cursor'").fetchone()
+            cursor=int(last[0]) if last else 0
+            rows=db.conn.execute("SELECT message_id FROM inventory_unresolved WHERE destination_id=? AND message_id>? ORDER BY message_id LIMIT 100",(dest,cursor)).fetchall()
+            if not rows:
+                with db.tx(): db.conn.execute("INSERT INTO scanner_control VALUES('inventory_retry_cursor',0) ON CONFLICT(key) DO UPDATE SET value=0")
+                rows=db.conn.execute("SELECT message_id FROM inventory_unresolved WHERE destination_id=? ORDER BY message_id LIMIT 100",(dest,)).fetchall()
+            for row in rows:
+                try:
+                    await inventory.retry_unresolved(dest,row[0])
+                except StateError as exc:
+                    log(worker="inventory_retry",message_id=row[0],error=diagnostic_reason(exc))
+                with db.tx():
+                    db.conn.execute("INSERT INTO scanner_control VALUES('inventory_retry_cursor',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(row[0],))
             result=await catchup()
             if result.complete and wanted("operator_upload"):
                 set_publish_enabled(db,dest,True)
-            return {"cursor":result.cursor,"complete":result.complete,"unresolved":result.unresolved}
+            reasons={r[0]:r[1] for r in db.conn.execute("SELECT reason,count(*) FROM inventory_unresolved WHERE destination_id=? GROUP BY reason",(dest,))}
+            return {"cursor":result.cursor,"complete":result.complete,"unresolved":result.unresolved,"reasons":reasons}
         async def send(p,u):
             # Reconcile at most one pending request per cycle before admitting new ones.
             for table,field,adapter in (("publish_attempts","stage",p),("update_requests","state",u)):
@@ -323,19 +335,19 @@ async def run(db,data,owner):
             outcome=await u.run_once()
             return outcome if outcome is not None else await p.run_once()
         async def download(manager):
-            if not _inventory_ready(db,dest):
-                return None
             return await manager.run_once()
         managers=[DownloadManager(db,readers[i],incoming) for i in (0,1,1)]
         seen=set()
         async def volumes():
-            if not cooldown(db) and _inventory_ready(db,dest):
+            if not cooldown(db) and not wanted("operator_paused"):
                 await plan_observed(db,managers[0],readers[0],seen)
         async def report():
             stale=supervisor.watchdog()
             if stale: log(worker="watchdog",stale=stale)
             status=stat(db,dest)
             log(worker="status",**status)
+            if status["unresolved"]:
+                log(worker="inventory_gaps",reasons={r[0]:r[1] for r in db.conn.execute("SELECT reason,count(*) FROM inventory_unresolved WHERE destination_id=? GROUP BY reason",(dest,))})
             if not cooldown(db):
                 await asyncio.to_thread(control_api.call,"sendMessage",chat_id=control_chat,text="OUMIJIA V2\n"+control.status())
         async def backup():

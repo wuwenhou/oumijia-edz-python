@@ -88,6 +88,9 @@ class DestinationInventory:
     async def _keys(self, message):
         item = SourceScanner._file(message)
         if item is None or item[2] != "edz":
+            if self.caption_only:
+                from .caption_inventory_v2 import CaptionProblem
+                raise CaptionProblem("DEST_UNSUPPORTED_DOCUMENT")
             raise ValueError("Unsupported or unnamed destination document")
         return validate_keys(await self.verifier(message))
 
@@ -97,7 +100,9 @@ class DestinationInventory:
         try:
             return await self._keys(message), None
         except (ValueError, StateError) as exc:
-            return None, type(exc).__name__
+            # CaptionProblem codes are static and contain no Telegram content.
+            from .caption_inventory_v2 import CaptionProblem
+            return None, str(exc) if isinstance(exc,CaptionProblem) else type(exc).__name__
         # Network, FloodWait and filesystem failures propagate without moving cursor.
 
     def _commit(self, chat, mid, keys, error, *, advance):
