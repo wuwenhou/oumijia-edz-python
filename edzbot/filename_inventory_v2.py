@@ -78,3 +78,30 @@ async def index_filenames(db,reader,dest,on_progress=None):
     with db.tx():
         db.conn.execute("UPDATE filename_inventory SET cursor=?,complete=? WHERE destination_id=?",(snapshot,int(high==snapshot),dest))
     return high==snapshot
+
+def reuse_part_inventory(db,dest):
+    """User-approved legacy convention: Part is filename stem.
+    Actual names already observed take precedence. Do not fetch old history.
+    Unresolved messages are fetched individually before advancing the cursor.
+    """
+    with db.tx():
+        old=db.conn.execute("SELECT cursor,snapshot,exhausted FROM inventory_progress WHERE chat_id=?",(dest,)).fetchone()
+        if not old or not old["exhausted"] or old["cursor"]!=old["snapshot"]:
+            return None
+        db.conn.execute("INSERT OR IGNORE INTO filename_inventory(destination_id) VALUES(?)",(dest,))
+        boundary=old["cursor"]
+        if not db.conn.execute("SELECT 1 FROM scanner_control WHERE key='reuse_part_inventory_v1'").fetchone():
+            # Insert inferred names in one transaction, preserving original receipts.
+            rows=db.conn.execute("""SELECT r.message_id,r.part_key FROM receipts r WHERE r.destination_id=?
+                AND r.message_id<=? AND r.part_key NOT LIKE '@edz-file:%'
+                AND NOT EXISTS(SELECT 1 FROM receipts n WHERE n.destination_id=r.destination_id
+                    AND n.message_id=r.message_id AND n.part_key LIKE '@edz-file:%')
+                AND NOT EXISTS(SELECT 1 FROM inventory_unresolved u WHERE u.destination_id=r.destination_id AND u.message_id=r.message_id)
+                ORDER BY r.message_id""",(dest,boundary)).fetchall()
+            for r in rows:
+                record_name(db,dest,r["message_id"],publication_filename(r["part_key"],""))
+            db.conn.execute("""INSERT OR IGNORE INTO caption_fill_queue(destination_id,message_id)
+                SELECT destination_id,message_id FROM inventory_unresolved WHERE destination_id=? AND message_id<=?""",(dest,boundary))
+            db.conn.execute("INSERT INTO scanner_control VALUES('reuse_part_inventory_v1',?)",(boundary,))
+            return {"reused":len(rows),"boundary":boundary}
+        return {"reused":0,"boundary":boundary}

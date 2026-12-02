@@ -28,7 +28,7 @@ from .telegram_publish_transport_v2 import TelegramPublisherTransport, SendPacer
 from .bot_api_runtime_v2 import BotAPIPublisher, BotAPI
 from .volume_runtime_v2 import plan_observed
 from .limits_v2 import GIB
-from .filename_inventory_v2 import index_filenames, name_ready
+from .filename_inventory_v2 import index_filenames, name_ready, reuse_part_inventory, record_name
 
 def log(**fields):
     print(json.dumps({"ts":time.time(),**fields},ensure_ascii=False),flush=True)
@@ -219,9 +219,9 @@ async def run(db,data,owner):
                 or db.conn.execute("SELECT 1 FROM update_requests WHERE state IN ('preparing','sending','ambiguous')").fetchone())
         # Old caption errors are retained as historical diagnostics only.
         # Targeted optional caption maintenance must not gate publication.
-        with db.tx():
-            db.conn.execute("""INSERT OR IGNORE INTO caption_fill_queue(destination_id,message_id)
-                SELECT destination_id,message_id FROM inventory_unresolved WHERE destination_id=?""",(dest,))
+        reused=reuse_part_inventory(db,dest)
+        if reused is not None:
+            log(worker="filename_index",state="reused_sqlite",**reused)
         scanner=SourceScanner(db,readers[0])
         def enable_source(chat):
             for r in readers:
@@ -292,6 +292,8 @@ async def run(db,data,owner):
                 await asyncio.sleep(max(idle,cooldown(db)) if name.startswith(("reader","publisher")) else idle)
         local_lock=asyncio.Lock()
         async def process():
+            if not name_ready(db,dest):
+                return None
             def job():
                 own=StateV2(data/"state-v2.sqlite3")
                 try: return Processor(own,incoming,work,preserve_archive=True,destination_id=dest).run_once()
@@ -336,6 +338,28 @@ async def run(db,data,owner):
                 return None
             inventory_busy=True
             try:
+                if reused is not None:
+                    # Only unresolved old messages need actual file metadata.
+                    boundary=reused["boundary"]
+                    rows=db.conn.execute("""SELECT q.message_id FROM caption_fill_queue q
+                        WHERE q.destination_id=? AND q.state='queued' AND q.message_id<=?
+                        AND NOT EXISTS(SELECT 1 FROM receipts n WHERE n.destination_id=q.destination_id
+                            AND n.message_id=q.message_id AND n.part_key LIKE '@edz-file:%')
+                        ORDER BY q.message_id LIMIT 100""",(dest,boundary)).fetchall()
+                    for row in rows:
+                        msg=await readers[0].get_messages(dest,ids=row[0])
+                        name=getattr(getattr(msg,"file",None),"name",None)
+                        with db.tx():
+                            if msg is not None and getattr(msg,"document",None) and isinstance(name,str) and name.lower().endswith(".edz"):
+                                record_name(db,dest,row[0],name)
+                                if (msg.raw_text or "").strip():
+                                    db.conn.execute("UPDATE caption_fill_queue SET state='done' WHERE destination_id=? AND message_id=?",(dest,row[0]))
+                            else:
+                                db.conn.execute("UPDATE caption_fill_queue SET state='done',reason='not_edz_or_missing' WHERE destination_id=? AND message_id=?",(dest,row[0]))
+                    if rows:
+                        return {"targeted_messages":len(rows),"boundary":boundary}
+                    with db.tx():
+                        db.conn.execute("UPDATE filename_inventory SET cursor=MAX(cursor,?) WHERE destination_id=?",(boundary,dest))
                 if await index_filenames(db,readers[0],dest,lambda c,s:log(worker="filename_index",cursor=c,snapshot=s)):
                     if wanted("operator_upload"):
                         set_publish_enabled(db,dest,True)
@@ -354,7 +378,7 @@ async def run(db,data,owner):
             name=getattr(getattr(msg,"file",None),"name",None)
             state,reason="done",None
             if msg is not None and getattr(msg,"document",None) and isinstance(name,str) and name.lower().endswith(".edz") and not (msg.raw_text or "").strip():
-                caption="EPLAN EDZ\\nFile: "+name
+                caption="EPLAN EDZ\nPart: "+name[:-4]+"\nFile: "+name
                 # Only edit a missing caption, never replace existing descriptions.
                 try:
                     await asyncio.wait_for(readers[0].client.edit_message(dest,mid,caption,parse_mode=None),60)

@@ -74,7 +74,11 @@ class Cleanup:
             return self._receipt(key)
         if self.db.conn.execute("SELECT 1 FROM publish WHERE part_key=? AND state<>'posted'",(key,)).fetchone():
             return False
-        return self._receipt(publication_name_key(key,path))
+        name=publication_name_key(key,path)
+        if self.db.conn.execute("""SELECT 1 FROM publish p JOIN outputs o ON o.id=p.output_id
+            WHERE p.destination_id=? AND p.state<>'posted' AND edz_name_key(o.part_key,o.path)=?""",(self.dest,name)).fetchone():
+            return False
+        return self._receipt(name)
 
     def _parent_complete(self,chat,mid,identity):
         p=self.db.conn.execute("""SELECT j.id,p.input_sha,p.member_count

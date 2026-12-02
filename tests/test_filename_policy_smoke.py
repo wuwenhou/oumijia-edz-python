@@ -1,0 +1,40 @@
+import asyncio,tempfile,unittest
+from pathlib import Path
+from edzbot.state_v2 import StateV2
+from edzbot.filename_inventory_v2 import file_key,reuse_part_inventory,name_ready,record_name
+from edzbot.publisher_v2 import Publisher,set_publish_enabled
+
+class Smoke(unittest.TestCase):
+    def test_reuse_and_dedup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            db=StateV2(root/"state.sqlite")
+            dest=-2001
+            db.bind_destination(dest)
+            db.add_source(-101)
+            db.conn.execute("INSERT INTO inventory_progress(chat_id,cursor,snapshot,exhausted) VALUES(?,10,10,1)",(dest,))
+            for mid,key in ((1,"SIE.A"),(2,"SIE.B")):
+                db._part(key)
+                db.conn.execute("INSERT INTO receipts VALUES(?,?,?,'inventory')",(dest,mid,key))
+            record_name(db,dest,2,"actual-name.edz")
+            db.conn.execute("INSERT INTO inventory_unresolved VALUES(?,?,?)",(dest,3,"Missing"))
+            assert reuse_part_inventory(db,dest)=={"reused":1,"boundary":10}
+            assert reuse_part_inventory(db,dest)["reused"]==0
+            assert db.conn.execute("SELECT 1 FROM receipts WHERE destination_id=? AND part_key=?",(dest,file_key("SIE.A.edz"))).fetchone()
+            assert not db.conn.execute("SELECT 1 FROM receipts WHERE destination_id=? AND part_key=?",(dest,file_key("SIE.B.edz"))).fetchone()
+            assert db.conn.execute("SELECT count(*) FROM caption_fill_queue").fetchone()[0]==1
+            db.conn.execute("UPDATE filename_inventory SET cursor=10,complete=1")
+            pubs=[Publisher(db,None,slot=i,account_id=100+i,destination_id=dest,roots=[root],max_upload_bytes=100,
+                    preserve_archive=True,filename_only=True) for i in range(1,5)]
+            db.conn.execute("UPDATE runtime_control SET paused=0")
+            for mid,key,name in ((1,"SIE.A","a.edz"),(2,"SIE.C","c.edz"),(3,file_key("SIE.C.edz"),"SIE.C.edz")):
+                db.scan_batch(-101,[(mid,name,"edz" if mid<3 else "7z",10)],mid)
+                db._part(key)
+                db.conn.execute("INSERT INTO outputs(part_key,chat_id,message_id,path,sha256) VALUES(?,?,?,?,?)",(key,-101,mid,str(root/name),"a"*64))
+                oid=db.conn.execute("SELECT id FROM outputs WHERE message_id=?",(mid,)).fetchone()[0]
+                db.conn.execute("INSERT INTO output_validation(output_id,sha256,generated) VALUES(?,?,0)",(oid,"a"*64))
+            set_publish_enabled(db,dest,True)
+            assert pubs[0].claim()["part_key"]=="SIE.C"
+            assert pubs[1].claim() is None
+            assert db.conn.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+            db.close()

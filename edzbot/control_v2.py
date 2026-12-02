@@ -83,9 +83,9 @@ class Control:
             if self.db.conn.execute("SELECT 1 FROM destination WHERE chat_id=?",(chat,)).fetchone():
                 raise StateError("Destination cannot be a source")
             if part is not None:
-                if kind!="edz" or not _inventory_ready(self.db,self.dest):
+                if kind!="edz" or not (_inventory_ready(self.db,self.dest) or name_ready(self.db,self.dest)):
                     raise StateError("Updates require a direct EDZ and completed inventory")
-                if not self.db.conn.execute("SELECT 1 FROM receipts WHERE destination_id=? AND part_key=?",(self.dest,part)).fetchone():
+                if not self.db.conn.execute("SELECT 1 FROM receipts WHERE destination_id=? AND part_key IN (?,edz_name_key(?,''))",(self.dest,part,part)).fetchone():
                     raise StateError("Part not registered on destination")
                 if self.db.conn.execute("SELECT 1 FROM publish WHERE part_key=? AND state<>'posted'",(part,)).fetchone():
                     raise StateError("Unresolved ordinary publication")
