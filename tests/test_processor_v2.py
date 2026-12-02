@@ -222,3 +222,28 @@ def test_duplicate_packages_split_into_unique_parts(setup,data,expected):
     assert b.splits==expected
     assert set(outputs(db))==set(expected)
     assert all(Path(out["path"])!=source for out in outputs(db).values())
+
+def test_archive_original_never_reads_manifest_and_skips_existing_name(setup,monkeypatch):
+    from edzbot.filename_inventory_v2 import record_name,file_key
+    from edzbot.cleanup_v2 import Cleanup
+    db,incoming,b,p=setup
+    db.bind_destination(-2001)
+    db.conn.execute("INSERT INTO filename_inventory VALUES(-2001,10,1)")
+    record_name(db,-2001,10,"P1.edz")
+    p.preserve_archive=True
+    p.destination_id=-2001
+    add_input(setup,1,"a.7z","7z",b"archive")
+    b.archive_members=[("P1.edz",2),("P2.edz",2)]
+    def forbidden(*args): raise AssertionError("Do not inspect original EDZ")
+    monkeypatch.setattr(b,"keys",forbidden)
+    monkeypatch.setattr(b,"verify",forbidden)
+    monkeypatch.setattr(b,"split_one",forbidden)
+    assert p.run_once()=="done"
+    assert b.extracted==["P2.edz"]
+    assert set(outputs(db))=={file_key("P2.edz")}
+    assert Path(outputs(db)[file_key("P2.edz")]["path"]).read_bytes()==b"P2"
+    assert db.conn.execute("SELECT count(*) FROM archive_member_skips").fetchone()[0]==1
+    record_name(db,-2001,11,"P2.edz")
+    c=Cleanup(db,incoming,p.work,-2001,enabled=True,manifest_reader=forbidden)
+    c.run_once()
+    assert db.conn.execute("SELECT count(*) FROM cleanup_journal WHERE state='cleaned'").fetchone()[0]==2

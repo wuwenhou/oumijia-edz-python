@@ -266,6 +266,16 @@ class Processor:
         key=file_key(member["name"])
         with self.db.tx():
             self._assert_claim(job)
+            registered=self.db.conn.execute("""SELECT o.id,o.path,o.sha256 FROM outputs o
+                WHERE o.chat_id=? AND o.message_id=? AND o.part_key=?""",(job["chat_id"],job["message_id"],key)).fetchone()
+            if registered:
+                if not has_name(self.db,self.destination_id,key):
+                    old=Path(registered["path"])
+                    if not old.is_file() or old.is_symlink() or not old.resolve().is_relative_to(self.work) or sha256_file(old)!=registered["sha256"]:
+                        raise ProcessingHeld("Previously registered original EDZ changed")
+                self.db.conn.execute("INSERT OR IGNORE INTO member_parts VALUES(?,?,?,?)",(job["id"],member["ordinal"],key,registered["id"]))
+                self.db.conn.execute("UPDATE process_members SET state='done',reason=NULL WHERE job_id=? AND ordinal=?",(job["id"],member["ordinal"]))
+                return
             if has_name(self.db,self.destination_id,key):
                 self.db.conn.execute("INSERT OR IGNORE INTO archive_member_skips VALUES(?,?,?)",(job["id"],member["ordinal"],key))
                 self.db.conn.execute("UPDATE process_members SET state='done',reason=NULL WHERE job_id=? AND ordinal=?",(job["id"],member["ordinal"]))

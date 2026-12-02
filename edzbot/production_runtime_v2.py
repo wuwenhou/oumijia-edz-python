@@ -349,9 +349,17 @@ async def run(db,data,owner):
             finally:
                 if not wanted("operator_paused") and not db.conn.execute("SELECT 1 FROM incidents WHERE resolved=0").fetchone():
                     supervisor.resume()
+        inventory_busy=False
         async def retry_inventory():
-            if _inventory_ready(db,dest) or unsettled() or cooldown(db):
+            nonlocal inventory_busy
+            if inventory_busy or _inventory_ready(db,dest) or unsettled() or cooldown(db):
                 return None
+            inventory_busy=True
+            try:
+                return await retry_inventory_batch()
+            finally:
+                inventory_busy=False
+        async def retry_inventory_batch():
             # Keep the publishing gate strict; source downloads and processing
             # do not depend on historical caption completeness.
             if not name_ready(db,dest):
@@ -388,9 +396,11 @@ async def run(db,data,owner):
                 row=db.conn.execute(f"SELECT token FROM {table} WHERE slot=? AND {field}='ambiguous' ORDER BY token LIMIT 1",(p.slot,)).fetchone()
                 if row and not cooldown(db):
                     await adapter.reconcile(row[0])
-            if not name_ready(db,dest):
+            if inventory_busy or not name_ready(db,dest):
                 return None
             outcome=await u.run_once()
+            if inventory_busy:
+                return outcome
             return outcome if outcome is not None else await p.run_once()
         async def download(manager):
             return await manager.run_once()

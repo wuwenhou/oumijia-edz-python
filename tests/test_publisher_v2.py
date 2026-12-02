@@ -254,3 +254,29 @@ def test_third_slot_obeys_shared_cooldown(system):
     enable(system)
     db.conn.execute("INSERT INTO scanner_control VALUES('flood_until',?)",(c.clock()+120,))
     assert all(p.claim() is None for p in (a,b,c))
+
+def test_original_publisher_uses_name_gate_without_part_inventory(system):
+    from edzbot.filename_inventory_v2 import file_key
+    db,r,a,b,root=system
+    a.preserve_archive=True
+    db.conn.execute("UPDATE destination SET complete=0")
+    db.conn.execute("INSERT INTO filename_inventory VALUES(?,?,1)",(DEST,0))
+    key=file_key("original.edz")
+    path=root/"original.edz"
+    path.write_bytes(b"multi-part bytes")
+    sha=hashlib.sha256(path.read_bytes()).hexdigest()
+    db.scan_batch(-101,[(1,"bundle.7z","7z",10)],1)
+    db._part(key)
+    db.conn.execute("INSERT INTO outputs(part_key,chat_id,message_id,path,sha256) VALUES(?,?,?,?,?)",(key,-101,1,str(path),sha))
+    oid=db.conn.execute("SELECT id FROM outputs WHERE part_key=?",(key,)).fetchone()[0]
+    db.conn.execute("INSERT INTO output_validation(output_id,sha256,generated) VALUES(?,?,0)",(oid,sha))
+    async def original(dest,p,token):
+        assert p.name=="original.edz"
+        r.calls+=1
+        r.messages[101]=RemoteReceipt(dest,101,key,sha,p.stat().st_size,p.name)
+        return 101
+    r.send_original=original
+    a.reader=lambda p: (_ for _ in ()).throw(AssertionError("No manifest read"))
+    set_publish_enabled(db,DEST,True)
+    assert asyncio.run(a.run_once())=="posted"
+    assert asyncio.run(a.run_once()) is None

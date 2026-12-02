@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 from .download_manager import MAX_GROUP
 from .publisher_v2 import _inventory_ready, set_publish_enabled
+from .filename_inventory_v2 import name_ready
 from .source_scanner import SourceScanner
 from .state_v2 import StateError, StateV2
 
@@ -142,9 +143,10 @@ class Control:
         paused=db.execute("SELECT paused FROM runtime_control").fetchone()[0]
         enabled=db.execute("SELECT enabled FROM publish_policy").fetchone()[0]
         jobs=" ".join(f"{r[0]}:{r[1]}={r[2]}" for r in db.execute("SELECT stage,state,count(*) FROM jobs GROUP BY stage,state"))
-        receipts=db.execute("SELECT count(DISTINCT part_key) FROM receipts WHERE destination_id=?",(self.dest,)).fetchone()[0]
+        receipts=db.execute("SELECT count(DISTINCT part_key) FROM receipts WHERE destination_id=? AND part_key NOT LIKE '@edz-file:%'",(self.dest,)).fetchone()[0]
+        filenames=db.execute("SELECT count(DISTINCT part_key) FROM receipts WHERE destination_id=? AND part_key LIKE '@edz-file:%'",(self.dest,)).fetchone()[0]
         errors=db.execute("SELECT count(*) FROM incidents WHERE resolved=0").fetchone()[0]
-        return f"PAUSED={paused} UPLOAD={enabled} INVENTORY={int(_inventory_ready(self.db,self.dest))}\nPARTS={receipts} INCIDENTS={errors}\n{jobs}"
+        return f"PAUSED={paused} UPLOAD={enabled} PART_INVENTORY={int(_inventory_ready(self.db,self.dest))} NAME_INVENTORY={int(name_ready(self.db,self.dest))}\nPARTS={receipts} FILENAMES={filenames} INCIDENTS={errors}\n{jobs}"
 
     async def _dispatch(self,text,sender,message_id):
         args=text.strip().split()
