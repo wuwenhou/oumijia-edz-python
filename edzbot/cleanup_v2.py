@@ -182,6 +182,13 @@ class Cleanup:
     def clean(self,path):
         """Commit intent before unlink. Missing files without intent are incidents."""
         path=self._path(path)
+        existing=self.db.conn.execute("SELECT * FROM cleanup_journal WHERE path=?",(str(path),)).fetchone()
+        checked=None
+        if existing is None:
+            sha,parts=self._evidence(path)
+            if not path.exists():
+                raise CleanupHeld("Missing file without durable delete intent")
+            checked=(sha,parts,self._stat_verified(path,sha,parts))
         with self.db.tx():
             existing=self.db.conn.execute("SELECT * FROM cleanup_journal WHERE path=?",(str(path),)).fetchone()
             if existing and existing["state"]=="cleaned":
@@ -194,13 +201,24 @@ class Cleanup:
             if existing is None:
                 if not path.exists():
                     raise CleanupHeld("Missing file without durable delete intent")
-                st=self._stat_verified(path,sha,parts)
+                if checked is None or checked[:2]!=(sha,parts):
+                    raise CleanupHeld("Delete evidence changed during verification")
+                st=checked[2]
+                now=path.lstat()
+                if self._identity(st)!=self._identity(now):
+                    raise CleanupHeld("File changed before delete intent")
                 self.db.conn.execute("INSERT INTO cleanup_journal VALUES(?,?,?,?,?,'pending',NULL,?)",
                     (str(path),sha,st.st_size,st.st_dev,st.st_ino,self.clock()))
         return self._finish_pending(path)
 
+    @staticmethod
+    def _identity(st):
+        return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+
     def _finish_pending(self,path):
-        # A second transaction fences new processor/publisher claims.
+        # Hash outside the transaction, then fence claims and recheck inode.
+        sha,parts=self._evidence(path)
+        checked=self._stat_verified(path,sha,parts) if path.exists() else None
         with self.db.tx():
             row=self.db.conn.execute("SELECT * FROM cleanup_journal WHERE path=?",(str(path),)).fetchone()
             if row is None or row["state"]!="pending":
@@ -209,7 +227,9 @@ class Cleanup:
             if sha!=row["sha256"]:
                 raise CleanupHeld("Delete intent identity changed")
             if path.exists():
-                st=self._stat_verified(path,sha,parts)
+                st=path.lstat()
+                if checked is None or self._identity(st)!=self._identity(checked):
+                    raise CleanupHeld("File changed before unlink")
                 if (st.st_size,st.st_dev,st.st_ino)!=(row["size_bytes"],row["device"],row["inode"]):
                     raise CleanupHeld("Delete intent inode changed")
                 path.unlink()
@@ -231,6 +251,8 @@ class Cleanup:
         if limit<1:
             raise ValueError("Invalid cleanup limit")
         if not self.enabled:
+            return {}
+        if self.filename_only and not name_ready(self.db,self.dest):
             return {}
         # Bound successful deletes per cycle. No filesystem glob or recursive unlink.
         rows=self.db.conn.execute("""SELECT candidate.path FROM (

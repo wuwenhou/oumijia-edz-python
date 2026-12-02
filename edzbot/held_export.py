@@ -197,6 +197,12 @@ class HeldExporter:
 
     def run_once(self):
         """Exclusive maintenance; no active workers or concurrent cleanup."""
-        with self.db.tx():
+        # The runtime pauses admission and holds its local maintenance lock.
+        # Never hold a SQLite write transaction while hashing/copying large files.
+        self._quiescent()
+        rows=self._cases()
+        result=[]
+        for r in rows:
             self._quiescent()
-            return [self._case(r[0],r[1]) for r in self._cases()]
+            result.append(self._case(r[0],r[1]))
+        return result

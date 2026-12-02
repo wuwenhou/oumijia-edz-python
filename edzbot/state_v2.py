@@ -158,16 +158,19 @@ class StateV2:
             self.conn.execute('PRAGMA busy_timeout=5000')
             self.conn.execute('PRAGMA foreign_keys=ON')
             self.conn.execute('PRAGMA synchronous=FULL')
-            with self.tx():
-                version = self.conn.execute('PRAGMA user_version').fetchone()[0]
-                tables = self.conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
-                if version > len(MIGRATIONS) or (version == 0 and tables):
-                    raise StateError('Unknown or legacy database; use a new state-v2.sqlite3')
-                for i in range(version, len(MIGRATIONS)):
-                    for sql in MIGRATIONS[i]:
-                        self.conn.execute(sql)
-                    self.conn.execute(f'PRAGMA user_version={i+1}')
-            if self.conn.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
+            version = self.conn.execute('PRAGMA user_version').fetchone()[0]
+            if version!=len(MIGRATIONS):
+                with self.tx():
+                    version = self.conn.execute('PRAGMA user_version').fetchone()[0]
+                    tables = self.conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
+                    if version > len(MIGRATIONS) or (version == 0 and tables):
+                        raise StateError('Unknown or legacy database; use a new state-v2.sqlite3')
+                    for i in range(version, len(MIGRATIONS)):
+                        for sql in MIGRATIONS[i]:
+                            self.conn.execute(sql)
+                        self.conn.execute(f'PRAGMA user_version={i+1}')
+            if (self.conn.execute('PRAGMA journal_mode').fetchone()[0] != 'wal'
+                and self.conn.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal'):
                 raise StateError('WAL unavailable')
         except BaseException:
             self.conn.close()

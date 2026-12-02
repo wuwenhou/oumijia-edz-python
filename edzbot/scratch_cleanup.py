@@ -81,15 +81,23 @@ class ScratchCleaner:
         return files,dirs
 
     def _sweep_attempt(self, folder, attempt, ordinal, cutoff):
+        # Avoid hashing any output for a fresh attempt. The old order hashed
+        # every output for every split attempt before checking the 72h TTL.
+        if attempt.stat().st_mtime>cutoff:
+            return 0
+        if not self._member_safe(int(folder.name),ordinal):
+            return 0
+        tree=self._tree(attempt,cutoff)
+        if tree is None:
+            return 0
         with self.db.tx():
             if self.db.conn.execute("SELECT 1 FROM jobs WHERE stage='process' AND state='active'").fetchone():
                 return 0
-            if not self._member_safe(int(folder.name),ordinal):
+            # Recheck metadata under the lock; no hashing or traversal here.
+            row=self.db.conn.execute("SELECT state FROM process_members WHERE job_id=? AND ordinal=?",(int(folder.name),ordinal)).fetchone()
+            if row is None or row[0]!="done":
                 return 0
             if folder.is_symlink() or folder.resolve()!=folder or attempt.is_symlink() or attempt.is_mount() or attempt.resolve()!=attempt:
-                return 0
-            tree=self._tree(attempt,cutoff)
-            if tree is None:
                 return 0
             tracked=self._tracked()
             files,dirs=tree
@@ -163,6 +171,8 @@ class ScratchCleaner:
                 if not match or attempt.is_symlink() or not attempt.is_dir():
                     continue
                 try:
+                    if attempt.stat().st_mtime>cutoff:
+                        continue
                     count=self._sweep_attempt(folder,attempt,int(match[1]),cutoff)
                 except (OSError,ValueError):
                     continue

@@ -38,3 +38,33 @@ class Smoke(unittest.TestCase):
             assert pubs[1].claim() is None
             assert db.conn.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
             db.close()
+
+    def test_maintenance_does_not_hold_writer(self):
+        from edzbot.held_export import HeldExporter
+        from edzbot.scratch_cleanup import ScratchCleaner
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            db=StateV2(root/"state.sqlite")
+            second=StateV2(root/"state.sqlite")
+            incoming,work,held=(root/n for n in ("incoming","work","held"))
+            for p in (incoming,work,held): p.mkdir()
+            db.conn.execute("UPDATE runtime_control SET paused=1")
+            e=HeldExporter(db,incoming,work,held)
+            e._cases=lambda:[(-101,1)]
+            def case(*args):
+                with second.tx():
+                    second.conn.execute("INSERT INTO scanner_control VALUES('maintenance_test',1)")
+                return {"ok":True}
+            e._case=case
+            assert e.run_once()==[{"ok":True}]
+            folder=work/"1"
+            folder.mkdir()
+            attempt=folder/("member-0-"+"a"*32)
+            attempt.mkdir()
+            s=ScratchCleaner(db,work,enabled=True)
+            def forbidden(*args): raise AssertionError("Fresh attempt must not be hashed")
+            s._member_safe=forbidden
+            assert s._sweep_attempt(folder,attempt,0,time.time()-72*3600)==0
+            second.close()
+            db.close()

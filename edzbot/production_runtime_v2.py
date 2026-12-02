@@ -44,7 +44,8 @@ def stat(db,dest):
         "filename_ready":name_ready(db,dest),
         "posted":db.conn.execute("SELECT count(*) FROM publish WHERE state='posted'").fetchone()[0],
         "ambiguous":db.conn.execute("SELECT count(*) FROM publish WHERE state='ambiguous'").fetchone()[0],
-        "unresolved":db.conn.execute("SELECT count(*) FROM inventory_unresolved WHERE destination_id=?",(dest,)).fetchone()[0],
+        "unresolved":db.conn.execute("""SELECT count(*) FROM caption_fill_queue q WHERE q.destination_id=? AND q.state='queued'
+            AND NOT EXISTS(SELECT 1 FROM receipts r WHERE r.destination_id=q.destination_id AND r.message_id=q.message_id AND r.part_key LIKE '@edz-file:%')""",(dest,)).fetchone()[0],
         "paused":bool(db.conn.execute("SELECT paused FROM runtime_control").fetchone()[0]),
         "upload":bool(db.conn.execute("SELECT enabled FROM publish_policy").fetchone()[0]),
         "free_gib":round(__import__("shutil").disk_usage("/data").free/GIB,2)}
@@ -286,8 +287,17 @@ async def run(db,data,owner):
                         log(worker=name,result=str(result)[:300])
                 except asyncio.CancelledError: raise
                 except Exception as exc:
-                    record_flood(db,exc)
-                    log(worker=name,error=diagnostic_reason(exc))
+                    # Log safe SQLite details instead of hiding lock/I/O errors.
+                    fields={"worker":name,"error":diagnostic_reason(exc)}
+                    if isinstance(exc,sqlite3.Error):
+                        fields["sqlite_error"]=getattr(exc,"sqlite_errorname","UNKNOWN")
+                        fields["sqlite_code"]=getattr(exc,"sqlite_errorcode",None)
+                        fields["detail"]=str(exc)[:240]
+                    log(**fields)
+                    try:
+                        record_flood(db,exc)
+                    except sqlite3.Error as write_error:
+                        log(worker=name,error="FLOOD_STATE_WRITE_FAILED",sqlite_error=getattr(write_error,"sqlite_errorname","UNKNOWN"))
                     await asyncio.sleep(15)
                 await asyncio.sleep(max(idle,cooldown(db)) if name.startswith(("reader","publisher")) else idle)
         local_lock=asyncio.Lock()
@@ -301,6 +311,8 @@ async def run(db,data,owner):
             async with local_lock:
                 return await asyncio.to_thread(job)
         async def clean():
+            if not name_ready(db,dest):
+                return None
             def job():
                 own=StateV2(data/"state-v2.sqlite3")
                 try: return Cleanup(own,incoming,work,dest,enabled=True,caption_duplicates=caption_duplicates,filename_only=True).run_once()
@@ -309,6 +321,8 @@ async def run(db,data,owner):
                 result=await asyncio.to_thread(job)
             return len(result) or None
         async def export_held():
+            if not name_ready(db,dest):
+                return None
             if not db.conn.execute("SELECT 1 FROM jobs WHERE state='held'").fetchone() and not unsettled():
                 return None
             if not db.conn.execute("SELECT paused FROM runtime_control").fetchone()[0]:
