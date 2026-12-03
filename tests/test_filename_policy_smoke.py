@@ -184,17 +184,21 @@ class Smoke(unittest.TestCase):
                 await ui.handle_update({"update_id":1,"message":{"chat":{"id":-3001},"from":{"id":42},"message_id":1,"text":"/start"}})
                 assert "inline_keyboard" in json.loads(api.calls[-1][1]["reply_markup"])
                 db.conn.execute("UPDATE runtime_control SET paused=0")
-                await ui.handle_update(callback(2,43,"edz:ok:pause:43:1100"))
+                await ui.handle_update(callback(2,43,"edz:ok:pause:43:1100:1"))
                 assert not db.conn.execute("SELECT paused FROM runtime_control").fetchone()[0]
                 await ui.handle_update(callback(3,42,"edz:ask:pause"))
                 assert not db.conn.execute("SELECT paused FROM runtime_control").fetchone()[0]
-                await ui.handle_update(callback(4,42,"edz:ok:pause:42:999"))
+                await ui.handle_update(callback(4,42,"edz:ok:pause:42:999:3"))
                 assert not db.conn.execute("SELECT paused FROM runtime_control").fetchone()[0]
-                await ui.handle_update(callback(5,42,"edz:ok:pause:42:1100"))
+                await ui.handle_update(callback(5,42,"edz:ok:pause:42:1100:3"))
                 assert db.conn.execute("SELECT paused FROM runtime_control").fetchone()[0]==1
-                await ui.handle_update(callback(5,42,"edz:ok:pause:42:1100"))
-                assert db.conn.execute("SELECT count(*) FROM control_events WHERE message_id=-5").fetchone()[0]==1
-                await ui.handle_update(callback(6,42,"edz:page:downloads"))
+                # A second click generates a different update, but must not
+                # execute again if an intervening operator resumed admission.
+                db.conn.execute("UPDATE runtime_control SET paused=0")
+                await ui.handle_update(callback(6,42,"edz:ok:pause:42:1100:3"))
+                assert not db.conn.execute("SELECT paused FROM runtime_control").fetchone()[0]
+                assert db.conn.execute("SELECT count(*) FROM control_events WHERE message_id=-3").fetchone()[0]==1
+                await ui.handle_update(callback(7,42,"edz:page:downloads"))
                 assert "Tải xuống" in api.calls[-1][1]["text"]
             asyncio.run(run())
             db.close()

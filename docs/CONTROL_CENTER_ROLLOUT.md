@@ -9,7 +9,7 @@ Baseline: b5c6b85, production Python V2. Preserve SQLite v16, sessions, source I
 - Older design documents: system metrics, speed, retry-safe, health, alert aggregation, backup verification. These are requirements to finish, not verified live capabilities.
 
 ## Increment 1
-Vietnamese dashboard (16 pages), actual callback queries, existing command compatibility, confirmed six administrative actions with 120-second expiry, chat/user whitelist and existing durable replay journal. Read-only queries for current job names/byte progress, output counts, per-slot publication, storage, inventory/caption, heartbeat, backup status and error reasons. Reports remain every 15 minutes. No schema migration or pipeline algorithm change. 
+Vietnamese dashboard (16 pages), actual callback queries, existing command compatibility, confirmed six administrative actions with 120-second expiry, chat/user whitelist and existing durable replay journal. Repeated clicks reuse the initiating confirmation update identity. Read-only queries for current job names/byte progress, output counts, per-slot publication, storage, inventory/caption, heartbeat, backup status and error reasons. Reports remain every 15 minutes. No schema migration or pipeline algorithm change. 
 
 ## Next increments
 1. Validate on live Telegram: all screens, stale/foreign callbacks, pause/resume only in maintenance window, replay and restart, long filenames, flood handling. Offline smoke tests before container replacement.

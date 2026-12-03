@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
-import math
 import re
 import shutil
 import time
@@ -279,14 +278,20 @@ class ControlUI:
             elif data.startswith("edz:ask:") and data[8:] in ACTIONS:
                 key=data[8:]
                 until=int(self.dashboard.clock())+120
+                # The initiating Telegram update identifies the confirmation.
+                # Repeated clicks of the same confirmation reuse one audit key.
+                data=f"ok:{key}:{sender}:{until}:{uid}"
+                if len(("edz:"+data).encode())>64:
+                    await self.send("Không thể tạo xác nhận; dùng lệnh quản trị.")
+                    return
                 await self.send("Xác nhận: "+ACTIONS[key][0],
-                    {"inline_keyboard":[[btn("✅ Xác nhận",f"ok:{key}:{sender}:{until}"),btn("❌ Hủy","page:actions")]]})
+                    {"inline_keyboard":[[btn("✅ Xác nhận",data),btn("❌ Hủy","page:actions")]]})
             elif data.startswith("edz:ok:"):
-                m=re.fullmatch(r"edz:ok:([a-z_]+):([0-9]+):([0-9]+)",data)
-                if not m or m[1] not in ACTIONS or int(m[2])!=sender or not 0<=int(m[3])-self.dashboard.clock()<=120:
+                m=re.fullmatch(r"edz:ok:([a-z_]+):([0-9]+):([0-9]+):([0-9]+)",data)
+                if not m or m[1] not in ACTIONS or int(m[2])!=sender or not 0<int(m[4])<uid or not 0<=int(m[3])-self.dashboard.clock()<=120:
                     await self.send("Xác nhận hết hạn hoặc không thuộc tài khoản của bạn.")
                     return
-                result=await self.control.handle_callback(chat,sender,uid,ACTIONS[m[1]][1])
+                result=await self.control.handle_callback(chat,sender,int(m[4]),ACTIONS[m[1]][1])
                 if result: await self.send("Kết quả: "+short(result,500),self.dashboard.keyboard("actions"))
             return
         msg=item.get("message") or {}
