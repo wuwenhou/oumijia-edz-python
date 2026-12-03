@@ -59,6 +59,16 @@ class Cleanup:
         # An unresolved send is never silently satisfied by another receipt.
         if self.db.conn.execute("SELECT 1 FROM publish WHERE part_key=? AND state<>'posted'",(key,)).fetchone():
             return False
+        if self.filename_only and is_file_key(key):
+            # An inventory observation is insufficient to release any local
+            # artifact whose normalized filename still has an uncertain send.
+            if self.db.conn.execute("""SELECT 1 FROM publish p JOIN outputs o ON o.id=p.output_id
+                WHERE p.destination_id=? AND p.state<>'posted' AND edz_name_key(o.part_key,o.path)=?""",(self.dest,key)).fetchone():
+                return False
+            if self.db.conn.execute("""SELECT 1 FROM update_requests u JOIN outputs o ON o.id=u.output_id
+                WHERE u.state IN ('requested','authorized','preparing','sending','ambiguous','held')
+                AND edz_name_key(o.part_key,o.path)=?""",(key,)).fetchone():
+                return False
         return self.db.conn.execute("""SELECT 1 FROM receipts r
             WHERE r.destination_id=? AND r.part_key=? AND
             ((r.origin='inventory' AND (?=1 OR NOT EXISTS(SELECT 1 FROM inventory_caption_evidence e WHERE e.destination_id=r.destination_id AND e.message_id=r.message_id AND e.part_key=r.part_key))) OR EXISTS(

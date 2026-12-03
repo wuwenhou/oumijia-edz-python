@@ -19,7 +19,7 @@ from .source_scanner import SourceScanner
 from .telegram_read_v2 import ReadTransport
 from .download_manager import DownloadManager
 from .processor_v2 import Processor
-from .publisher_v2 import Publisher, set_publish_enabled, _inventory_ready
+from .publisher_v2 import Publisher, set_publish_enabled, _inventory_ready, publication_in_flight
 from .update_publisher import UpdatePublisher
 from .cleanup_v2 import Cleanup
 from .control_v2 import Control
@@ -207,14 +207,8 @@ async def run(db,data,owner):
                     db.conn.execute("UPDATE jobs SET state='queued',token=NULL WHERE id=? AND state IN ('done','held')",(member[0],))
                 db.conn.execute("INSERT INTO scanner_control VALUES('archive_original_migration_v1',1)")
                 log(worker="processor",state="archive_original_migration",members=len(candidates))
-        # Positive reconciliation before catch-up indexing. Never resend uncertain claims.
-        async def reconcile():
-            for p,u in zip(publishers,updates):
-                for row in db.conn.execute("SELECT token FROM publish_attempts WHERE slot=? AND stage='ambiguous'",(p.slot,)).fetchall():
-                    await p.reconcile(row[0])
-                for row in db.conn.execute("SELECT token FROM update_requests WHERE slot=? AND state='ambiguous'",(p.slot,)).fetchall():
-                    await u.reconcile(row[0])
-        await reconcile()
+        # Reconcile durable uncertain requests in the publisher workers,
+        # rather than blocking startup on all historical attempts.
         def unsettled():
             return bool(db.conn.execute("SELECT 1 FROM publish WHERE state IN ('claimed','ambiguous')").fetchone()
                 or db.conn.execute("SELECT 1 FROM update_requests WHERE state IN ('preparing','sending','ambiguous')").fetchone())
@@ -348,7 +342,7 @@ async def run(db,data,owner):
         inventory_busy=False
         async def filename_index():
             nonlocal inventory_busy
-            if name_ready(db,dest) or unsettled() or cooldown(db):
+            if name_ready(db,dest) or publication_in_flight(db) or cooldown(db):
                 return None
             inventory_busy=True
             try:
@@ -404,11 +398,18 @@ async def run(db,data,owner):
                 db.conn.execute("UPDATE caption_fill_queue SET state=?,reason=? WHERE destination_id=? AND message_id=?",(state,reason,dest,mid))
             return {"message_id":mid,"state":state,"reason":reason}
         async def send(p,u):
-            # Reconcile at most one pending request per cycle before admitting new ones.
-            for table,field,adapter in (("publish_attempts","stage",p),("update_requests","state",u)):
-                row=db.conn.execute(f"SELECT token FROM {table} WHERE slot=? AND {field}='ambiguous' ORDER BY token LIMIT 1",(p.slot,)).fetchone()
-                if row and not cooldown(db):
-                    await adapter.reconcile(row[0])
+            if inventory_busy or not name_ready(db,dest):
+                return None
+            # Rotate uncertain attempts instead of retrying the same first token.
+            # Only a positive remote proof may confirm; never resend.
+            row=db.conn.execute("""SELECT a.token FROM publish_attempts a JOIN publish p USING(token)
+                WHERE a.slot=? AND a.stage='ambiguous' ORDER BY p.updated_at,a.token LIMIT 1""",(p.slot,)).fetchone()
+            if row and not cooldown(db):
+                outcome=await p.reconcile(row[0])
+                log(worker="reconcile",slot=p.slot,result=outcome)
+            row=db.conn.execute("SELECT token FROM update_requests WHERE slot=? AND state='ambiguous' ORDER BY token LIMIT 1",(p.slot,)).fetchone()
+            if row and not cooldown(db):
+                await u.reconcile(row[0])
             if inventory_busy or not name_ready(db,dest):
                 return None
             outcome=await u.run_once()

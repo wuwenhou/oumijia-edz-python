@@ -97,7 +97,10 @@ class TelegramPublisherTransport:
             digest.update(chunk)
         if count!=size or digest.hexdigest()!=expected:
             raise PublishHeld("Remote bytes do not match caption")
-        return RemoteReceipt(destination,message_id,key,expected,size,msg.file.name)
+        token=field(msg.raw_text,"Request")
+        if not re.fullmatch(r"[0-9a-f]{32}",token):
+            raise PublishHeld("Invalid request identity")
+        return RemoteReceipt(destination,message_id,key,expected,size,msg.file.name,token)
     async def find(self,destination,token):
         if destination!=self.dest or not re.fullmatch(r"[0-9a-f]{32}",token):
             raise PublishHeld("Invalid reconciliation identity")

@@ -68,3 +68,47 @@ class Smoke(unittest.TestCase):
             assert s._sweep_attempt(folder,attempt,0,time.time()-72*3600)==0
             second.close()
             db.close()
+
+    def test_uncertain_name_does_not_block_catchup_or_other_names(self):
+        from edzbot.publisher_v2 import publication_in_flight, RemoteReceipt, PublishHeld
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            db=StateV2(root/"state.sqlite")
+            dest=-2001
+            db.bind_destination(dest)
+            db.add_source(-101)
+            db.conn.execute("INSERT INTO filename_inventory VALUES(?,10,1)",(dest,))
+            pubs=[Publisher(db,None,slot=i,account_id=100+i,destination_id=dest,roots=[root],max_upload_bytes=100,
+                    preserve_archive=True,filename_only=True) for i in range(1,5)]
+            db.conn.execute("UPDATE runtime_control SET paused=0")
+            for mid,key,name in ((1,"SIE.A","a.edz"),(2,file_key("SIE.A.edz"),"SIE.A.edz"),(3,"SIE.B","b.edz")):
+                path=root/name
+                path.write_bytes(b"test")
+                sha=hashlib.sha256(path.read_bytes()).hexdigest()
+                db.scan_batch(-101,[(mid,name,"edz",4)],mid)
+                db._part(key)
+                db.conn.execute("INSERT INTO outputs(part_key,chat_id,message_id,path,sha256) VALUES(?,?,?,?,?)",(key,-101,mid,str(path),sha))
+                oid=db.conn.execute("SELECT id FROM outputs WHERE message_id=?",(mid,)).fetchone()[0]
+                db.conn.execute("INSERT INTO output_validation(output_id,sha256,generated) VALUES(?,?,0)",(oid,sha))
+            set_publish_enabled(db,dest,True)
+            claim=pubs[0].claim()
+            token=claim["token"]
+            assert publication_in_flight(db)
+            db.conn.execute("UPDATE publish_attempts SET stage='ambiguous',candidate_message_id=11 WHERE token=?",(token,))
+            db.conn.execute("UPDATE publish SET state='ambiguous' WHERE token=?",(token,))
+            assert not publication_in_flight(db)
+            record_name(db,dest,11,"SIE.A.edz")
+            # Catch-up indexed the uncertain send. Another name can still run.
+            assert pubs[1].claim()["part_key"]=="SIE.B"
+            assert pubs[2].claim() is None
+            wrong=RemoteReceipt(dest,11,"SIE.A",sha,4,"SIE.A.edz","wrong")
+            with self.assertRaises(PublishHeld):
+                pubs[0]._confirm(token,wrong,4)
+            assert db.conn.execute("SELECT state FROM publish WHERE token=?",(token,)).fetchone()[0]=="ambiguous"
+            good=RemoteReceipt(dest,11,"SIE.A",sha,4,"SIE.A.edz",token)
+            pubs[0]._confirm(token,good,4)
+            assert db.conn.execute("SELECT state FROM publish WHERE token=?",(token,)).fetchone()[0]=="posted"
+            assert db.conn.execute("SELECT count(*) FROM upload_proofs WHERE message_id=11").fetchone()[0]==1
+            assert db.conn.execute("PRAGMA foreign_key_check").fetchone() is None
+            db.close()

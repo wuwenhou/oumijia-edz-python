@@ -10,7 +10,7 @@ import time
 import uuid
 from pathlib import Path
 
-from .publisher_v2 import Publisher, RemoteReceipt, PublishHeld
+from .publisher_v2 import Publisher, RemoteReceipt, PublishHeld, commit_upload_receipt
 from .state_v2 import StateError
 from .filename_inventory_v2 import record_name
 
@@ -76,12 +76,7 @@ class UpdatePublisher:
                 or receipt.destination_id!=self.p.dest or receipt.message_id!=row["candidate_message_id"]
                 or receipt.part_key!=row["part_key"] or receipt.sha256!=row["sha256"] or receipt.size_bytes!=size):
                 raise PublishHeld("Update receipt mismatch")
-            if self.db.conn.execute("SELECT 1 FROM receipts WHERE destination_id=? AND message_id=?",(self.p.dest,receipt.message_id)).fetchone():
-                raise PublishHeld("Update message already registered")
-            self.db.conn.execute("INSERT INTO receipts VALUES(?,?,?,'upload')",(self.p.dest,receipt.message_id,row["part_key"]))
-            self.db.conn.execute("INSERT INTO upload_proofs VALUES(?,?,?,?,?)",(self.p.dest,receipt.message_id,row["part_key"],receipt.sha256,receipt.size_bytes))
-            if receipt.filename is not None:
-                record_name(self.db,self.p.dest,receipt.message_id,receipt.filename)
+            commit_upload_receipt(self.db,self.p.dest,row,receipt,token,filename_only=self.p.filename_only)
             self.db.conn.execute("UPDATE update_requests SET state='posted',reason=NULL WHERE token=?",(token,))
 
     async def execute(self,token):

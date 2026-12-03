@@ -29,10 +29,48 @@ class RemoteReceipt:
     sha256: str
     size_bytes: int
     filename: str | None = None
+    request_token: str | None = None
 
 
 class PublishHeld(StateError):
     pass
+
+
+def publication_in_flight(db):
+    """Only live preparations or sends fence a metadata catch-up.
+    Durable uncertain/held names remain excluded by the claim query.
+    """
+    return bool(db.conn.execute("SELECT 1 FROM publish_attempts WHERE stage IN ('preparing','sending')").fetchone()
+        or db.conn.execute("SELECT 1 FROM update_requests WHERE state IN ('preparing','sending')").fetchone())
+
+
+def commit_upload_receipt(db, destination, row, receipt, token, *, filename_only=False):
+    """Called inside the confirmation transaction after byte/size checks.
+    A metadata catch-up may have indexed an ambiguous upload's filename.
+    Promote only matching inventory evidence, never replace another upload.
+    """
+    key=row["part_key"]
+    existing=db.conn.execute("SELECT part_key,origin FROM receipts WHERE destination_id=? AND message_id=?",
+        (destination,receipt.message_id)).fetchall()
+    if filename_only:
+        if (receipt.filename is None or file_key(receipt.filename)!=publication_name_key(key,row["path"])
+            or receipt.request_token!=token):
+            raise PublishHeld("Remote filename or request token mismatch")
+        expected={key,file_key(receipt.filename)}
+        if any(r["origin"]!="inventory" or r["part_key"] not in expected for r in existing):
+            raise PublishHeld("Conflicting existing remote receipt")
+        if db.conn.execute("SELECT 1 FROM upload_proofs WHERE destination_id=? AND message_id=?",
+            (destination,receipt.message_id)).fetchone():
+            raise PublishHeld("Remote message already confirmed")
+    elif existing:
+        raise PublishHeld("Remote message already has a receipt")
+    db.conn.execute("""INSERT INTO receipts VALUES(?,?,?,'upload')
+        ON CONFLICT(destination_id,message_id,part_key) DO UPDATE SET origin='upload'""",
+        (destination,receipt.message_id,key))
+    db.conn.execute("INSERT INTO upload_proofs VALUES(?,?,?,?,?)",
+        (destination,receipt.message_id,key,receipt.sha256,receipt.size_bytes))
+    if receipt.filename is not None:
+        record_name(db,destination,receipt.message_id,receipt.filename)
 
 
 def bind_publisher(db: StateV2, slot: int, account_id: int):
@@ -169,7 +207,10 @@ class Publisher:
             if row["stage"] not in expected:
                 return
             self.db.conn.execute("UPDATE publish SET state='ambiguous',updated_at=? WHERE token=?",(self.clock(),token))
-            self.db.conn.execute("UPDATE publish_attempts SET stage=?,reason=? WHERE token=?",(stage,type(exc).__name__,token))
+            reason=type(exc).__name__
+            if isinstance(exc,PublishHeld):
+                reason+=": "+str(exc)[:160]
+            self.db.conn.execute("UPDATE publish_attempts SET stage=?,reason=? WHERE token=?",(stage,reason,token))
             seconds=getattr(exc,"seconds",None)
             if type(exc).__name__ in ("FloodWaitError","FloodWait","FloodPremiumWaitError") and isinstance(seconds,(int,float)):
                 self.db.conn.execute("""INSERT INTO scanner_control VALUES('flood_until',?)
@@ -186,14 +227,7 @@ class Publisher:
                 raise PublishHeld("Remote receipt does not match artifact")
             if row["stage"] not in ("sending","ambiguous"):
                 raise StateError("Invalid receipt stage")
-            if self.db.conn.execute("SELECT 1 FROM receipts WHERE destination_id=? AND message_id=?",(self.dest,receipt.message_id)).fetchone():
-                raise PublishHeld("Remote message already has a receipt")
-            self.db.conn.execute("INSERT INTO receipts VALUES(?,?,?,'upload')",(self.dest,receipt.message_id,row["part_key"]))
-            self.db.conn.execute("INSERT INTO upload_proofs VALUES(?,?,?,?,?)",(self.dest,receipt.message_id,row["part_key"],receipt.sha256,receipt.size_bytes))
-            if self.filename_only and (receipt.filename is None or file_key(receipt.filename)!=publication_name_key(row["part_key"],row["path"])):
-                raise PublishHeld("Remote filename mismatch")
-            if receipt.filename is not None:
-                record_name(self.db,self.dest,receipt.message_id,receipt.filename)
+            commit_upload_receipt(self.db,self.dest,row,receipt,token,filename_only=self.filename_only)
             self.db.conn.execute("UPDATE publish SET state='posted',updated_at=? WHERE token=?",(self.clock(),token))
             self.db.conn.execute("UPDATE publish_attempts SET stage='posted',reason=NULL WHERE token=?",(token,))
 
@@ -248,6 +282,7 @@ class Publisher:
             if mid is None:
                 mid=await asyncio.wait_for(self.adapter.find(self.dest,token),self.timeout)
                 if not isinstance(mid,int) or mid<=0:
+                    self._hold(token,PublishHeld("No matching remote request found"),"ambiguous")
                     return "ambiguous"
                 with self.db.tx():
                     if self._get(token)["stage"]!="ambiguous":
