@@ -12,7 +12,7 @@ import uuid
 from urllib.parse import urlencode
 from .archive import sha256_file
 from .destination_inventory import verified_manifest_keys
-from .publisher_v2 import PublishHeld
+from .publisher_v2 import PublishHeld, NoSendRetry
 from .telegram_publish_transport_v2 import TelegramPublisherTransport
 from .filename_inventory_v2 import file_key, publication_filename
 
@@ -96,7 +96,12 @@ class BotAPIPublisher(TelegramPublisherTransport):
         caption=f"EPLAN EDZ\nPart: {key}\nFile: {filename}\nSHA-256: {sha}\nRequest: {token}"
         if len(caption)>1024:
             raise PublishHeld("Caption exceeds Telegram limit")
-        await self.pacer.wait()
+        try:
+            await self.pacer.wait()
+        except Exception as exc:
+            if type(exc).__name__=="ScanCooldown":
+                raise NoSendRetry(exc) from exc
+            raise
         sent=await asyncio.to_thread(self.api.document,destination,path,caption,filename)
         if sent.get("chat",{}).get("id")!=destination or sent.get("document",{}).get("file_size")!=path.stat().st_size:
             raise PublishHeld("Upload acknowledgement mismatch")
@@ -114,7 +119,12 @@ class BotAPIPublisher(TelegramPublisherTransport):
         caption=f"EPLAN EDZ\nMode: original-edz\nFile: {filename}\nSHA-256: {sha}\nRequest: {token}"
         if len(caption)>1024:
             raise PublishHeld("Caption exceeds Telegram limit")
-        await self.pacer.wait()
+        try:
+            await self.pacer.wait()
+        except Exception as exc:
+            if type(exc).__name__=="ScanCooldown":
+                raise NoSendRetry(exc) from exc
+            raise
         sent=await asyncio.to_thread(self.api.document,destination,path,caption,filename)
         if sent.get("chat",{}).get("id")!=destination or sent.get("document",{}).get("file_size")!=path.stat().st_size:
             raise PublishHeld("Upload acknowledgement mismatch")

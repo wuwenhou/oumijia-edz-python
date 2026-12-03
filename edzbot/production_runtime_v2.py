@@ -111,7 +111,7 @@ async def run(db,data,owner):
         if int(os.environ["READER_USER_ID_1"])==int(os.environ["READER_USER_ID_2"]):
             raise StateError("Reader identities must differ")
         _,api_id,api_hash=configuration(1)
-        pacer=SendPacer(db,6)
+        pacer=SendPacer(db,12)
         adapters=[]
         for slot,token in enumerate(tokens,1):
             log(stage="publisher_connect",slot=slot)
@@ -397,20 +397,25 @@ async def run(db,data,owner):
             with db.tx():
                 db.conn.execute("UPDATE caption_fill_queue SET state=?,reason=? WHERE destination_id=? AND message_id=?",(state,reason,dest,mid))
             return {"message_id":mid,"state":state,"reason":reason}
+        # Each slot gets one reconciliation opportunity every five minutes,
+        # staggered across the four publishers. Never repeatedly search per send.
+        next_reconcile={slot:time.monotonic()+(slot-1)*75 for slot in range(1,5)}
+        reconcile_lock=asyncio.Lock()
         async def send(p,u):
-            if inventory_busy or not name_ready(db,dest):
+            if inventory_busy or not name_ready(db,dest) or cooldown(db):
                 return None
-            # Rotate uncertain attempts instead of retrying the same first token.
-            # Only a positive remote proof may confirm; never resend.
-            row=db.conn.execute("""SELECT a.token FROM publish_attempts a JOIN publish p USING(token)
-                WHERE a.slot=? AND a.stage='ambiguous' ORDER BY p.updated_at,a.token LIMIT 1""",(p.slot,)).fetchone()
-            if row and not cooldown(db):
-                outcome=await p.reconcile(row[0])
-                log(worker="reconcile",slot=p.slot,result=outcome)
-            row=db.conn.execute("SELECT token FROM update_requests WHERE slot=? AND state='ambiguous' ORDER BY token LIMIT 1",(p.slot,)).fetchone()
-            if row and not cooldown(db):
-                await u.reconcile(row[0])
-            if inventory_busy or not name_ready(db,dest):
+            if time.monotonic()>=next_reconcile[p.slot] and not reconcile_lock.locked():
+                next_reconcile[p.slot]=time.monotonic()+300
+                async with reconcile_lock:
+                    row=db.conn.execute("""SELECT a.token FROM publish_attempts a JOIN publish p USING(token)
+                        WHERE a.slot=? AND a.stage='ambiguous' ORDER BY p.updated_at,a.token LIMIT 1""",(p.slot,)).fetchone()
+                    if row and not cooldown(db):
+                        outcome=await p.reconcile(row[0])
+                        log(worker="reconcile",slot=p.slot,result=outcome)
+                    row=db.conn.execute("SELECT token FROM update_requests WHERE slot=? AND state='ambiguous' ORDER BY token LIMIT 1",(p.slot,)).fetchone()
+                    if row and not cooldown(db):
+                        await u.reconcile(row[0])
+            if inventory_busy or not name_ready(db,dest) or cooldown(db):
                 return None
             outcome=await u.run_once()
             if inventory_busy:

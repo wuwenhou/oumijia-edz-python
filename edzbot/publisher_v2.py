@@ -36,6 +36,21 @@ class PublishHeld(StateError):
     pass
 
 
+class NoSendRetry(StateError):
+    """Transport proved the channel-post RPC was never invoked."""
+    def __init__(self, cause):
+        self.cause=cause
+        super().__init__(type(cause).__name__)
+
+
+def record_no_send_retry(db, exc, clock=time.time):
+    # Called in the same transaction as releasing the unsent claim.
+    seconds=getattr(exc.cause,"seconds",None)
+    if type(exc.cause).__name__ in ("FloodWaitError","FloodWait","FloodPremiumWaitError") and isinstance(seconds,(int,float)):
+        db.conn.execute("""INSERT INTO scanner_control VALUES('flood_until',?)
+            ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)""",(clock()+max(1,seconds),))
+
+
 def publication_in_flight(db):
     """Only live preparations or sends fence a metadata catch-up.
     Durable uncertain/held names remain excluded by the claim query.
@@ -265,6 +280,17 @@ class Publisher:
         except asyncio.CancelledError:
             # Exclusive recovery makes any interrupted claim ambiguous.
             raise
+        except NoSendRetry as exc:
+            # Only transport evidence from before the channel-post RPC is
+            # retryable. Never release an attempt with a candidate ID.
+            with self.db.tx():
+                current=self._get(token)
+                if current["stage"]!="sending" or current["candidate_message_id"] is not None:
+                    raise StateError("Unexpected unsent retry state")
+                record_no_send_retry(self.db,exc,self.clock)
+                self.db.conn.execute("DELETE FROM publish_attempts WHERE token=?",(token,))
+                self.db.conn.execute("DELETE FROM publish WHERE token=?",(token,))
+            return "deferred_before_send"
         except Exception as exc:
             self._hold(token,exc,"ambiguous" if sending else "held")
             return "ambiguous" if sending else "held"

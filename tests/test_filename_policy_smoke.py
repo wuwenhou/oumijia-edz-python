@@ -112,3 +112,45 @@ class Smoke(unittest.TestCase):
             assert db.conn.execute("SELECT count(*) FROM upload_proofs WHERE message_id=11").fetchone()[0]==1
             assert db.conn.execute("PRAGMA foreign_key_check").fetchone() is None
             db.close()
+
+    def test_proven_unsent_flood_releases_claim_but_uncertain_post_does_not(self):
+        from edzbot.publisher_v2 import NoSendRetry
+        import hashlib,time
+        class FloodPremiumWaitError(Exception):
+            seconds=60
+        class Adapter:
+            async def send(self,*args):
+                if self.unsent:
+                    raise NoSendRetry(FloodPremiumWaitError())
+                raise FloodPremiumWaitError()
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            db=StateV2(root/"state.sqlite")
+            dest=-2001
+            db.bind_destination(dest)
+            db.add_source(-101)
+            db.conn.execute("INSERT INTO filename_inventory VALUES(?,10,1)",(dest,))
+            adapter=Adapter()
+            pubs=[Publisher(db,adapter,slot=i,account_id=100+i,destination_id=dest,roots=[root],max_upload_bytes=100,
+                    manifest_reader=lambda p:("SIE.A",),filename_only=True) for i in range(1,5)]
+            db.conn.execute("UPDATE runtime_control SET paused=0")
+            path=root/"a.edz"
+            path.write_bytes(b"test")
+            sha=hashlib.sha256(path.read_bytes()).hexdigest()
+            db.scan_batch(-101,[(1,"a.edz","edz",4)],1)
+            db._part("SIE.A")
+            db.conn.execute("INSERT INTO outputs(part_key,chat_id,message_id,path,sha256) VALUES(?,?,?,?,?)",("SIE.A",-101,1,str(path),sha))
+            oid=db.conn.execute("SELECT id FROM outputs").fetchone()[0]
+            db.conn.execute("INSERT INTO output_validation(output_id,sha256,generated) VALUES(?,?,0)",(oid,sha))
+            set_publish_enabled(db,dest,True)
+            adapter.unsent=True
+            assert asyncio.run(pubs[0].run_once())=="deferred_before_send"
+            assert db.conn.execute("SELECT count(*) FROM publish").fetchone()[0]==0
+            assert db.conn.execute("SELECT value FROM scanner_control WHERE key='flood_until'").fetchone()[0]>time.time()
+            assert pubs[1].claim() is None
+            # Only the synthetic test clock's expired cooldown is simulated.
+            db.conn.execute("UPDATE scanner_control SET value=0 WHERE key='flood_until'")
+            adapter.unsent=False
+            assert asyncio.run(pubs[0].run_once())=="ambiguous"
+            assert db.conn.execute("SELECT state FROM publish").fetchone()[0]=="ambiguous"
+            db.close()

@@ -11,7 +11,7 @@ from telethon import utils
 from telethon.tl.types import DocumentAttributeFilename
 from .archive import sha256_file
 from .destination_inventory import verified_manifest_keys
-from .publisher_v2 import RemoteReceipt, PublishHeld
+from .publisher_v2 import RemoteReceipt, PublishHeld, NoSendRetry
 from .caption_inventory_v2 import CaptionInventoryVerifier
 from .filename_inventory_v2 import file_key, publication_filename
 
@@ -25,22 +25,38 @@ class SendPacer:
     def __init__(self,db,interval=6):
         self.db,self.interval=db,float(interval)
         self.lock=asyncio.Lock()
+    def check(self):
+        row=self.db.conn.execute("SELECT value FROM scanner_control WHERE key='flood_until'").fetchone()
+        if row and row[0]>time.time():
+            from .source_scanner import ScanCooldown
+            raise ScanCooldown("Shared Telegram cooldown")
     async def wait(self):
         async with self.lock:
+            self.check()
             row=self.db.conn.execute("SELECT value FROM scanner_control WHERE key='next_send'").fetchone()
             delay=max(0,(row[0] if row else 0)-time.time())
             if delay:
                 await asyncio.sleep(delay)
-            row=self.db.conn.execute("SELECT value FROM scanner_control WHERE key='flood_until'").fetchone()
-            if row and row[0]>time.time():
-                from .source_scanner import ScanCooldown
-                raise ScanCooldown("Shared Telegram cooldown")
+            self.check()
             with self.db.tx():
                 self.db.conn.execute("INSERT INTO scanner_control VALUES('next_send',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(time.time()+self.interval,))
 
 class TelegramPublisherTransport:
     def __init__(self,bot,peer,reader,destination,pacer):
         self.bot,self.peer,self.reader,self.dest,self.pacer=bot,peer,reader,destination,pacer
+    async def _prepare_upload(self,path):
+        # upload_file transfers bytes to temporary Telegram storage, but
+        # does not publish a channel message. No post RPC has been invoked.
+        try:
+            self.pacer.check()
+            uploaded=await self.bot.upload_file(str(path))
+            await self.pacer.wait()
+            return uploaded
+        except Exception as exc:
+            if type(exc).__name__ in ("FloodWaitError","FloodWait","FloodPremiumWaitError","ScanCooldown"):
+                raise NoSendRetry(exc) from exc
+            raise
+
     async def send(self,destination,path,token):
         if destination!=self.dest:
             raise PublishHeld("Destination mismatch")
@@ -55,8 +71,7 @@ class TelegramPublisherTransport:
         caption=f"EPLAN EDZ\nPart: {key}\nFile: {filename}\nSHA-256: {sha}\nRequest: {token}"
         if len(caption)>1024:
             raise PublishHeld("Caption exceeds Telegram limit")
-        uploaded=await self.bot.upload_file(str(path))
-        await self.pacer.wait()
+        uploaded=await self._prepare_upload(path)
         sent=await self.bot.send_file(self.peer,uploaded,caption=caption,parse_mode=None,
             force_document=True,attributes=[DocumentAttributeFilename(filename)])
         if not sent or sent.chat_id!=self.dest or not sent.document or sent.document.size!=path.stat().st_size:
@@ -71,8 +86,7 @@ class TelegramPublisherTransport:
         caption=f"EPLAN EDZ\nMode: original-edz\nFile: {filename}\nSHA-256: {sha}\nRequest: {token}"
         if len(caption)>1024:
             raise PublishHeld("Caption exceeds Telegram limit")
-        uploaded=await self.bot.upload_file(str(path))
-        await self.pacer.wait()
+        uploaded=await self._prepare_upload(path)
         sent=await self.bot.send_file(self.peer,uploaded,caption=caption,parse_mode=None,
             force_document=True,attributes=[DocumentAttributeFilename(filename)])
         if not sent or sent.chat_id!=self.dest or not sent.document or sent.document.size!=path.stat().st_size:

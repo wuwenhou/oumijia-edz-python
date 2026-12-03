@@ -10,7 +10,7 @@ import time
 import uuid
 from pathlib import Path
 
-from .publisher_v2 import Publisher, RemoteReceipt, PublishHeld, commit_upload_receipt
+from .publisher_v2 import Publisher, RemoteReceipt, PublishHeld, commit_upload_receipt, NoSendRetry, record_no_send_retry
 from .state_v2 import StateError
 from .filename_inventory_v2 import record_name
 
@@ -101,6 +101,14 @@ class UpdatePublisher:
             return "posted"
         except asyncio.CancelledError:
             raise
+        except NoSendRetry as exc:
+            with self.db.tx():
+                current=self._get(token)
+                if current["state"]!="sending" or current["candidate_message_id"] is not None:
+                    raise StateError("Unexpected unsent update retry state")
+                record_no_send_retry(self.db,exc,self.p.clock)
+                self.db.conn.execute("UPDATE update_requests SET state='authorized',token=NULL,slot=NULL,reason=NULL WHERE token=?",(token,))
+            return "deferred_before_send"
         except Exception as exc:
             self._hold(token,exc,sending)
             return "ambiguous" if sending else "held"
