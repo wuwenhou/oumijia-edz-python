@@ -23,6 +23,7 @@ from .publisher_v2 import Publisher, set_publish_enabled, _inventory_ready, publ
 from .update_publisher import UpdatePublisher
 from .cleanup_v2 import Cleanup
 from .control_v2 import Control
+from .control_dashboard_v2 import Dashboard, ControlUI
 from .held_export import HeldExporter
 from .telegram_publish_transport_v2 import TelegramPublisherTransport, SendPacer
 from .bot_api_runtime_v2 import BotAPIPublisher, BotAPI
@@ -239,26 +240,18 @@ async def run(db,data,owner):
         control=Control(db,chat_id=control_chat,admins=admins,destination_id=dest,
             resolver=resolver,check_source=check_source,notify_scan=scanner.notify,resume=supervisor.resume)
         control_api=BotAPI(tokens[3])
-        log(stage="control",transport="bot_api")
+        dashboard=Dashboard(control,data,started_at=time.time(),send_interval=pacer.interval,structural_auto=structural)
+        control_ui=ControlUI(control,dashboard,control_api)
+        log(stage="control",transport="bot_api",interface="control_center_v1")
         async def control_poll():
             if cooldown(db):
                 return None
             row=db.conn.execute("SELECT value FROM scanner_control WHERE key='control_update_offset'").fetchone()
             offset=int(row[0]) if row else 0
             updates=await asyncio.to_thread(control_api.call,"getUpdates",offset=offset,timeout=20,
-                allowed_updates=json.dumps(["message"]))
+                allowed_updates=json.dumps(["message","callback_query"]))
             for item in updates:
-                msg=item.get("message") or {}
-                chat=msg.get("chat",{}).get("id")
-                sender=msg.get("from",{}).get("id")
-                text=msg.get("text","").strip()
-                if chat==control_chat and sender in admins and text.startswith(("/","https://t.me/")):
-                    if text.startswith("/"):
-                        head,*rest=text.split(maxsplit=1)
-                        text=head.split("@",1)[0]+(" "+rest[0] if rest else "")
-                    reply=await control.handle(chat,sender,msg["message_id"],text)
-                    if reply:
-                        await asyncio.to_thread(control_api.call,"sendMessage",chat_id=chat,text=reply)
+                await control_ui.handle_update(item)
                 with db.tx():
                     db.conn.execute("INSERT INTO scanner_control VALUES('control_update_offset',?) ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)",(item["update_id"]+1,))
         # Only successful inventory opens the duplicate gate. A bad caption is
@@ -435,7 +428,7 @@ async def run(db,data,owner):
             log(worker="status",**status)
             log(worker="caption_fill_status",counts={r[0]:r[1] for r in db.conn.execute("SELECT state,count(*) FROM caption_fill_queue GROUP BY state")})
             if not cooldown(db):
-                await asyncio.to_thread(control_api.call,"sendMessage",chat_id=control_chat,text="OUMIJIA V2\n"+control.status())
+                await control_ui.show("home")
         async def backup():
             await asyncio.to_thread(local_backup,data)
         # Source event only wakes the metadata scanner; no cursor updates from events.

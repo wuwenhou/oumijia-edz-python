@@ -154,3 +154,47 @@ class Smoke(unittest.TestCase):
             assert asyncio.run(pubs[0].run_once())=="ambiguous"
             assert db.conn.execute("SELECT state FROM publish").fetchone()[0]=="ambiguous"
             db.close()
+
+    def test_control_center_pages_permissions_and_confirmation(self):
+        from edzbot.control_v2 import Control
+        from edzbot.control_dashboard_v2 import Dashboard,ControlUI,PAGES
+        import json
+        class FakeAPI:
+            def __init__(self): self.calls=[]
+            def call(self,method,**params):
+                self.calls.append((method,params))
+                return {}
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            db=StateV2(root/"state.sqlite")
+            dest=-2001
+            db.bind_destination(dest)
+            db.add_source(-101)
+            ctl=Control(db,chat_id=-3001,admins=[42],destination_id=dest,resolver=None,clock=lambda:1000)
+            dash=Dashboard(ctl,root,clock=lambda:1000)
+            api=FakeAPI()
+            ui=ControlUI(ctl,dash,api)
+            for page in PAGES:
+                assert 0<len(dash.render(page))<=3500
+                for row in dash.keyboard(page)["inline_keyboard"]:
+                    for button in row: assert len(button["callback_data"].encode())<=64
+            def callback(uid,sender,data,chat=-3001):
+                return {"update_id":uid,"callback_query":{"id":str(uid),"from":{"id":sender},"message":{"chat":{"id":chat}},"data":data}}
+            async def run():
+                await ui.handle_update({"update_id":1,"message":{"chat":{"id":-3001},"from":{"id":42},"message_id":1,"text":"/start"}})
+                assert "inline_keyboard" in json.loads(api.calls[-1][1]["reply_markup"])
+                db.conn.execute("UPDATE runtime_control SET paused=0")
+                await ui.handle_update(callback(2,43,"edz:ok:pause:43:1100"))
+                assert not db.conn.execute("SELECT paused FROM runtime_control").fetchone()[0]
+                await ui.handle_update(callback(3,42,"edz:ask:pause"))
+                assert not db.conn.execute("SELECT paused FROM runtime_control").fetchone()[0]
+                await ui.handle_update(callback(4,42,"edz:ok:pause:42:999"))
+                assert not db.conn.execute("SELECT paused FROM runtime_control").fetchone()[0]
+                await ui.handle_update(callback(5,42,"edz:ok:pause:42:1100"))
+                assert db.conn.execute("SELECT paused FROM runtime_control").fetchone()[0]==1
+                await ui.handle_update(callback(5,42,"edz:ok:pause:42:1100"))
+                assert db.conn.execute("SELECT count(*) FROM control_events WHERE message_id=-5").fetchone()[0]==1
+                await ui.handle_update(callback(6,42,"edz:page:downloads"))
+                assert "Tải xuống" in api.calls[-1][1]["text"]
+            asyncio.run(run())
+            db.close()

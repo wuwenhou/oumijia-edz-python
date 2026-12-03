@@ -259,6 +259,17 @@ class Control:
     async def handle(self,chat_id,sender_id,message_id,text):
         if not self._authorized(chat_id,sender_id,message_id):
             return None
+        return await self._handle_event(chat_id,sender_id,message_id,text)
+
+    async def handle_callback(self,chat_id,sender_id,update_id,command):
+        # Telegram update IDs occupy a separate negative audit namespace.
+        # Only explicitly permitted administrative actions may use this path.
+        if (not self._authorized(chat_id,sender_id,update_id) or
+            command not in ("/pause","/resume","/pause_upload","/resume_upload","/scan","/backup")):
+            return None
+        return await self._handle_event(chat_id,sender_id,-update_id,command)
+
+    async def _handle_event(self,chat_id,sender_id,message_id,text):
         async with self.lock:
             with self.db.tx():
                 old=self.db.conn.execute("SELECT sender_id,state,result FROM control_events WHERE chat_id=? AND message_id=?",(chat_id,message_id)).fetchone()

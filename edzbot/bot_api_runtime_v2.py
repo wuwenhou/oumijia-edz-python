@@ -37,7 +37,7 @@ class BotAPI:
             raise PublishHeld("Bot API request rejected")
         return body["result"]
     def call(self,method,**params):
-        if method not in ("getUpdates","sendMessage"):
+        if method not in ("getUpdates","sendMessage","answerCallbackQuery"):
             raise ValueError("Unsupported Bot API method")
         conn=http.client.HTTPSConnection("api.telegram.org",timeout=60)
         try:
