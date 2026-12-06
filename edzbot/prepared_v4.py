@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import stat
+from .archive import sha256_file
 from .filename_inventory_v2 import is_file_key, publication_filename
 
 def identity(path):
@@ -32,9 +33,16 @@ class Prepared:
     def size(self): return self.fingerprint[2]
     @property
     def filename(self): return publication_filename(self.key,self.path)
-    def check(self):
+    def check_identity(self):
         if identity(self.path)!=self.fingerprint:
             raise ValueError("Prepared artifact changed")
+    def check(self):
+        # Metadata can be identical for same-size rewrites on coarse-clock
+        # filesystems. Never use stat equality as content evidence.
+        self.check_identity()
+        if sha256_file(self.path)!=self.sha256:
+            raise ValueError("Prepared artifact SHA-256 changed")
+        self.check_identity()
     def caption(self,token):
         mode="Mode: original-edz" if is_file_key(self.key) else "Part: "+self.key
         result=f"EPLAN EDZ\n{mode}\nFile: {self.filename}\nSHA-256: {self.sha256}\nRequest: {token}"

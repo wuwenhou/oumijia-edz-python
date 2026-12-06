@@ -85,18 +85,18 @@ class BotAPIPublisher(TelegramPublisherTransport):
     async def send_prepared(self,destination,prepared,token):
         if destination!=self.dest:
             raise PublishHeld("Destination mismatch")
-        prepared.check()
+        await asyncio.to_thread(prepared.check)
         filename=prepared.filename
         if not re.fullmatch(r"[A-Za-z0-9._-]+",filename):
             raise PublishHeld("Filename requires MTProto")
         caption=prepared.caption(token)
         try:
-            await self.pacer.wait()
+            await self.pacer.wait(validate=prepared.check)
         except Exception as exc:
             if type(exc).__name__=="ScanCooldown":
                 raise NoSendRetry(exc) from exc
             raise
-        prepared.check()
+        prepared.check_identity()
         sent=await asyncio.to_thread(self.api.document,destination,prepared.path,caption,filename)
         if sent.get("chat",{}).get("id")!=destination or sent.get("document",{}).get("file_size")!=prepared.size:
             raise PublishHeld("Upload acknowledgement mismatch")

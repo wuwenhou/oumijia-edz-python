@@ -13,7 +13,8 @@ from edzbot.publisher_v2 import PublishHeld
 
 class Gate:
     def check(self): pass
-    async def wait(self): pass
+    async def wait(self,validate=None):
+        if validate is not None: await asyncio.to_thread(validate)
 
 class Bot:
     def __init__(self):
@@ -74,8 +75,30 @@ class Features(unittest.TestCase):
         self.assertEqual((self.bot.uploads,self.bot.posts),(0,1))
     def test_prepared_changed_rejected(self):
         self.path.write_bytes(b"B")
-        with self.assertRaises(ValueError): self.send()
+        # Reproduce unchanged stat metadata regardless of filesystem clock.
+        with patch("edzbot.prepared_v4.identity",return_value=self.prepared.fingerprint):
+            with self.assertRaises(ValueError): self.send()
         self.assertEqual((self.bot.uploads,self.bot.posts),(0,0))
+    def test_same_size_change_during_preupload_rejected(self):
+        self.bot.access=False
+        async def upload(path):
+            self.bot.uploads+=1
+            self.path.write_bytes(b"B")
+            return object()
+        self.bot.upload_file=upload
+        with patch("edzbot.prepared_v4.identity",return_value=self.prepared.fingerprint):
+            with self.assertRaises(ValueError): self.send()
+        self.assertEqual((self.bot.uploads,self.bot.posts),(1,0))
+    def test_bot_api_same_size_change_rejected(self):
+        from edzbot.bot_api_runtime_v2 import BotAPIPublisher
+        from unittest.mock import Mock
+        api=Mock()
+        adapter=BotAPIPublisher(api,None,-2001,Gate())
+        self.path.write_bytes(b"B")
+        with patch("edzbot.prepared_v4.identity",return_value=self.prepared.fingerprint):
+            with self.assertRaises(ValueError):
+                asyncio.run(adapter.send_prepared(-2001,self.prepared,"a"*32))
+        api.document.assert_not_called()
     def test_source_evidence(self):
         db=StateV2(self.root/"state.sqlite")
         try:

@@ -44,7 +44,7 @@ class SendPacer:
                 or not self.db.conn.execute("SELECT enabled FROM publish_policy WHERE id=1").fetchone()[0]
                 or not name_ready(self.db,self.destination)):
                 raise ScanCooldown("Publication admission closed")
-    async def wait(self):
+    async def wait(self,validate=None):
         async with self.lock:
             self.check()
             while True:
@@ -54,7 +54,22 @@ class SendPacer:
                     break
                 await asyncio.sleep(min(delay,1))
                 self.check()
+            if validate is not None:
+                # Validate content before assigning the send deadline, under the
+                # shared gate. Keep hashing off the asyncio event loop.
+                await asyncio.to_thread(validate)
             self.check()
+            # A control command may have extended next_send during validation.
+            while True:
+                row=self.db.conn.execute("SELECT value FROM scanner_control WHERE key='next_send'").fetchone()
+                delay=max(0,(row[0] if row else 0)-time.time())
+                if delay<=0:
+                    break
+                await asyncio.sleep(min(delay,1))
+                self.check()
+                if validate is not None and delay<=1:
+                    await asyncio.to_thread(validate)
+                    self.check()
             interval=self.policy.interval if self.policy is not None else self.interval
             with self.db.tx():
                 self.db.conn.execute("INSERT INTO scanner_control VALUES('next_send',?) ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)",(time.time()+interval,))
@@ -118,7 +133,7 @@ class TelegramPublisherTransport:
     async def send_prepared(self,destination,prepared,token):
         if destination!=self.dest:
             raise PublishHeld("Destination mismatch")
-        prepared.check()
+        await asyncio.to_thread(prepared.check)
         caption=prepared.caption(token)
         try:
             media=await self._reuse_media(prepared)
@@ -126,9 +141,9 @@ class TelegramPublisherTransport:
             if not reuse:
                 self.pacer.check()
                 media=await self.bot.upload_file(str(prepared.path))
-            prepared.check()
-            await self.pacer.wait()
-            prepared.check()
+            prepared.check_identity()
+            await self.pacer.wait(validate=prepared.check)
+            prepared.check_identity()
         except Exception as exc:
             if type(exc).__name__ in ("FloodWaitError","FloodWait","FloodPremiumWaitError","SlowModeWaitError","SlowModeWait","ScanCooldown"):
                 raise NoSendRetry(exc) from exc
