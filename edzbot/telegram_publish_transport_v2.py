@@ -22,13 +22,14 @@ def field(text,name):
     return values[0].strip()
 
 class SendPacer:
-    def __init__(self,db,interval=12,*,destination=None,policy=None):
+    def __init__(self,db,interval=12,*,destination=None,policy=None,buffered=False):
         import math
         self.db,self.interval=db,float(interval)
         if not math.isfinite(self.interval) or not 1.2<=self.interval<=3600:
             raise ValueError("Shared send interval must be 1.2..3600 seconds")
         self.destination=destination
         self.policy=policy
+        self.buffered=bool(buffered)
         self.lock=asyncio.Lock()
     def check_cooldown(self):
         row=self.db.conn.execute("SELECT value FROM scanner_control WHERE key='flood_until'").fetchone()
@@ -38,7 +39,7 @@ class SendPacer:
     def check(self):
         self.check_cooldown()
         row=self.db.conn.execute("SELECT value FROM scanner_control WHERE key='v5_proof_until'").fetchone()
-        if row and row[0]>time.time():
+        if not self.buffered and row and row[0]>time.time():
             from .source_scanner import ScanCooldown
             raise ScanCooldown("Local proof retry hold")
         if self.destination is not None:

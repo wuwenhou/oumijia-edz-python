@@ -11,10 +11,11 @@ import asyncio
 from .state_v2 import StateError
 
 class AckQueue:
-    def __init__(self,db,*,max_files=8,max_bytes=2*1024**3,clock=time.time):
+    def __init__(self,db,*,max_files=8,max_bytes=2*1024**3,clock=time.time,buffered=False):
         if max_files<1 or max_bytes<1:
             raise ValueError("Positive queue capacity required")
         self.db,self.max_files,self.max_bytes,self.clock=db,max_files,max_bytes,clock
+        self.buffered=bool(buffered)
         self.preparation=asyncio.Semaphore(2)
         self.wake=asyncio.Event()
         with db.tx():
@@ -90,8 +91,13 @@ class AckQueue:
         row=self.db.conn.execute("SELECT count(*),COALESCE(sum(size_bytes),0) FROM publisher_v4_queue").fetchone()
         return int(row[0]),int(row[1])
 
+    def send_held(self):
+        # The locally imposed proof retry delay applies to proof only in
+        # buffered mode. Server flood_until remains a shared hard gate.
+        return not self.buffered and bool(self.proof_delay())
+
     def can_claim(self):
-        if self.proof_delay():
+        if self.send_held():
             return False
         n,b=self._usage()
         active=self.db.conn.execute("""SELECT count(*) FROM publish_attempts a
@@ -161,10 +167,16 @@ class AckQueue:
         now=self.clock()
         confirmed=self.db.conn.execute("""SELECT count(*),COALESCE(sum(size_bytes),0)
             FROM publisher_v4_confirmed WHERE verified_at>=? AND ack_at IS NOT NULL""",(now-3600,)).fetchone()
+        ack_hour=self.db.conn.execute("""SELECT count(*) FROM (
+            SELECT token FROM publisher_v4_queue WHERE ack_at>=?
+            UNION SELECT token FROM publisher_v4_confirmed WHERE ack_at>=?
+            )""",(now-3600,now-3600)).fetchone()[0]
         day=self.db.conn.execute("""SELECT count(*) FROM publisher_v4_confirmed
             WHERE verified_at>=? AND ack_at IS NOT NULL""",(now-86400,)).fetchone()[0]
         return {"v4_reserved":n,"v4_reserved_bytes":b,"v4_ack_pending":pending,
             "v5_proof_retry_seconds":int(self.proof_delay()),
+            "v7_buffered":self.buffered,"v7_ack_last_hour":ack_hour,
+            "v7_queue_max_files":self.max_files,"v7_queue_max_bytes":self.max_bytes,
             "v4_verified_last_hour":confirmed[0],"v4_verified_bytes_last_hour":confirmed[1],
             "v4_verified_last_day":day}
 

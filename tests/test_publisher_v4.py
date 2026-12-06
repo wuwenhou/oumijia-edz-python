@@ -168,6 +168,40 @@ class V4(unittest.TestCase):
         self.assertIsNotNone(row)
         self.assertEqual(self.run_async(self.pubs[0].reconcile(row["token"])),"posted")
         self.assertEqual(self.remote.calls,1)
+    def test_buffered_send_during_local_proof_hold_but_not_server_wait(self):
+        self.add(1,"A")
+        self.add(2,"B")
+        self.add(3,"C")
+        self.q.buffered=True
+        self.run_async(self.pubs[0].run_once())
+        self.remote.verify_flood=True
+        self.assertEqual(self.run_async(self.v.run_once()),"ambiguous")
+        self.assertIsNone(self.pubs[1].claim())
+        self.now[0]+=16
+        self.assertGreater(self.q.proof_delay(),0)
+        self.assertEqual(self.run_async(self.pubs[1].run_once()),"awaiting_verification")
+        self.assertIsNone(self.pubs[2].claim())
+        self.assertEqual(self.remote.calls,2)
+        self.assertEqual(self.q.stats()["v7_ack_last_hour"],2)
+        self.assertEqual(self.q.stats()["v4_verified_last_hour"],0)
+        self.assertEqual(self.db.conn.execute("SELECT count(*) FROM upload_proofs").fetchone()[0],0)
+        self.assertIsNone(self.run_async(self.v.run_once()))
+        self.assertEqual(self.remote.verify_calls,1)
+        self.now[0]+=285
+        self.remote.verify_flood=False
+        self.assertEqual(self.run_async(self.v.run_once()),"posted")
+        self.assertEqual(self.run_async(self.v.run_once()),"posted")
+        self.assertEqual(self.q.stats()["v7_ack_last_hour"],2)
+    def test_buffered_pacer_preserves_global_wait_and_operator_pause(self):
+        from edzbot.source_scanner import ScanCooldown
+        pacer=SendPacer(self.db,12,destination=DEST,buffered=True)
+        self.db.conn.execute("INSERT INTO scanner_control VALUES('v5_proof_until',?)",(time.time()+3600,))
+        pacer.check()
+        self.db.conn.execute("INSERT INTO scanner_control VALUES('flood_until',?)",(time.time()+60,))
+        with self.assertRaises(ScanCooldown): pacer.check()
+        self.db.conn.execute("UPDATE scanner_control SET value=0 WHERE key='flood_until'")
+        self.db.conn.execute("UPDATE runtime_control SET paused=1")
+        with self.assertRaises(ScanCooldown): pacer.check()
     def test_shared_gate_respects_pause_and_deadline(self):
         from edzbot.source_scanner import ScanCooldown
         pacer=SendPacer(self.db,12,destination=DEST)

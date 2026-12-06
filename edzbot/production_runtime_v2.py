@@ -115,11 +115,14 @@ async def run(db,data,owner):
             raise StateError("Reader identities must differ")
         _,api_id,api_hash=configuration(1)
         rate=RatePolicy(db,default=float(os.getenv('EDZ_SEND_INTERVAL_SECONDS','12')),minimum=float(os.getenv('EDZ_MIN_SEND_INTERVAL_SECONDS','12')))
-        pacer=SendPacer(db,rate.interval,destination=dest,policy=rate)
+        buffered=os.getenv('EDZ_BUFFERED_PUBLISH','false').lower()=='true'
+        pacer=SendPacer(db,rate.interval,destination=dest,policy=rate,buffered=buffered)
         fast_path=os.getenv('EDZ_FAST_PATH','false').lower()=='true'
         hash_proof=os.getenv('EDZ_HASH_PROOF','false').lower()=='true'
         log(stage="hash_proof_v6",enabled=hash_proof)
-        queue=AckQueue(db,max_files=8,max_bytes=2*GIB)
+        queue=AckQueue(db,max_files=64 if buffered else 8,
+                       max_bytes=(4 if buffered else 2)*GIB,buffered=buffered)
+        log(stage="buffered_publish_v7",enabled=buffered,max_files=queue.max_files,max_bytes=queue.max_bytes)
         log(stage='publisher_v4',interval=pacer.interval,verify_max_files=queue.max_files,verify_max_bytes=queue.max_bytes)
         adapters=[]
         for slot,token in enumerate(tokens,1):
@@ -461,9 +464,12 @@ async def run(db,data,owner):
                         if after>before:
                             with db.tx(): queue.note_proof_flood(after)
         async def send(p,u):
-            if inventory_busy or not name_ready(db,dest) or cooldown(db) or queue.proof_delay():
+            if inventory_busy or not name_ready(db,dest) or cooldown(db) or queue.send_held():
                 return None
-            # Manual updates remain synchronous; detect their flood waits too.
+            # Manual updates still require synchronous proof. Do not run them
+            # during a proof hold; normal bounded uploads may proceed.
+            if queue.proof_delay():
+                return await p.run_once()
             before=queue._value("flood_until")
             outcome=await u.run_once()
             after=queue._value("flood_until")
