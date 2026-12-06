@@ -1,0 +1,3 @@
+# OpenCode task: Publisher V3 design (2026-12-06)
+
+Read [PUBLISHER_V3_THROUGHPUT.vi.md](PUBLISHER_V3_THROUGHPUT.vi.md), root AGENTS.md and OPENCODE_HANDOVER.vi.md. The owner requested redesign, not an unapproved production cutover. Implement phase by phase on an isolated development branch derived from this design branch, offline tests first. Use the current production baseline only after read-only comparison. Keep pacing 12s and remote SHA proof until measured evidence and explicit approval. No change to EDZ splitter, source policy, existing accounts, secrets, SQLite data or live deployment. Report baseline, test results, patch commits, rollback, remaining blockers; request approval before production. Do not restore old DB over new confirmed receipts.
