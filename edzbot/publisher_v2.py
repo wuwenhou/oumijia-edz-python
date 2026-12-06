@@ -231,7 +231,7 @@ class Publisher:
             raise PublishHeld("Artifact changed during preparation")
         return Prepared(path,row["part_key"],row["sha256"],before)
 
-    def _hold(self, token, exc, stage):
+    def _hold(self, token, exc, stage, *, proof=False):
         with self.db.tx():
             row=self._get(token)
             if row["stage"]=="posted":
@@ -246,8 +246,11 @@ class Publisher:
             self.db.conn.execute("UPDATE publish_attempts SET stage=?,reason=? WHERE token=?",(stage,reason,token))
             seconds=getattr(exc,"seconds",None)
             if type(exc).__name__ in ("FloodWaitError","FloodWait","FloodPremiumWaitError","SlowModeWaitError","SlowModeWait") and isinstance(seconds,(int,float)):
+                deadline=self.clock()+max(1,seconds)
                 self.db.conn.execute("""INSERT INTO scanner_control VALUES('flood_until',?)
-                    ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)""",(self.clock()+max(1,seconds),))
+                    ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)""",(deadline,))
+                if proof and self.ack_queue is not None:
+                    self.ack_queue.note_proof_flood(deadline)
 
     def _confirm(self, token, receipt, size):
         with self.db.tx():
@@ -341,7 +344,7 @@ class Publisher:
         row=self._get(token)
         if row["stage"]!="ambiguous":
             raise StateError("Only ambiguous attempts can be reconciled")
-        if self._cooldown():
+        if self._cooldown() or (self.ack_queue is not None and self.ack_queue.proof_delay()):
             return "ambiguous"
         try:
             _,size=await asyncio.to_thread(self._local,row)
@@ -364,7 +367,7 @@ class Publisher:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self._hold(token,exc,"ambiguous")
+            self._hold(token,exc,"ambiguous",proof=True)
             return "ambiguous"
 
     async def run_once(self):

@@ -19,6 +19,8 @@ class Fake:
         self.fail=False
         self.bad=False
         self.unsent=False
+        self.verify_flood=False
+        self.verify_calls=0
     async def send(self,dest,path,token):
         if self.unsent:
             class FloodWaitError(Exception):
@@ -33,6 +35,11 @@ class Fake:
             raise ConnectionError("lost ACK")
         return mid
     async def verify(self,dest,mid):
+        self.verify_calls+=1
+        if self.verify_flood:
+            class FloodPremiumWaitError(Exception):
+                seconds=15
+            raise FloodPremiumWaitError()
         x=self.sent[mid]
         if self.bad:
             return RemoteReceipt(dest,mid,x.part_key,"0"*64,x.size_bytes,x.filename,x.request_token)
@@ -130,6 +137,37 @@ class V4(unittest.TestCase):
         self.assertEqual(self.remote.calls,1)
         self.assertEqual(self.run_async(self.v.run_once()),"posted")
         self.assertEqual(self.run_async(self.pubs[1].run_once()),"awaiting_verification")
+    def test_proof_flood_blocks_other_tokens_and_survives_restart(self):
+        self.add(1,"A")
+        self.add(2,"B")
+        self.add(3,"C")
+        self.run_async(self.pubs[0].run_once())
+        self.run_async(self.pubs[1].run_once())
+        self.remote.verify_flood=True
+        self.assertEqual(self.run_async(self.v.run_once()),"ambiguous")
+        self.assertEqual(self.remote.verify_calls,1)
+        self.assertEqual(self.q.proof_delay(),300)
+        self.assertEqual(self.db.conn.execute("SELECT value FROM scanner_control WHERE key='flood_until'").fetchone()[0],1015)
+        self.now[0]+=16
+        restarted=AckQueue(self.db,max_files=3,max_bytes=20,clock=lambda:self.now[0])
+        self.assertFalse(restarted.can_claim())
+        self.assertIsNone(self.run_async(self.v.run_once()))
+        self.assertEqual(self.remote.verify_calls,1)
+        self.assertEqual(self.q.stats()["v4_reserved"],2)
+        self.now[0]+=285
+        self.remote.verify_flood=False
+        self.assertEqual(self.run_async(self.v.run_once()),"posted")
+        self.assertEqual(self.run_async(self.v.run_once()),"posted")
+        self.assertEqual(self.remote.calls,2)
+        self.assertEqual(self.q.stats()["v4_reserved"],0)
+    def test_unknown_reservations_are_recovery_candidates(self):
+        self.add(1,"A")
+        self.remote.fail=True
+        self.assertEqual(self.run_async(self.pubs[0].run_once()),"ambiguous")
+        row=self.q.due_unknown()
+        self.assertIsNotNone(row)
+        self.assertEqual(self.run_async(self.pubs[0].reconcile(row["token"])),"posted")
+        self.assertEqual(self.remote.calls,1)
     def test_shared_gate_respects_pause_and_deadline(self):
         from edzbot.source_scanner import ScanCooldown
         pacer=SendPacer(self.db,12,destination=DEST)

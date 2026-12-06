@@ -49,12 +49,50 @@ class AckQueue:
             db.conn.execute("CREATE INDEX IF NOT EXISTS publisher_v4_confirmed_time ON publisher_v4_confirmed(verified_at)")
             # A rollback to V2 may have confirmed an outstanding token.
             db.conn.execute("DELETE FROM publisher_v4_queue WHERE token IN (SELECT token FROM publish_attempts WHERE stage='posted')")
+            # One-time RC4 upgrade: retain ACKs and seed a conservative proof
+            # retry deadline from existing rate-limited attempts, not restart time.
+            if not db.conn.execute("SELECT 1 FROM scanner_control WHERE key='v5_proof_initialized'").fetchone():
+                last=db.conn.execute("""SELECT MAX(p.updated_at) FROM publisher_v4_queue q
+                    JOIN publish_attempts a USING(token) JOIN publish p USING(token)
+                    WHERE a.reason IN ('FloodPremiumWaitError','FloodWaitError','FloodWait','SlowModeWaitError','SlowModeWait')""").fetchone()[0]
+                if last is not None:
+                    deadline=max(float(last)+900,self._value("flood_until"))
+                    self._max_value("v5_proof_until",deadline)
+                    self._max_value("v5_proof_streak",1)
+                    self._max_value("v5_proof_last_flood",self._value("flood_until"))
+                self._max_value("v5_proof_initialized",1)
+
+    def _value(self,key):
+        row=self.db.conn.execute("SELECT value FROM scanner_control WHERE key=?",(key,)).fetchone()
+        return float(row[0]) if row else 0.0
+
+    def _max_value(self,key,value):
+        self.db.conn.execute("""INSERT INTO scanner_control VALUES(?,?)
+            ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)""",(key,value))
+
+    def proof_delay(self):
+        return max(0,self._value("v5_proof_until")-self.clock())
+
+    def note_proof_flood(self,deadline):
+        """Within caller transaction; pause ALL proof attempts, not just one token.
+        Preserve the Telegram deadline independently. Extra local delay prevents
+        successive queued items from immediately retrying the same limited API.
+        """
+        if not self.db.conn.in_transaction:
+            raise StateError("Proof cooldown requires transaction")
+        streak=min(5,int(self._value("v5_proof_streak"))+1)
+        self.db.conn.execute("""INSERT INTO scanner_control VALUES('v5_proof_streak',?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value""",(streak,))
+        self._max_value("v5_proof_last_flood",deadline)
+        self._max_value("v5_proof_until",max(deadline,self.clock()+min(3600,300*2**(streak-1))))
 
     def _usage(self):
         row=self.db.conn.execute("SELECT count(*),COALESCE(sum(size_bytes),0) FROM publisher_v4_queue").fetchone()
         return int(row[0]),int(row[1])
 
     def can_claim(self):
+        if self.proof_delay():
+            return False
         n,b=self._usage()
         active=self.db.conn.execute("""SELECT count(*) FROM publish_attempts a
             WHERE a.stage IN ('preparing','sending') AND NOT EXISTS(
@@ -91,18 +129,31 @@ class AckQueue:
             SELECT token,size_bytes,ack_at,? FROM publisher_v4_queue WHERE token=?
             ON CONFLICT(token) DO NOTHING""",(self.clock(),token))
         self.db.conn.execute("DELETE FROM publisher_v4_queue WHERE token=?",(token,))
+        self.db.conn.execute("""INSERT INTO scanner_control VALUES('v5_proof_streak',0)
+            ON CONFLICT(key) DO UPDATE SET value=0""")
         self.wake.set()
 
     def due(self):
+        if self.proof_delay():
+            return None
         return self.db.conn.execute("""SELECT q.token,a.slot,q.failures FROM publisher_v4_queue q
             JOIN publish_attempts a USING(token) WHERE q.ack_at IS NOT NULL
             AND q.next_verify_at<=? AND a.stage='ambiguous' AND a.candidate_message_id IS NOT NULL
             ORDER BY q.next_verify_at,q.ack_at,q.token LIMIT 1""",(self.clock(),)).fetchone()
 
+    def due_unknown(self):
+        if self.proof_delay():
+            return None
+        return self.db.conn.execute("""SELECT q.token,a.slot,q.failures FROM publisher_v4_queue q
+            JOIN publish_attempts a USING(token) WHERE q.ack_at IS NULL
+            AND q.next_verify_at<=? AND a.stage='ambiguous'
+            ORDER BY q.next_verify_at,a.started_at,q.token LIMIT 1""",(self.clock(),)).fetchone()
+
     def defer(self,token,failures):
         with self.db.tx():
             self.db.conn.execute("""UPDATE publisher_v4_queue SET failures=failures+1,next_verify_at=?
-                WHERE token=?""",(self.clock()+min(3600,60*2**min(failures,6)),token))
+                WHERE token=?""",(max(self._value("v5_proof_until"),self._value("flood_until"),
+                    self.clock()+min(3600,60*2**min(failures,6))),token))
 
     def stats(self):
         n,b=self._usage()
@@ -113,6 +164,7 @@ class AckQueue:
         day=self.db.conn.execute("""SELECT count(*) FROM publisher_v4_confirmed
             WHERE verified_at>=? AND ack_at IS NOT NULL""",(now-86400,)).fetchone()[0]
         return {"v4_reserved":n,"v4_reserved_bytes":b,"v4_ack_pending":pending,
+            "v5_proof_retry_seconds":int(self.proof_delay()),
             "v4_verified_last_hour":confirmed[0],"v4_verified_bytes_last_hour":confirmed[1],
             "v4_verified_last_day":day}
 

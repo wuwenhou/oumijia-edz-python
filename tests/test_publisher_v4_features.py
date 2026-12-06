@@ -159,3 +159,38 @@ class Features(unittest.TestCase):
             rate=RatePolicy(db,minimum=12,clock=lambda:now[0])
             with self.assertRaises(ValueError): rate.command(["6"])
         finally: db.close()
+
+    def test_rc4_runaway_migration_preserves_deadlines_and_caps_backoff(self):
+        db=StateV2(self.root/"state.sqlite")
+        try:
+            now=[1000.]
+            for k,v in (("v4_interval",2335.434),("v4_target",12),("next_send",2000),("flood_until",1200),("v4_seen_flood",1200)):
+                db.conn.execute("INSERT INTO scanner_control VALUES(?,?)",(k,v))
+            rate=RatePolicy(db,clock=lambda:now[0])
+            self.assertEqual(rate.interval,60)
+            self.assertEqual(rate._get("next_send"),2000)
+            self.assertEqual(rate._get("flood_until"),1200)
+            for i in range(20):
+                rate._set("flood_until",1300+i)
+                self.assertEqual(rate.tick(None),"backoff")
+                self.assertLessEqual(rate.interval,60)
+            self.assertEqual(rate._get("next_send"),2000)
+            self.assertEqual(rate._get("flood_until"),1319)
+        finally: db.close()
+    def test_proof_flood_does_not_multiply_send_interval(self):
+        db=StateV2(self.root/"state.sqlite")
+        try:
+            from edzbot.publisher_v4 import AckQueue
+            now=[1000.]
+            rate=RatePolicy(db,clock=lambda:now[0])
+            queue=AckQueue(db,clock=lambda:now[0])
+            with db.tx():
+                rate._set("flood_until",1200)
+                queue.note_proof_flood(1200)
+            self.assertEqual(rate.tick(queue),"proof_backoff")
+            self.assertEqual(rate.interval,12)
+            self.assertEqual(rate._get("flood_until"),1200)
+            self.assertEqual(queue.proof_delay(),300)
+            rate.command(["reset"])
+            self.assertEqual(queue.proof_delay(),300)
+        finally: db.close()

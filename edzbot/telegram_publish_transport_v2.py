@@ -37,6 +37,10 @@ class SendPacer:
             raise ScanCooldown("Shared Telegram cooldown")
     def check(self):
         self.check_cooldown()
+        row=self.db.conn.execute("SELECT value FROM scanner_control WHERE key='v5_proof_until'").fetchone()
+        if row and row[0]>time.time():
+            from .source_scanner import ScanCooldown
+            raise ScanCooldown("Local proof retry hold")
         if self.destination is not None:
             from .filename_inventory_v2 import name_ready
             from .source_scanner import ScanCooldown

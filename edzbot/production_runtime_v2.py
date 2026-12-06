@@ -415,19 +415,34 @@ async def run(db,data,owner):
         next_reconcile={slot:time.monotonic()+(slot-1)*75 for slot in range(1,5)}
         verify_lock=asyncio.Lock()
         async def verify_pending():
-            if cooldown(db):
+            if cooldown(db) or queue.proof_delay():
                 return None
             async with verify_lock:
+                if cooldown(db) or queue.proof_delay():
+                    return None
                 return await verifier.run_once()
         async def reconcile_pending():
-            if cooldown(db):
+            if cooldown(db) or queue.proof_delay():
                 return None
+            # Drain durable V4 work first, including interrupted pre-ACK sends.
+            # Do not retry a negative lookup by sending again.
+            async with verify_lock:
+                if cooldown(db) or queue.proof_delay() or queue.due() is not None:
+                    return None
+                row=queue.due_unknown()
+                if row:
+                    outcome=await publishers[row["slot"]-1].reconcile(row["token"])
+                    if outcome!="posted":
+                        queue.defer(row["token"],row["failures"])
+                    return outcome
+                if queue._usage()[0]:
+                    return None
             for p,u in zip(publishers,updates):
                 if time.monotonic()<next_reconcile[p.slot]:
                     continue
                 next_reconcile[p.slot]=time.monotonic()+300
                 async with verify_lock:
-                    if cooldown(db):
+                    if cooldown(db) or queue.proof_delay() or queue._usage()[0]:
                         return None
                     row=db.conn.execute("""SELECT a.token FROM publish_attempts a JOIN publish p USING(token)
                         WHERE a.slot=? AND a.stage='ambiguous'
@@ -437,12 +452,21 @@ async def run(db,data,owner):
                         outcome=await p.reconcile(row[0])
                         log(worker="reconcile",slot=p.slot,result=outcome)
                     row=db.conn.execute("SELECT token FROM update_requests WHERE slot=? AND state='ambiguous' ORDER BY token LIMIT 1",(p.slot,)).fetchone()
-                    if row and not cooldown(db):
+                    if row and not cooldown(db) and not queue.proof_delay():
+                        before=queue._value("flood_until")
                         await u.reconcile(row[0])
+                        after=queue._value("flood_until")
+                        if after>before:
+                            with db.tx(): queue.note_proof_flood(after)
         async def send(p,u):
-            if inventory_busy or not name_ready(db,dest) or cooldown(db):
+            if inventory_busy or not name_ready(db,dest) or cooldown(db) or queue.proof_delay():
                 return None
+            # Manual updates remain synchronous; detect their flood waits too.
+            before=queue._value("flood_until")
             outcome=await u.run_once()
+            after=queue._value("flood_until")
+            if outcome=="ambiguous" and after>before:
+                with db.tx(): queue.note_proof_flood(after)
             if inventory_busy:
                 return outcome
             return outcome if outcome is not None else await p.run_once()
