@@ -47,6 +47,8 @@ class Remote:
 @pytest.fixture
 def system(tmp_path):
     db=StateV2(tmp_path/"state.sqlite3")
+    # The fixture models a running supervisor after explicit operator resume.
+    db.conn.execute("UPDATE runtime_control SET paused=0 WHERE id=1")
     db.bind_destination(DEST)
     db.conn.execute("INSERT INTO inventory_progress(chat_id,cursor,snapshot,exhausted) VALUES(?,10,10,1)",(DEST,))
     db.inventory_record(DEST,10,["P1"])

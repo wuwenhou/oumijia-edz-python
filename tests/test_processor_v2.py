@@ -49,6 +49,8 @@ class Backend:
 @pytest.fixture
 def setup(tmp_path):
     db=StateV2(tmp_path/"state.sqlite3")
+    # The fixture models a running supervisor after explicit operator resume.
+    db.conn.execute("UPDATE runtime_control SET paused=0 WHERE id=1")
     db.add_source(-101)
     incoming=tmp_path/"incoming"
     incoming.mkdir()

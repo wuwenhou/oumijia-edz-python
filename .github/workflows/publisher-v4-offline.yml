@@ -49,3 +49,11 @@ jobs:
         run: docker run --rm --network none edz-full-audit python -m pytest -q -p no:cacheprovider
       - name: Shell syntax audit
         run: find scripts -name '*.sh' -print0 | xargs -0 -n1 bash -n
+
+      - name: Baseline cross-check of corrected test fixtures (RC7)
+        if: always()
+        run: |
+          git fetch --no-tags origin a47a65f04c489e05f502aa1cf44273d42bffd812
+          git worktree add --detach /tmp/edz-rc7-baseline a47a65f04c489e05f502aa1cf44273d42bffd812
+          cp tests/test_control_v2.py tests/test_download_manager.py tests/test_processor_v2.py /tmp/edz-rc7-baseline/tests/
+          docker run --rm --network none -v /tmp/edz-rc7-baseline:/baseline:ro -w /baseline edz-full-audit python -m pytest -q -p no:cacheprovider tests/test_control_v2.py tests/test_download_manager.py tests/test_processor_v2.py

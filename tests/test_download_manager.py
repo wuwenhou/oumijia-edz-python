@@ -31,6 +31,8 @@ class FakeRemote:
 @pytest.fixture
 def db(tmp_path):
     s=StateV2(tmp_path/"state.sqlite3")
+    # The fixture models a running supervisor after explicit operator resume.
+    s.conn.execute("UPDATE runtime_control SET paused=0 WHERE id=1")
     s.add_source(-101)
     yield s
     s.close()
