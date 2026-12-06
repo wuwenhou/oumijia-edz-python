@@ -18,5 +18,12 @@ jobs:
       - run: python -c 'import edzbot.production_runtime_v2'
       - run: python -m unittest discover -s tests -p 'test_publisher_v4.py' -v
       - run: python -m unittest discover -s tests -p 'test_filename_policy_smoke.py' -v
+      - name: Baseline with corrected test-only fixture
+        run: |
+          git fetch --no-tags origin 2579b4a68b12c96cd6ebb16abcd710efec157edc
+          git worktree add --detach /tmp/edz-v2-baseline 2579b4a68b12c96cd6ebb16abcd710efec157edc
+          cp tests/test_publisher_v2.py /tmp/edz-v2-baseline/tests/test_publisher_v2.py
+          cd /tmp/edz-v2-baseline
+          python -m pytest -q tests/test_publisher_v2.py tests/test_state_v2.py tests/test_cleanup_supervisor_v2.py
       - run: python -m pytest -q tests/test_publisher_v2.py tests/test_state_v2.py tests/test_cleanup_supervisor_v2.py
       - run: bash -n scripts/start_production_v2.sh

@@ -109,9 +109,12 @@ class Dashboard:
         p=self.counts("SELECT state,count(*) FROM publish GROUP BY state")
         a=self.counts("SELECT stage,count(*) FROM publish_attempts GROUP BY stage")
         pending=0
+        rate=None
         if self.one("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='publisher_v4_queue'"):
             pending=self.one("SELECT count(*) FROM publisher_v4_queue q JOIN publish_attempts a USING(token) WHERE q.ack_at IS NOT NULL AND a.stage='ambiguous'")
-        return [f"Đã đăng xác nhận: {fmt(p.get('posted',0))}",f"Đang chuẩn bị/gửi: {fmt(p.get('claimed',0))}",
+        if self.one("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='publisher_v4_confirmed'"):
+            rate=self.one("SELECT count(*) FROM publisher_v4_confirmed WHERE verified_at>=? AND ack_at IS NOT NULL",(self.clock()-3600,))
+        return [f"Xác minh ACK 1 giờ: {fmt(rate) if rate is not None else 'chưa đo'}",f"Đã đăng xác nhận: {fmt(p.get('posted',0))}",f"Đang chuẩn bị/gửi: {fmt(p.get('claimed',0))}",
             f"ACK chờ xác minh: {fmt(pending)} | Chưa rõ kết quả: {fmt(max(0,a.get('ambiguous',0)-pending))} | Giữ: {fmt(a.get('held',0))}",
             f"Tên đủ điều kiện chờ đăng: {fmt(self.ready_count())}"]
 

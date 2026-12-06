@@ -52,6 +52,9 @@ def system(tmp_path):
     # Simulate a completed bounded destination inventory.
     db.conn.execute("INSERT INTO inventory_progress(chat_id,cursor,snapshot,exhausted) VALUES(?,0,0,1)",(DEST,))
     db.complete_inventory(DEST,0,full_scan_verified=True)
+    # Schema 14–16 migrations intentionally pause new runtime admission.
+    # This is a synthetic, explicitly resumed fixture, not a production bypass.
+    db.conn.execute("UPDATE runtime_control SET paused=0 WHERE id=1")
     remote=Remote()
     def publisher(slot,**kwargs):
         return Publisher(db,remote,slot=slot,account_id=100+slot,destination_id=DEST,
@@ -96,6 +99,16 @@ def test_disabled_and_inventory_gate(system):
     db.conn.execute("UPDATE inventory_progress SET exhausted=1")
     enable(system)
     assert a.claim()
+
+
+def test_runtime_pause_is_independent_of_publish_enable(system):
+    db,r,a,_,_=system
+    add(system,1,"P1")
+    enable(system)
+    db.conn.execute("UPDATE runtime_control SET paused=1 WHERE id=1")
+    assert a.claim() is None and r.calls==0
+    db.conn.execute("UPDATE runtime_control SET paused=0 WHERE id=1")
+    assert a.claim() is not None
 
 
 def test_two_accounts_and_one_slot_claim(system):

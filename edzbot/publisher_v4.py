@@ -21,6 +21,11 @@ class AckQueue:
                 ack_at REAL, next_verify_at REAL NOT NULL DEFAULT 0,
                 failures INTEGER NOT NULL DEFAULT 0 CHECK(failures>=0))""")
             db.conn.execute("CREATE INDEX IF NOT EXISTS publisher_v4_due ON publisher_v4_queue(next_verify_at,ack_at)")
+            db.conn.execute("""CREATE TABLE IF NOT EXISTS publisher_v4_confirmed(
+                token TEXT PRIMARY KEY REFERENCES publish_attempts(token),
+                size_bytes INTEGER NOT NULL CHECK(size_bytes>0),
+                ack_at REAL, verified_at REAL NOT NULL)""")
+            db.conn.execute("CREATE INDEX IF NOT EXISTS publisher_v4_confirmed_time ON publisher_v4_confirmed(verified_at)")
             # A rollback to V2 may have confirmed an outstanding token.
             db.conn.execute("DELETE FROM publisher_v4_queue WHERE token IN (SELECT token FROM publish_attempts WHERE stage='posted')")
 
@@ -60,6 +65,9 @@ class AckQueue:
     def finish(self,token):
         if not self.db.conn.in_transaction:
             raise StateError("Confirmation requires transaction")
+        self.db.conn.execute("""INSERT INTO publisher_v4_confirmed(token,size_bytes,ack_at,verified_at)
+            SELECT token,size_bytes,ack_at,? FROM publisher_v4_queue WHERE token=?
+            ON CONFLICT(token) DO NOTHING""",(self.clock(),token))
         self.db.conn.execute("DELETE FROM publisher_v4_queue WHERE token=?",(token,))
 
     def due(self):
@@ -76,7 +84,11 @@ class AckQueue:
     def stats(self):
         n,b=self._usage()
         pending=self.db.conn.execute("SELECT count(*) FROM publisher_v4_queue WHERE ack_at IS NOT NULL").fetchone()[0]
-        return {"v4_reserved":n,"v4_reserved_bytes":b,"v4_ack_pending":pending}
+        now=self.clock()
+        confirmed=self.db.conn.execute("""SELECT count(*),COALESCE(sum(size_bytes),0)
+            FROM publisher_v4_confirmed WHERE verified_at>=? AND ack_at IS NOT NULL""",(now-3600,)).fetchone()
+        return {"v4_reserved":n,"v4_reserved_bytes":b,"v4_ack_pending":pending,
+            "v4_verified_last_hour":confirmed[0],"v4_verified_bytes_last_hour":confirmed[1]}
 
 class VerificationWorker:
     """One worker under the exclusive runtime owner; reuses V2 positive proof."""

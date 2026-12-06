@@ -56,7 +56,7 @@ class UpdatePublisher:
                 self.db.conn.execute("UPDATE update_requests SET state=?,reason=? WHERE token=?",
                     ("ambiguous" if sending else "held",type(exc).__name__,token))
             seconds=getattr(exc,"seconds",None)
-            if type(exc).__name__ in ("FloodWaitError","FloodWait","FloodPremiumWaitError") and isinstance(seconds,(int,float)):
+            if type(exc).__name__ in ("FloodWaitError","FloodWait","FloodPremiumWaitError","SlowModeWaitError","SlowModeWait") and isinstance(seconds,(int,float)):
                 self.db.conn.execute("""INSERT INTO scanner_control VALUES('flood_until',?)
                     ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)""",(self.p.clock()+max(1,seconds),))
 
