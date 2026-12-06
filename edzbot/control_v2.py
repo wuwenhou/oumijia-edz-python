@@ -42,7 +42,7 @@ def parse_link(text: str) -> FileLink:
 
 class Control:
     def __init__(self,db: StateV2,*,chat_id:int,admins,destination_id:int,
-                 resolver,check_source=None,notify_scan=None,resume=None,clock=time.time):
+                 resolver,check_source=None,notify_scan=None,resume=None,clock=time.time,rate_policy=None,performance=None):
         self.db,self.chat,self.dest=db,chat_id,destination_id
         self.admins=frozenset(admins)
         if chat_id>=0 or chat_id==destination_id or not self.admins or any(type(x) is not int or x<=0 for x in self.admins):
@@ -50,6 +50,7 @@ class Control:
         self.resolver,self.check_source=resolver,check_source
         self.notify_scan,self.resume,self.clock=notify_scan,resume,clock
         self.lock=asyncio.Lock()
+        self.rate_policy,self.performance=rate_policy,performance
 
     def _authorized(self,chat,sender,mid):
         return (type(chat) is int and chat==self.chat and type(sender) is int
@@ -153,6 +154,11 @@ class Control:
         if not args or len(text)>1024:
             raise ValueError("Invalid command")
         cmd=args[0].lower()
+        if cmd=="/limit" and self.rate_policy is not None:
+            return self.rate_policy.command(args[1:])
+        if cmd in ("/speed","/benchmark") and len(args)==1 and self.performance is not None:
+            metrics=self.performance()
+            return (self.rate_policy.status()+"\n" if self.rate_policy else "")+"\n".join(f"{k}: {v}" for k,v in metrics.items())
         if cmd=="/held" and len(args)==1:
             rows=self.db.conn.execute("""SELECT chat_id,message_id FROM jobs WHERE state='held'
                 UNION SELECT j.chat_id,j.message_id FROM process_members m JOIN jobs j ON j.id=m.job_id WHERE m.state='held'

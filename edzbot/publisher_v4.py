@@ -7,6 +7,7 @@ All reserve/ack/finish methods are invoked inside the caller's transaction.
 """
 from __future__ import annotations
 import time
+import asyncio
 from .state_v2 import StateError
 
 class AckQueue:
@@ -14,6 +15,8 @@ class AckQueue:
         if max_files<1 or max_bytes<1:
             raise ValueError("Positive queue capacity required")
         self.db,self.max_files,self.max_bytes,self.clock=db,max_files,max_bytes,clock
+        self.preparation=asyncio.Semaphore(2)
+        self.wake=asyncio.Event()
         with db.tx():
             db.conn.execute("""CREATE TABLE IF NOT EXISTS publisher_v4_queue(
                 token TEXT PRIMARY KEY REFERENCES publish_attempts(token) ON DELETE CASCADE,
@@ -21,6 +24,9 @@ class AckQueue:
                 ack_at REAL, next_verify_at REAL NOT NULL DEFAULT 0,
                 failures INTEGER NOT NULL DEFAULT 0 CHECK(failures>=0))""")
             db.conn.execute("CREATE INDEX IF NOT EXISTS publisher_v4_due ON publisher_v4_queue(next_verify_at,ack_at)")
+            db.conn.execute("CREATE INDEX IF NOT EXISTS publisher_v4_name ON outputs(edz_name_key(part_key,path))")
+            db.conn.execute("CREATE INDEX IF NOT EXISTS publisher_v4_publish_output ON publish(output_id)")
+            db.conn.execute("CREATE INDEX IF NOT EXISTS publisher_v4_update_output ON update_requests(output_id)")
             db.conn.execute("""CREATE TABLE IF NOT EXISTS publisher_v4_confirmed(
                 token TEXT PRIMARY KEY REFERENCES publish_attempts(token),
                 size_bytes INTEGER NOT NULL CHECK(size_bytes>0),
@@ -61,6 +67,7 @@ class AckQueue:
             raise StateError("ACK without durable positive candidate")
         if self.db.conn.execute("UPDATE publish SET state='ambiguous',updated_at=? WHERE token=? AND state='claimed'",(now,token)).rowcount!=1:
             raise StateError("Missing publish claim")
+        self.wake.set()
 
     def finish(self,token):
         if not self.db.conn.in_transaction:
@@ -69,6 +76,7 @@ class AckQueue:
             SELECT token,size_bytes,ack_at,? FROM publisher_v4_queue WHERE token=?
             ON CONFLICT(token) DO NOTHING""",(self.clock(),token))
         self.db.conn.execute("DELETE FROM publisher_v4_queue WHERE token=?",(token,))
+        self.wake.set()
 
     def due(self):
         return self.db.conn.execute("""SELECT q.token,a.slot,q.failures FROM publisher_v4_queue q
@@ -87,8 +95,11 @@ class AckQueue:
         now=self.clock()
         confirmed=self.db.conn.execute("""SELECT count(*),COALESCE(sum(size_bytes),0)
             FROM publisher_v4_confirmed WHERE verified_at>=? AND ack_at IS NOT NULL""",(now-3600,)).fetchone()
+        day=self.db.conn.execute("""SELECT count(*) FROM publisher_v4_confirmed
+            WHERE verified_at>=? AND ack_at IS NOT NULL""",(now-86400,)).fetchone()[0]
         return {"v4_reserved":n,"v4_reserved_bytes":b,"v4_ack_pending":pending,
-            "v4_verified_last_hour":confirmed[0],"v4_verified_bytes_last_hour":confirmed[1]}
+            "v4_verified_last_hour":confirmed[0],"v4_verified_bytes_last_hour":confirmed[1],
+            "v4_verified_last_day":day}
 
 class VerificationWorker:
     """One worker under the exclusive runtime owner; reuses V2 positive proof."""

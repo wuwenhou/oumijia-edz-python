@@ -22,12 +22,13 @@ def field(text,name):
     return values[0].strip()
 
 class SendPacer:
-    def __init__(self,db,interval=12,*,destination=None):
+    def __init__(self,db,interval=12,*,destination=None,policy=None):
         import math
         self.db,self.interval=db,float(interval)
         if not math.isfinite(self.interval) or not 1.2<=self.interval<=3600:
             raise ValueError("Shared send interval must be 1.2..3600 seconds")
         self.destination=destination
+        self.policy=policy
         self.lock=asyncio.Lock()
     def check_cooldown(self):
         row=self.db.conn.execute("SELECT value FROM scanner_control WHERE key='flood_until'").fetchone()
@@ -46,17 +47,23 @@ class SendPacer:
     async def wait(self):
         async with self.lock:
             self.check()
-            row=self.db.conn.execute("SELECT value FROM scanner_control WHERE key='next_send'").fetchone()
-            delay=max(0,(row[0] if row else 0)-time.time())
-            if delay:
-                await asyncio.sleep(delay)
+            while True:
+                row=self.db.conn.execute("SELECT value FROM scanner_control WHERE key='next_send'").fetchone()
+                delay=max(0,(row[0] if row else 0)-time.time())
+                if delay<=0:
+                    break
+                await asyncio.sleep(min(delay,1))
+                self.check()
             self.check()
+            interval=self.policy.interval if self.policy is not None else self.interval
             with self.db.tx():
-                self.db.conn.execute("INSERT INTO scanner_control VALUES('next_send',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(time.time()+self.interval,))
+                self.db.conn.execute("INSERT INTO scanner_control VALUES('next_send',?) ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)",(time.time()+interval,))
 
 class TelegramPublisherTransport:
-    def __init__(self,bot,peer,reader,destination,pacer):
+    def __init__(self,bot,peer,reader,destination,pacer,*,fast_path=False):
         self.bot,self.peer,self.reader,self.dest,self.pacer=bot,peer,reader,destination,pacer
+        self.fast_path=bool(fast_path)
+        self.unavailable_sources={}
     async def _prepare_upload(self,path):
         # upload_file transfers bytes to temporary Telegram storage, but
         # does not publish a channel message. No post RPC has been invoked.
@@ -69,6 +76,75 @@ class TelegramPublisherTransport:
             if type(exc).__name__ in ("FloodWaitError","FloodWait","FloodPremiumWaitError","SlowModeWaitError","SlowModeWait","ScanCooldown"):
                 raise NoSendRetry(exc) from exc
             raise
+
+    async def _reuse_media(self,prepared):
+        """Use only fresh references obtained by this very bot, never the Reader."""
+        source=prepared.source
+        if not self.fast_path or source is None:
+            return None
+        if self.unavailable_sources.get(source.chat_id,0)>time.monotonic():
+            return None
+        self.pacer.check()
+        try:
+            entity=await asyncio.wait_for(self.bot.get_entity(source.chat_id),30)
+            if utils.get_peer_id(entity)!=source.chat_id:
+                raise PublishHeld("Fast path source identity mismatch")
+            if getattr(entity,"noforwards",False):
+                raise PublishHeld("Protected source: no fast path or fallback")
+            if getattr(entity,"left",False) or getattr(entity,"kicked",False):
+                return None
+            self.pacer.check()
+            msg=await asyncio.wait_for(self.bot.get_messages(entity,ids=source.message_id),30)
+        except (ValueError,TimeoutError):
+            # Optional optimization unavailable before the post RPC.
+            self.unavailable_sources[source.chat_id]=time.monotonic()+3600
+            return None
+        except Exception as exc:
+            if type(exc).__name__ in ("ChannelPrivateError","ChatAdminRequiredError","ChannelInvalidError","PeerIdInvalidError","BotMethodInvalidError"):
+                self.unavailable_sources[source.chat_id]=time.monotonic()+3600
+                return None
+            raise
+        if msg is None:
+            return None
+        if getattr(msg,"noforwards",False):
+            raise PublishHeld("Protected source message: no fast path or fallback")
+        if (msg.chat_id!=source.chat_id or msg.id!=source.message_id or not msg.document
+            or msg.document.id!=source.document_id or msg.document.size!=source.size
+            or getattr(msg.file,"name",None)!=source.name or not msg.media):
+            # A changed source cannot be treated as the original verified download.
+            return None
+        return msg.media
+
+    async def send_prepared(self,destination,prepared,token):
+        if destination!=self.dest:
+            raise PublishHeld("Destination mismatch")
+        prepared.check()
+        caption=prepared.caption(token)
+        try:
+            media=await self._reuse_media(prepared)
+            reuse=media is not None
+            if not reuse:
+                self.pacer.check()
+                media=await self.bot.upload_file(str(prepared.path))
+            prepared.check()
+            await self.pacer.wait()
+            prepared.check()
+        except Exception as exc:
+            if type(exc).__name__ in ("FloodWaitError","FloodWait","FloodPremiumWaitError","SlowModeWaitError","SlowModeWait","ScanCooldown"):
+                raise NoSendRetry(exc) from exc
+            raise
+        # No automatic fallback after invocation, even for expired references.
+        kwargs=dict(caption=caption,parse_mode=None,force_document=True)
+        if not reuse:
+            kwargs["attributes"]=[DocumentAttributeFilename(prepared.filename)]
+        sent=await self.bot.send_file(self.peer,media,**kwargs)
+        if (not sent or sent.chat_id!=self.dest or not sent.document
+            or sent.document.size!=prepared.size or getattr(sent.file,"name",None)!=prepared.filename):
+            raise PublishHeld("Upload acknowledgement mismatch")
+        if reuse:
+            import logging
+            logging.getLogger(__name__).warning("FAST_PATH_ACK bytes_saved=%s",prepared.size)
+        return sent.id
 
     async def send(self,destination,path,token):
         if destination!=self.dest:

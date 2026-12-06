@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .archive import sha256_file
+from .prepared_v4 import Prepared, identity, source_media
 from .destination_inventory import verified_manifest_keys
 from .state_v2 import StateError, StateV2
 from .filename_inventory_v2 import file_key, is_file_key, name_ready, record_name, publication_name_key
@@ -216,6 +217,14 @@ class Publisher:
             raise PublishHeld("Artifact hash or Part changed")
         return path,size
 
+    def _prepare(self,row):
+        path=Path(row["path"]).resolve(strict=True)
+        before=identity(path)
+        checked,size=self._local(row)
+        if checked!=path or identity(path)!=before or size!=before[2]:
+            raise PublishHeld("Artifact changed during preparation")
+        return Prepared(path,row["part_key"],row["sha256"],before)
+
     def _hold(self, token, exc, stage):
         with self.db.tx():
             row=self._get(token)
@@ -258,7 +267,16 @@ class Publisher:
             raise StateError("Claim is not ready for first send")
         sending=False
         try:
-            path,size=await asyncio.to_thread(self._local,row)
+            prepared=None
+            if self.ack_queue is not None and callable(getattr(self.adapter,"send_prepared",None)):
+                async with self.ack_queue.preparation:
+                    prepared=await asyncio.to_thread(self._prepare,row)
+                path,size=prepared.path,prepared.size
+                if getattr(self.adapter,"fast_path",False):
+                    from dataclasses import replace
+                    prepared=replace(prepared,source=source_media(self.db,row,path,size))
+            else:
+                path,size=await asyncio.to_thread(self._local,row)
             with self.db.tx():
                 if self._get(token)["stage"]!="preparing":
                     raise StateError("Stale claim")
@@ -276,7 +294,9 @@ class Publisher:
                 self.db.conn.execute("UPDATE publish_attempts SET stage='sending' WHERE token=?",(token,))
             sending=True
             sender=self.adapter.send_original if is_file_key(row["part_key"]) else self.adapter.send
-            mid=await asyncio.wait_for(sender(self.dest,path,token),self.timeout)
+            operation=(self.adapter.send_prepared(self.dest,prepared,token) if prepared is not None
+                else sender(self.dest,path,token))
+            mid=await asyncio.wait_for(operation,self.timeout)
             if not isinstance(mid,int) or mid<=0:
                 raise PublishHeld("No positive upload acknowledgement")
             with self.db.tx():

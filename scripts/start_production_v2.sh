@@ -32,7 +32,7 @@ docker build -t "$image" -f "$context/Dockerfile.production" "$context"
 # Fail before stopping the live metadata worker if the image cannot import.
 docker run --rm --network none "$image" python -c 'import edzbot.production_runtime_v2'
 docker run --rm --network none --memory 1g --cpus 1 "$image" python -m unittest discover -s tests -p 'test_filename_policy_smoke.py' -v
-docker run --rm --network none --memory 1g --cpus 1 "$image" python -m unittest discover -s tests -p 'test_publisher_v4.py' -v
+docker run --rm --network none --memory 1g --cpus 1 "$image" python -m unittest discover -s tests -p 'test_publisher_v4*.py' -v
 if docker container inspect edz-v2-metadata >/dev/null 2>&1; then docker stop -t 30 edz-v2-metadata; fi
 if docker container inspect edz-v2-production >/dev/null 2>&1; then
     docker stop -t 60 edz-v2-production
@@ -52,6 +52,7 @@ try:
     with sqlite3.connect(f"file:{data/'state-v2.sqlite3'}?mode=ro",uri=True) as src,sqlite3.connect(p) as dst:
         src.backup(dst)
         assert dst.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+        assert dst.execute("PRAGMA foreign_key_check").fetchone() is None
     print("Backup:",p)
     scratch=data/"inventory-scratch"
     # Delete only obsolete inventory temporary EDZ downloads, not any database,

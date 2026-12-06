@@ -21,6 +21,7 @@ from .download_manager import DownloadManager
 from .processor_v2 import Processor
 from .publisher_v2 import Publisher, set_publish_enabled, _inventory_ready, publication_in_flight
 from .publisher_v4 import AckQueue, VerificationWorker
+from .rate_v4 import RatePolicy
 from .update_publisher import UpdatePublisher
 from .cleanup_v2 import Cleanup
 from .control_v2 import Control
@@ -113,7 +114,9 @@ async def run(db,data,owner):
         if int(os.environ["READER_USER_ID_1"])==int(os.environ["READER_USER_ID_2"]):
             raise StateError("Reader identities must differ")
         _,api_id,api_hash=configuration(1)
-        pacer=SendPacer(db,float(os.getenv('EDZ_SEND_INTERVAL_SECONDS','12')),destination=dest)
+        rate=RatePolicy(db,default=float(os.getenv('EDZ_SEND_INTERVAL_SECONDS','12')),minimum=float(os.getenv('EDZ_MIN_SEND_INTERVAL_SECONDS','12')))
+        pacer=SendPacer(db,rate.interval,destination=dest,policy=rate)
+        fast_path=os.getenv('EDZ_FAST_PATH','false').lower()=='true'
         queue=AckQueue(db,max_files=8,max_bytes=2*GIB)
         log(stage='publisher_v4',interval=pacer.interval,verify_max_files=queue.max_files,verify_max_bytes=queue.max_bytes)
         adapters=[]
@@ -138,7 +141,7 @@ async def run(db,data,owner):
                         raise
                     peer=await asyncio.wait_for(bot.get_input_entity(username),90)
                 if utils.get_peer_id(peer)!=dest: raise StateError("Publisher destination mismatch")
-                adapters.append((TelegramPublisherTransport(bot,peer,readers[1],dest,pacer),2*GIB))
+                adapters.append((TelegramPublisherTransport(bot,peer,readers[1],dest,pacer,fast_path=fast_path),2*GIB))
                 log(worker=f"publisher{slot}",state="connected",transport="mtproto")
             except ValueError as exc:
                 # A fresh MTProto session may lack the private channel entity.
@@ -242,9 +245,9 @@ async def run(db,data,owner):
                 raise StateError("Source not authorized")
             return chat,await readers[0].get_messages(chat,ids=link.message_id)
         control=Control(db,chat_id=control_chat,admins=admins,destination_id=dest,
-            resolver=resolver,check_source=check_source,notify_scan=scanner.notify,resume=supervisor.resume)
+            resolver=resolver,check_source=check_source,notify_scan=scanner.notify,resume=supervisor.resume,rate_policy=rate,performance=queue.stats)
         control_api=BotAPI(tokens[3])
-        dashboard=Dashboard(control,data,started_at=time.time(),send_interval=pacer.interval,structural_auto=structural)
+        dashboard=Dashboard(control,data,started_at=time.time(),send_interval=pacer.interval,structural_auto=structural,rate_policy=rate)
         control_ui=ControlUI(control,dashboard,control_api)
         log(stage="control",transport="bot_api",interface="control_center_v1")
         async def control_poll():
@@ -296,6 +299,11 @@ async def run(db,data,owner):
                     await asyncio.sleep(0)
                 elif name=='verifier' and result=='posted' and not cooldown(db):
                     await asyncio.sleep(0)
+                elif name=='verifier' and result is None and not cooldown(db):
+                    queue.wake.clear()
+                    if queue.due() is None:
+                        try: await asyncio.wait_for(queue.wake.wait(),1)
+                        except TimeoutError: pass
                 else:
                     await asyncio.sleep(max(idle,cooldown(db)) if name.startswith(('reader','publisher','verifier','reconciler')) else idle)
         local_lock=asyncio.Lock()
@@ -445,6 +453,8 @@ async def run(db,data,owner):
         async def volumes():
             if not cooldown(db) and not wanted("operator_paused"):
                 await plan_observed(db,managers[0],readers[0],seen)
+        async def rate_tick():
+            return rate.tick(queue)
         async def report():
             stale=supervisor.watchdog()
             if stale: log(worker="watchdog",stale=stale)
@@ -466,7 +476,8 @@ async def run(db,data,owner):
         tasks.append(asyncio.create_task(worker("processor",process,1)))
         for i,(p,u) in enumerate(zip(publishers,updates),1):
             tasks.append(asyncio.create_task(worker(f"publisher{i}",lambda p=p,u=u:send(p,u),1)))
-        tasks.extend([asyncio.create_task(worker("verifier",verify_pending,1)),
+        tasks.extend([asyncio.create_task(worker("rate",rate_tick,5)),
+            asyncio.create_task(worker("verifier",verify_pending,1)),
             asyncio.create_task(worker("reconciler",reconcile_pending,5)),
             asyncio.create_task(worker("cleanup",clean,10)),
             asyncio.create_task(worker("volumes",volumes,300)),

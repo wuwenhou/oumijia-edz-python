@@ -50,7 +50,7 @@ def short(s,n=100):
 def btn(label,data): return {"text":label,"callback_data":"edz:"+data}
 
 class Dashboard:
-    def __init__(self,control,data,*,started_at=None,send_interval=12,structural_auto=True,clock=time.time):
+    def __init__(self,control,data,*,started_at=None,send_interval=12,structural_auto=True,clock=time.time,rate_policy=None):
         self.control=control
         self.db=control.db.conn
         self.dest=control.dest
@@ -58,7 +58,12 @@ class Dashboard:
         self.clock=clock
         self.started_at=clock() if started_at is None else started_at
         self.send_interval=send_interval
+        self.rate_policy=rate_policy
         self.structural_auto=structural_auto
+
+    @property
+    def effective_interval(self):
+        return self.rate_policy.interval if self.rate_policy is not None else self.send_interval
 
     def one(self,sql,args=()):
         return self.db.execute(sql,args).fetchone()[0]
@@ -157,7 +162,7 @@ class Dashboard:
                     f"  Thành viên: {r[4]}/{r[3]}" if r[3] is not None else "  Đang lập kế hoạch"]
             lines += ["EDZ trực tiếp: tách theo Part. 7z: giữ nguyên EDZ thành viên; đủ bộ volume mới xử lý."]
         elif page in ("publish","bots"):
-            lines += [*self.publication(),f"Upload: {'Bật' if upload else 'Tắt'} | Khoảng gửi: {self.send_interval:g}s",self.flood()]
+            lines += [*self.publication(),f"Upload: {'Bật' if upload else 'Tắt'} | Khoảng gửi: {self.effective_interval:g}s",self.flood()]
             for r in self.db.execute("""SELECT a.slot,
                 (SELECT count(*) FROM publish_attempts p WHERE p.slot=a.slot AND p.stage='posted'),
                 (SELECT count(*) FROM publish_attempts p WHERE p.slot=a.slot AND p.stage IN ('preparing','sending')),
@@ -221,15 +226,16 @@ class Dashboard:
             lines += [f"Tạm dừng: {'Có' if paused else 'Không'} | Upload: {'Bật' if upload else 'Tắt'}",
                 "Chọn thao tác, sau đó xác nhận trong 2 phút. Tạm dừng không hủy công việc đang chạy."]
         elif page=="settings":
-            lines += [f"Khoảng gửi chung: {self.send_interval:g} giây","Đối soát: 5 phút/bot",
+            lines += [f"Khoảng gửi chung: {self.effective_interval:g} giây","Đối soát: 5 phút/bot",
                 "3 tải đồng thời / 1 xử lý / 4 publisher",f"Giới hạn nhóm hiện tại: {gib(MAX_GROUP)}",
                 "Chống trùng theo tên EDZ. Không tự ghi đè bản khác SHA.",
-                "Thông số vận hành chỉ đọc; sửa cấu hình cần triển khai riêng."]
+                self.rate_policy.status() if self.rate_policy else "Thông số vận hành chỉ đọc; sửa cấu hình cần triển khai riêng."]
         elif page=="help":
             lines += ["/start /menu /status: mở Dashboard","/addfile LINK hoặc gửi link t.me: nhập file",
                 "/addsource ID /disablesource ID: quản lý nguồn","/updatefile LINK PART: yêu cầu cập nhật EDZ trực tiếp",
                 "/confirmupdate ID SHA256: xác nhận đúng bản cập nhật","/pause /resume /pause_upload /resume_upload: điều khiển",
                 "/held /errors /queue /backup /backupstatus: kiểm tra",
+                "/speed /benchmark /limit: hiệu suất và tốc độ chung",
                 "Chỉ quản trị viên được phép thao tác; không có lệnh shell hoặc xóa từ xa."]
         return "\n".join(lines)[:3500]
 
