@@ -28,3 +28,24 @@ jobs:
       - run: python -m pytest -q tests/test_publisher_v2.py tests/test_state_v2.py tests/test_cleanup_supervisor_v2.py
       - run: python -m scripts.bench_publisher_v4 --count 400
       - run: bash -n scripts/start_production_v2.sh
+
+  full-project:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build isolated full test environment
+        run: |
+          docker build -t edz-full-audit -f - . <<'DOCKER'
+          FROM python:3.12-slim-bookworm
+          RUN apt-get update && apt-get install -y --no-install-recommends p7zip-full && rm -rf /var/lib/apt/lists/*
+          WORKDIR /app
+          COPY requirements.txt .
+          RUN pip install --no-cache-dir -r requirements.txt pytest
+          COPY . .
+          RUN useradd -u 10001 -m auditor && chown -R auditor:auditor /app
+          USER 10001:10001
+          DOCKER
+      - name: Full repository tests without network or credentials
+        run: docker run --rm --network none edz-full-audit python -m pytest -q -p no:cacheprovider
+      - name: Shell syntax audit
+        run: find scripts -name '*.sh' -print0 | xargs -0 -n1 bash -n

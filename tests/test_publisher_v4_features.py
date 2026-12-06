@@ -194,3 +194,37 @@ class Features(unittest.TestCase):
             rate.command(["reset"])
             self.assertEqual(queue.proof_delay(),300)
         finally: db.close()
+
+    def test_max_mode_requires_real_progress_and_preserves_deadlines(self):
+        from edzbot.publisher_v4 import AckQueue
+        from types import SimpleNamespace
+        db=StateV2(self.root/"state.sqlite")
+        try:
+            now=[10000.]
+            rate=RatePolicy(db,minimum=1.2,clock=lambda:now[0])
+            queue=AckQueue(db,clock=lambda:now[0])
+            rate.command(["max"])
+            self.assertEqual(rate.interval,12)
+            self.assertEqual(rate._get("v4_target"),1.2)
+            db.conn.execute("UPDATE runtime_control SET paused=0")
+            db.conn.execute("UPDATE publish_policy SET enabled=1")
+            now[0]+=601
+            self.assertIsNone(rate.tick(queue))
+            # Insert 20 synthetic successful transport receipts into the
+            # metric table with foreign keys temporarily off in this fixture.
+            db.conn.execute("PRAGMA foreign_keys=OFF")
+            for i in range(20):
+                db.conn.execute("INSERT INTO publisher_v4_confirmed VALUES(?,?,?,?)",(f"test{i}",1,10001,10002))
+            db.conn.execute("PRAGMA foreign_keys=ON")
+            rate._set("next_send",now[0]+50)
+            self.assertEqual(rate.tick(queue),"max_step")
+            self.assertAlmostEqual(rate.interval,9.6)
+            self.assertEqual(rate._get("next_send"),now[0]+50)
+            rate._set("flood_until",now[0]+60)
+            self.assertEqual(rate.tick(queue),"backoff")
+            self.assertGreaterEqual(rate._get("next_send"),now[0]+60)
+            now[0]+=61
+            self.assertIsNone(rate.tick(queue))
+            rate.command(["reset"])
+            self.assertEqual(rate._get("v8_max_mode"),0)
+        finally: db.close()

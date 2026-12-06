@@ -15,6 +15,9 @@ class RatePolicy:
             # A restart with stricter configuration must not retain a faster interval.
             for k in ("v4_interval","v4_target"):
                 self._set(k,self._bound(self._get(k)))
+            # Max mode is opt-in via authenticated /limit max, not restart.
+            self.db.conn.execute("INSERT OR IGNORE INTO scanner_control VALUES('v8_max_mode',0)")
+            self.db.conn.execute("INSERT OR IGNORE INTO scanner_control VALUES('v8_last_flood_at',0)")
             # Repair legacy RC4 runaway local interval once. Preserve both
             # next_send and flood_until, and any explicit slower target.
             if not self._get("v5_rate_initialized"):
@@ -33,21 +36,29 @@ class RatePolicy:
     @property
     def interval(self): return self._bound(self._get("v4_interval"))
     def status(self):
-        return f"Khoảng gửi chung: {self.interval:g}s; tối thiểu đã cấu hình: {self.minimum:g}s; AUTO={'ON' if self._get('v4_auto') else 'OFF'}; cooldown={max(0,int(self._get('flood_until')-self.clock()))}s; chờ thử xác minh={max(0,int(self._get('v5_proof_until')-self.clock()))}s"
+        return f"Khoảng gửi chung: {self.interval:g}s; tối thiểu đã cấu hình: {self.minimum:g}s; AUTO={'MAX' if self._get('v8_max_mode') else ('ON' if self._get('v4_auto') else 'OFF')}; target={self._bound(self._get('v4_target')):g}s; cooldown={max(0,int(self._get('flood_until')-self.clock()))}s; chờ thử xác minh={max(0,int(self._get('v5_proof_until')-self.clock()))}s"
     def command(self,args):
         if not args: return self.status()
-        if len(args)!=1: raise ValueError("Dùng /limit [số giây|auto|reset]")
+        if len(args)!=1: raise ValueError("Dùng /limit [số giây|auto|max|reset]")
         arg=args[0].lower()
         with self.db.tx():
-            if arg=="auto":
+            if arg=="max":
+                self._set("v8_max_mode",1)
+                self._set("v4_auto",1)
+                self._set("v4_target",self.minimum)
+                self._set("v4_clean_since",max(self.clock(),self._get("flood_until")))
+            elif arg=="auto":
+                self._set("v8_max_mode",0)
                 self._set("v4_auto",1)
                 self._set("v4_clean_since",self.clock())
             elif arg=="reset":
+                self._set("v8_max_mode",0)
                 self._set("v4_auto",0);self._set("v4_target",self.default);self._set("v4_interval",self.default)
             else:
                 value=float(arg)
                 if not math.isfinite(value) or not self.minimum<=value<=3600:
                     raise ValueError("Khoảng gửi nằm ngoài giới hạn đã cấu hình")
+                self._set("v8_max_mode",0)
                 self._set("v4_auto",0);self._set("v4_target",value);self._set("v4_interval",value)
             # Preserve any outstanding deadline; increasing interval also extends
             # the gate conservatively from now. Never clear flood_until.
@@ -62,14 +73,38 @@ class RatePolicy:
             flood=self._get("flood_until")
             if flood>self._get("v4_seen_flood"):
                 self._set("v4_seen_flood",flood)
+                self._set("v8_last_flood_at",max(now,flood))
                 self._set("v4_clean_since",max(now,flood))
                 proof=self._get("v5_proof_last_flood")>=flood
                 if not proof:
                     self._set("v4_interval",min(self._backoff_cap(),self._bound(max(self.interval*1.5,self.default))))
                 self._set("next_send",max(self._get("next_send"),flood))
                 return "proof_backoff" if proof else "backoff"
-            if (not self._get("v4_auto") or flood>now or self._get("v5_proof_until")>now
-                or now-self._get("v4_clean_since")<3600):
+            if (not self._get("v4_auto") or flood>now or self._get("v5_proof_until")>now):
+                return None
+            since=self._get("v4_clean_since")
+            if self._get("v8_max_mode"):
+                # A bounded, evidence-driven increase only after actual new
+                # sends are fully verified. No probing during any cooldown,
+                # backlog pressure, paused publication, or an idle channel.
+                if (now-since<600 or now-self._get("v8_last_flood_at")<3600
+                    or self.db.conn.execute("SELECT paused FROM runtime_control WHERE id=1").fetchone()[0]
+                    or not self.db.conn.execute("SELECT enabled FROM publish_policy WHERE id=1").fetchone()[0]):
+                    return None
+                n,b=queue._usage()
+                if n*4>=queue.max_files or b*4>=queue.max_bytes:
+                    return None
+                confirmed=self.db.conn.execute("""SELECT count(*) FROM publisher_v4_confirmed
+                    WHERE ack_at>=? AND verified_at>=?""",(since,since)).fetchone()[0]
+                if confirmed<20:
+                    return None
+                target=self._bound(self._get("v4_target"))
+                if self.interval>target:
+                    self._set("v4_interval",max(target,self.interval*0.8))
+                    self._set("v4_clean_since",now)
+                    return "max_step"
+                return None
+            if now-since<3600:
                 return None
             n,b=queue._usage()
             if n>=queue.max_files or b>=queue.max_bytes: return None
