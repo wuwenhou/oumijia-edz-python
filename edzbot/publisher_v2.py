@@ -170,7 +170,7 @@ class Publisher:
                 return None
             if self.db.conn.execute("SELECT 1 FROM update_requests WHERE slot=? AND state IN ('preparing','sending')",(self.slot,)).fetchone():
                 return None
-            row=self.db.conn.execute("""SELECT o.* FROM outputs o JOIN output_validation v ON v.output_id=o.id
+            query="""SELECT o.* FROM outputs o JOIN output_validation v ON v.output_id=o.id
                 JOIN source_files f ON f.chat_id=o.chat_id AND f.message_id=o.message_id
                 WHERE v.sha256=o.sha256 AND (v.generated=0 OR v.approval IS NOT NULL OR ?=1)
                 AND ((?=1 AND o.part_key LIKE '@edz-file:%') OR
@@ -185,7 +185,13 @@ class Publisher:
                     AND NOT EXISTS(SELECT 1 FROM update_requests u JOIN outputs x ON x.id=u.output_id
                       WHERE u.state<>'posted' AND edz_name_key(x.part_key,x.path)=edz_name_key(o.part_key,o.path))
                 ))
-                ORDER BY o.id LIMIT 1""",(int(self.structural_auto),int(raw_ready),int(part_ready),int(self.preserve_archive),
+                ORDER BY o.id LIMIT 1"""
+            if self.ack_queue is not None:
+                query=query.replace("FROM outputs o JOIN output_validation","FROM outputs o JOIN publisher_v4_names n ON n.output_id=o.id JOIN output_validation")
+                query=query.replace("publish p JOIN outputs x ON x.id=p.output_id","publish p JOIN publisher_v4_names x ON x.output_id=p.output_id")
+                query=query.replace("update_requests u JOIN outputs x ON x.id=u.output_id","update_requests u JOIN publisher_v4_names x ON x.output_id=u.output_id")
+                query=query.replace("edz_name_key(o.part_key,o.path)","n.name_key").replace("edz_name_key(x.part_key,x.path)","x.name_key")
+            row=self.db.conn.execute(query,(int(self.structural_auto),int(raw_ready),int(part_ready),int(self.preserve_archive),
                     int(self.filename_only),self.dest,int(self.filename_only),self.dest,self.dest)).fetchone()
             if row is None:
                 return None

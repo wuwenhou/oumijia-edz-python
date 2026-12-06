@@ -24,7 +24,22 @@ class AckQueue:
                 ack_at REAL, next_verify_at REAL NOT NULL DEFAULT 0,
                 failures INTEGER NOT NULL DEFAULT 0 CHECK(failures>=0))""")
             db.conn.execute("CREATE INDEX IF NOT EXISTS publisher_v4_due ON publisher_v4_queue(next_verify_at,ack_at)")
-            db.conn.execute("CREATE INDEX IF NOT EXISTS publisher_v4_name ON outputs(edz_name_key(part_key,path))")
+            # Ordinary indexed materialization, not an expression index: plain
+            # SQLite backup/integrity_check does not register our Python UDF.
+            db.conn.execute("DROP INDEX IF EXISTS publisher_v4_name")
+            db.conn.execute("""CREATE TABLE IF NOT EXISTS publisher_v4_names(
+                output_id INTEGER PRIMARY KEY REFERENCES outputs(id) ON DELETE CASCADE,
+                name_key TEXT NOT NULL)""")
+            db.conn.execute("CREATE INDEX IF NOT EXISTS publisher_v4_name_lookup ON publisher_v4_names(name_key,output_id)")
+            db.conn.execute("""CREATE TRIGGER IF NOT EXISTS publisher_v4_names_insert AFTER INSERT ON outputs
+                BEGIN INSERT INTO publisher_v4_names VALUES(NEW.id,edz_name_key(NEW.part_key,NEW.path)); END""")
+            db.conn.execute("""CREATE TRIGGER IF NOT EXISTS publisher_v4_names_update AFTER UPDATE OF part_key,path ON outputs
+                BEGIN UPDATE publisher_v4_names SET name_key=edz_name_key(NEW.part_key,NEW.path) WHERE output_id=NEW.id; END""")
+            db.conn.execute("""INSERT OR IGNORE INTO publisher_v4_names(output_id,name_key)
+                SELECT id,edz_name_key(part_key,path) FROM outputs""")
+            if db.conn.execute("""SELECT 1 FROM outputs o LEFT JOIN publisher_v4_names n ON n.output_id=o.id
+                WHERE n.name_key IS NULL OR n.name_key<>edz_name_key(o.part_key,o.path) LIMIT 1""").fetchone():
+                raise StateError("V4 filename index inconsistent")
             db.conn.execute("CREATE INDEX IF NOT EXISTS publisher_v4_publish_output ON publish(output_id)")
             db.conn.execute("CREATE INDEX IF NOT EXISTS publisher_v4_update_output ON update_requests(output_id)")
             db.conn.execute("""CREATE TABLE IF NOT EXISTS publisher_v4_confirmed(

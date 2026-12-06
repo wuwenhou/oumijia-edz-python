@@ -96,6 +96,30 @@ class Features(unittest.TestCase):
             db.conn.execute("UPDATE source_files SET kind='7z'")
             self.assertIsNone(source_media(db,row,self.path,1))
         finally: db.close()
+    def test_plain_sqlite_backup_and_v2_rollback(self):
+        import sqlite3
+        from edzbot.publisher_v4 import AckQueue
+        from edzbot.filename_inventory_v2 import publication_name_key
+        path=self.root/"state.sqlite"
+        db=StateV2(path)
+        db.add_source(-101)
+        db.scan_batch(-101,[(1,"A.edz","edz",1)],1)
+        db._part("A")
+        db.conn.execute("INSERT INTO outputs(part_key,chat_id,message_id,path,sha256) VALUES('A',-101,1,?,?)",(str(self.path),self.sha))
+        AckQueue(db)
+        db.close()
+        with sqlite3.connect(path) as raw,sqlite3.connect(self.root/"backup.sqlite") as backup:
+            raw.backup(backup)
+            self.assertEqual(backup.execute("PRAGMA integrity_check").fetchone()[0],"ok")
+            self.assertIsNone(backup.execute("PRAGMA foreign_key_check").fetchone())
+            self.assertEqual(backup.execute("PRAGMA user_version").fetchone()[0],16)
+        # V2's registered UDF and normal writes work with V4's additive index.
+        db=StateV2(path)
+        try:
+            db._part("B")
+            db.conn.execute("UPDATE outputs SET part_key='B'")
+            self.assertEqual(db.conn.execute("SELECT name_key FROM publisher_v4_names").fetchone()[0],publication_name_key("B",self.path))
+        finally: db.close()
     def test_rate_restart_and_cooldown(self):
         db=StateV2(self.root/"state.sqlite")
         try:
