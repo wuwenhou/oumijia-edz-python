@@ -46,7 +46,7 @@ class NoSendRetry(StateError):
 def record_no_send_retry(db, exc, clock=time.time):
     # Called in the same transaction as releasing the unsent claim.
     seconds=getattr(exc.cause,"seconds",None)
-    if type(exc.cause).__name__ in ("FloodWaitError","FloodWait","FloodPremiumWaitError") and isinstance(seconds,(int,float)):
+    if type(exc.cause).__name__ in ("FloodWaitError","FloodWait","FloodPremiumWaitError","SlowModeWaitError","SlowModeWait") and isinstance(seconds,(int,float)):
         db.conn.execute("""INSERT INTO scanner_control VALUES('flood_until',?)
             ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)""",(clock()+max(1,seconds),))
 
@@ -133,7 +133,7 @@ def set_publish_enabled(db: StateV2, dest: int, enabled: bool):
 class Publisher:
     def __init__(self, db: StateV2, adapter, *, slot: int, account_id: int,
                  destination_id: int, roots, max_upload_bytes: int,
-                 manifest_reader=verified_manifest_keys, clock=time.time, timeout=3600, structural_auto=False, preserve_archive=False, filename_only=False):
+                 manifest_reader=verified_manifest_keys, clock=time.time, timeout=3600, structural_auto=False, preserve_archive=False, filename_only=False, ack_queue=None):
         if max_upload_bytes<=0 or timeout<=0:
             raise ValueError("Explicit positive upload size limit and timeout required")
         self.db,self.adapter=db,adapter
@@ -145,6 +145,7 @@ class Publisher:
         self.structural_auto=bool(structural_auto)
         self.preserve_archive=bool(preserve_archive)
         self.filename_only=bool(filename_only)
+        self.ack_queue=ack_queue
         bind_publisher(db,slot,account_id)
 
     def _ready(self, *, original=False):
@@ -158,6 +159,8 @@ class Publisher:
 
     def claim(self):
         with self.db.tx():
+            if self.ack_queue is not None and not self.ack_queue.can_claim():
+                return None
             part_ready=self._ready()
             raw_ready=self.preserve_archive and self._ready(original=True)
             if not (part_ready or raw_ready) or self._cooldown():
@@ -227,7 +230,7 @@ class Publisher:
                 reason+=": "+str(exc)[:160]
             self.db.conn.execute("UPDATE publish_attempts SET stage=?,reason=? WHERE token=?",(stage,reason,token))
             seconds=getattr(exc,"seconds",None)
-            if type(exc).__name__ in ("FloodWaitError","FloodWait","FloodPremiumWaitError") and isinstance(seconds,(int,float)):
+            if type(exc).__name__ in ("FloodWaitError","FloodWait","FloodPremiumWaitError","SlowModeWaitError","SlowModeWait") and isinstance(seconds,(int,float)):
                 self.db.conn.execute("""INSERT INTO scanner_control VALUES('flood_until',?)
                     ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)""",(self.clock()+max(1,seconds),))
 
@@ -245,6 +248,8 @@ class Publisher:
             commit_upload_receipt(self.db,self.dest,row,receipt,token,filename_only=self.filename_only)
             self.db.conn.execute("UPDATE publish SET state='posted',updated_at=? WHERE token=?",(self.clock(),token))
             self.db.conn.execute("UPDATE publish_attempts SET stage='posted',reason=NULL WHERE token=?",(token,))
+            if self.ack_queue is not None:
+                self.ack_queue.finish(token)
 
     async def execute(self, claim):
         token=claim["token"]
@@ -264,6 +269,10 @@ class Publisher:
                     self.db.conn.execute("DELETE FROM publish_attempts WHERE token=?",(token,))
                     self.db.conn.execute("DELETE FROM publish WHERE token=?",(token,))
                     return "paused"
+                if self.ack_queue is not None and not self.ack_queue.reserve(token,size):
+                    self.db.conn.execute("DELETE FROM publish_attempts WHERE token=?",(token,))
+                    self.db.conn.execute("DELETE FROM publish WHERE token=?",(token,))
+                    return "backpressure"
                 self.db.conn.execute("UPDATE publish_attempts SET stage='sending' WHERE token=?",(token,))
             sending=True
             sender=self.adapter.send_original if is_file_key(row["part_key"]) else self.adapter.send
@@ -274,6 +283,12 @@ class Publisher:
                 if self._get(token)["stage"]!="sending":
                     raise StateError("Send claim changed")
                 self.db.conn.execute("UPDATE publish_attempts SET candidate_message_id=? WHERE token=?",(mid,token))
+                if self.ack_queue is not None:
+                    # V2-compatible conservative unconfirmed state. The explicit
+                    # durable queue distinguishes ACK_PENDING_VERIFY from unknown sends.
+                    self.ack_queue.ack(token,self.clock())
+            if self.ack_queue is not None:
+                return "awaiting_verification"
             receipt=await asyncio.wait_for(self.adapter.verify(self.dest,mid),self.timeout)
             self._confirm(token,receipt,size)
             return "posted"

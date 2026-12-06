@@ -134,7 +134,7 @@ def chats():
 
 def record_flood(db,exc):
     seconds=getattr(exc,"seconds",None)
-    if type(exc).__name__ in ("FloodWaitError","FloodWait","FloodPremiumWaitError") and isinstance(seconds,(int,float)):
+    if type(exc).__name__ in ("FloodWaitError","FloodWait","FloodPremiumWaitError","SlowModeWaitError","SlowModeWait") and isinstance(seconds,(int,float)):
         with db.tx():
             db.conn.execute("""INSERT INTO scanner_control VALUES('flood_until',?)
                 ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)""",(time.time()+max(1,seconds),))

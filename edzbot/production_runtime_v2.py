@@ -20,6 +20,7 @@ from .telegram_read_v2 import ReadTransport
 from .download_manager import DownloadManager
 from .processor_v2 import Processor
 from .publisher_v2 import Publisher, set_publish_enabled, _inventory_ready, publication_in_flight
+from .publisher_v4 import AckQueue, VerificationWorker
 from .update_publisher import UpdatePublisher
 from .cleanup_v2 import Cleanup
 from .control_v2 import Control
@@ -112,7 +113,9 @@ async def run(db,data,owner):
         if int(os.environ["READER_USER_ID_1"])==int(os.environ["READER_USER_ID_2"]):
             raise StateError("Reader identities must differ")
         _,api_id,api_hash=configuration(1)
-        pacer=SendPacer(db,12)
+        pacer=SendPacer(db,float(os.getenv('EDZ_SEND_INTERVAL_SECONDS','12')),destination=dest)
+        queue=AckQueue(db,max_files=8,max_bytes=2*GIB)
+        log(stage='publisher_v4',interval=pacer.interval,verify_max_files=queue.max_files,verify_max_bytes=queue.max_bytes)
         adapters=[]
         for slot,token in enumerate(tokens,1):
             log(stage="publisher_connect",slot=slot)
@@ -152,8 +155,9 @@ async def run(db,data,owner):
         publishers=[Publisher(db,adapter,
             slot=i,account_id=ids[i-1],destination_id=dest,roots=(incoming,work),
             max_upload_bytes=min(cap,int(float(os.getenv("MAX_UPLOAD_GB","2"))*GIB)),
-            structural_auto=structural,preserve_archive=True,filename_only=True) for i,(adapter,cap) in enumerate(adapters,1)]
+            structural_auto=structural,preserve_archive=True,filename_only=True,ack_queue=queue) for i,(adapter,cap) in enumerate(adapters,1)]
         updates=[UpdatePublisher(p) for p in publishers]
+        verifier=VerificationWorker(queue,publishers)
         supervisor=Supervisor(db,owner)
         cleanup=Cleanup(db,incoming,work,dest,enabled=True,caption_duplicates=caption_duplicates,filename_only=True)
         with db.tx():
@@ -266,6 +270,7 @@ async def run(db,data,owner):
         async def worker(name,operation,idle):
             supervisor.expect(name,86400)
             while True:
+                result=None
                 try:
                     supervisor.heartbeat(name)
                     result=await operation()
@@ -286,7 +291,13 @@ async def run(db,data,owner):
                     except sqlite3.Error as write_error:
                         log(worker=name,error="FLOOD_STATE_WRITE_FAILED",sqlite_error=getattr(write_error,"sqlite_errorname","UNKNOWN"))
                     await asyncio.sleep(15)
-                await asyncio.sleep(max(idle,cooldown(db)) if name.startswith(("reader","publisher")) else idle)
+                if name.startswith('publisher') and result=='awaiting_verification' and not cooldown(db):
+                    # Yield fairly but do not impose another three-second delay after ACK.
+                    await asyncio.sleep(0)
+                elif name=='verifier' and result=='posted' and not cooldown(db):
+                    await asyncio.sleep(0)
+                else:
+                    await asyncio.sleep(max(idle,cooldown(db)) if name.startswith(('reader','publisher','verifier','reconciler')) else idle)
         local_lock=asyncio.Lock()
         async def process():
             if not name_ready(db,dest):
@@ -390,24 +401,37 @@ async def run(db,data,owner):
             with db.tx():
                 db.conn.execute("UPDATE caption_fill_queue SET state=?,reason=? WHERE destination_id=? AND message_id=?",(state,reason,dest,mid))
             return {"message_id":mid,"state":state,"reason":reason}
-        # Each slot gets one reconciliation opportunity every five minutes,
-        # staggered across the four publishers. Never repeatedly search per send.
+        # Read-only verification/reconciliation no longer occupies send slots.
+        # Serialize the two ordinary remote proof workers; manual updates retain
+        # their original conservative synchronous path.
         next_reconcile={slot:time.monotonic()+(slot-1)*75 for slot in range(1,5)}
-        reconcile_lock=asyncio.Lock()
-        async def send(p,u):
-            if inventory_busy or not name_ready(db,dest) or cooldown(db):
+        verify_lock=asyncio.Lock()
+        async def verify_pending():
+            if cooldown(db):
                 return None
-            if time.monotonic()>=next_reconcile[p.slot] and not reconcile_lock.locked():
+            async with verify_lock:
+                return await verifier.run_once()
+        async def reconcile_pending():
+            if cooldown(db):
+                return None
+            for p,u in zip(publishers,updates):
+                if time.monotonic()<next_reconcile[p.slot]:
+                    continue
                 next_reconcile[p.slot]=time.monotonic()+300
-                async with reconcile_lock:
+                async with verify_lock:
+                    if cooldown(db):
+                        return None
                     row=db.conn.execute("""SELECT a.token FROM publish_attempts a JOIN publish p USING(token)
-                        WHERE a.slot=? AND a.stage='ambiguous' ORDER BY p.updated_at,a.token LIMIT 1""",(p.slot,)).fetchone()
-                    if row and not cooldown(db):
+                        WHERE a.slot=? AND a.stage='ambiguous'
+                        AND NOT EXISTS(SELECT 1 FROM publisher_v4_queue q WHERE q.token=a.token AND q.ack_at IS NOT NULL)
+                        ORDER BY p.updated_at,a.token LIMIT 1""",(p.slot,)).fetchone()
+                    if row:
                         outcome=await p.reconcile(row[0])
                         log(worker="reconcile",slot=p.slot,result=outcome)
                     row=db.conn.execute("SELECT token FROM update_requests WHERE slot=? AND state='ambiguous' ORDER BY token LIMIT 1",(p.slot,)).fetchone()
                     if row and not cooldown(db):
                         await u.reconcile(row[0])
+        async def send(p,u):
             if inventory_busy or not name_ready(db,dest) or cooldown(db):
                 return None
             outcome=await u.run_once()
@@ -425,7 +449,7 @@ async def run(db,data,owner):
             stale=supervisor.watchdog()
             if stale: log(worker="watchdog",stale=stale)
             status=stat(db,dest)
-            log(worker="status",**status)
+            log(worker="status",**status,**queue.stats())
             log(worker="caption_fill_status",counts={r[0]:r[1] for r in db.conn.execute("SELECT state,count(*) FROM caption_fill_queue GROUP BY state")})
             if not cooldown(db):
                 await control_ui.show("home")
@@ -441,8 +465,10 @@ async def run(db,data,owner):
             tasks.append(asyncio.create_task(worker(f"reader{i}",lambda m=m:download(m),2)))
         tasks.append(asyncio.create_task(worker("processor",process,1)))
         for i,(p,u) in enumerate(zip(publishers,updates),1):
-            tasks.append(asyncio.create_task(worker(f"publisher{i}",lambda p=p,u=u:send(p,u),3)))
-        tasks.extend([asyncio.create_task(worker("cleanup",clean,10)),
+            tasks.append(asyncio.create_task(worker(f"publisher{i}",lambda p=p,u=u:send(p,u),1)))
+        tasks.extend([asyncio.create_task(worker("verifier",verify_pending,1)),
+            asyncio.create_task(worker("reconciler",reconcile_pending,5)),
+            asyncio.create_task(worker("cleanup",clean,10)),
             asyncio.create_task(worker("volumes",volumes,300)),
             asyncio.create_task(worker("status",report,900)),
             asyncio.create_task(worker("backup",backup,3600)),

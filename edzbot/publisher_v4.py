@@ -1,0 +1,97 @@
+"""Durable, bounded ACK handoff using schema-16-compatible additive storage.
+
+An ACKed send is intentionally unconfirmed in V2's publish tables, so an old
+runtime can safely reconcile it after rollback. The explicit queue records the
+difference between an ACK and an unknown send. No remote retry or deletion.
+All reserve/ack/finish methods are invoked inside the caller's transaction.
+"""
+from __future__ import annotations
+import time
+from .state_v2 import StateError
+
+class AckQueue:
+    def __init__(self,db,*,max_files=8,max_bytes=2*1024**3,clock=time.time):
+        if max_files<1 or max_bytes<1:
+            raise ValueError("Positive queue capacity required")
+        self.db,self.max_files,self.max_bytes,self.clock=db,max_files,max_bytes,clock
+        with db.tx():
+            db.conn.execute("""CREATE TABLE IF NOT EXISTS publisher_v4_queue(
+                token TEXT PRIMARY KEY REFERENCES publish_attempts(token) ON DELETE CASCADE,
+                size_bytes INTEGER NOT NULL CHECK(size_bytes>0),
+                ack_at REAL, next_verify_at REAL NOT NULL DEFAULT 0,
+                failures INTEGER NOT NULL DEFAULT 0 CHECK(failures>=0))""")
+            db.conn.execute("CREATE INDEX IF NOT EXISTS publisher_v4_due ON publisher_v4_queue(next_verify_at,ack_at)")
+            # A rollback to V2 may have confirmed an outstanding token.
+            db.conn.execute("DELETE FROM publisher_v4_queue WHERE token IN (SELECT token FROM publish_attempts WHERE stage='posted')")
+
+    def _usage(self):
+        row=self.db.conn.execute("SELECT count(*),COALESCE(sum(size_bytes),0) FROM publisher_v4_queue").fetchone()
+        return int(row[0]),int(row[1])
+
+    def can_claim(self):
+        n,b=self._usage()
+        active=self.db.conn.execute("""SELECT count(*) FROM publish_attempts a
+            WHERE a.stage IN ('preparing','sending') AND NOT EXISTS(
+            SELECT 1 FROM publisher_v4_queue q WHERE q.token=a.token)""").fetchone()[0]
+        return n+active<self.max_files and b<self.max_bytes
+
+    def reserve(self,token,size):
+        if not self.db.conn.in_transaction or size<=0:
+            raise StateError("Reservation requires transaction and positive size")
+        n,b=self._usage()
+        # An oversized permitted file runs only in an otherwise empty queue.
+        if n>=self.max_files or (n and b+size>self.max_bytes):
+            return False
+        self.db.conn.execute("INSERT INTO publisher_v4_queue(token,size_bytes) VALUES(?,?)",(token,size))
+        return True
+
+    def ack(self,token,now):
+        if not self.db.conn.in_transaction:
+            raise StateError("ACK requires transaction")
+        if self.db.conn.execute("""UPDATE publisher_v4_queue SET ack_at=?,next_verify_at=?
+            WHERE token=? AND ack_at IS NULL""",(now,now,token)).rowcount!=1:
+            raise StateError("Missing or repeated ACK reservation")
+        if self.db.conn.execute("""UPDATE publish_attempts SET stage='ambiguous',reason='ACK_PENDING_VERIFY'
+            WHERE token=? AND stage='sending' AND candidate_message_id>0""",(token,)).rowcount!=1:
+            raise StateError("ACK without durable positive candidate")
+        if self.db.conn.execute("UPDATE publish SET state='ambiguous',updated_at=? WHERE token=? AND state='claimed'",(now,token)).rowcount!=1:
+            raise StateError("Missing publish claim")
+
+    def finish(self,token):
+        if not self.db.conn.in_transaction:
+            raise StateError("Confirmation requires transaction")
+        self.db.conn.execute("DELETE FROM publisher_v4_queue WHERE token=?",(token,))
+
+    def due(self):
+        return self.db.conn.execute("""SELECT q.token,a.slot,q.failures FROM publisher_v4_queue q
+            JOIN publish_attempts a USING(token) WHERE q.ack_at IS NOT NULL
+            AND q.next_verify_at<=? AND a.stage='ambiguous' AND a.candidate_message_id IS NOT NULL
+            ORDER BY q.next_verify_at,q.ack_at,q.token LIMIT 1""",(self.clock(),)).fetchone()
+
+    def defer(self,token,failures):
+        with self.db.tx():
+            self.db.conn.execute("""UPDATE publisher_v4_queue SET failures=failures+1,next_verify_at=?
+                WHERE token=?""",(self.clock()+min(3600,60*2**min(failures,6)),token))
+
+    def stats(self):
+        n,b=self._usage()
+        pending=self.db.conn.execute("SELECT count(*) FROM publisher_v4_queue WHERE ack_at IS NOT NULL").fetchone()[0]
+        return {"v4_reserved":n,"v4_reserved_bytes":b,"v4_ack_pending":pending}
+
+class VerificationWorker:
+    """One worker under the exclusive runtime owner; reuses V2 positive proof."""
+    def __init__(self,queue,publishers):
+        self.queue=queue
+        self.by_slot={p.slot:p for p in publishers}
+
+    async def run_once(self):
+        row=self.queue.due()
+        if row is None:
+            return None
+        p=self.by_slot[row["slot"]]
+        if p._cooldown():
+            return None
+        result=await p.reconcile(row["token"])
+        if result!="posted":
+            self.queue.defer(row["token"],row["failures"])
+        return result

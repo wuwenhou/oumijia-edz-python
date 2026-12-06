@@ -1,0 +1,22 @@
+name: Publisher V4 offline gate
+on:
+  push:
+    branches: [feature/publisher-v4-pipeline-20261206]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt pytest
+      - run: python -m compileall -q edzbot
+      - run: python -c 'import edzbot.production_runtime_v2'
+      - run: python -m unittest discover -s tests -p 'test_publisher_v4.py' -v
+      - run: python -m unittest discover -s tests -p 'test_filename_policy_smoke.py' -v
+      - run: python -m pytest -q tests/test_publisher_v2.py tests/test_state_v2.py tests/test_cleanup_supervisor_v2.py
+      - run: bash -n scripts/start_production_v2.sh

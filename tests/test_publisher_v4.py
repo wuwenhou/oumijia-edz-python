@@ -1,0 +1,144 @@
+import asyncio
+import hashlib
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from edzbot.publisher_v2 import Publisher, RemoteReceipt, NoSendRetry, publication_in_flight, set_publish_enabled
+from edzbot.publisher_v4 import AckQueue, VerificationWorker
+from edzbot.state_v2 import StateV2
+from edzbot.filename_inventory_v2 import record_name
+from edzbot.telegram_publish_transport_v2 import SendPacer
+
+DEST=-2001
+class Fake:
+    def __init__(self):
+        self.sent={}
+        self.calls=0
+        self.fail=False
+        self.bad=False
+        self.unsent=False
+    async def send(self,dest,path,token):
+        if self.unsent:
+            class FloodWaitError(Exception):
+                seconds=60
+            raise NoSendRetry(FloodWaitError())
+        self.calls+=1
+        mid=100+self.calls
+        b=path.read_bytes()
+        key=b.decode()
+        self.sent[mid]=RemoteReceipt(dest,mid,key,hashlib.sha256(b).hexdigest(),len(b),key+".edz",token)
+        if self.fail:
+            raise ConnectionError("lost ACK")
+        return mid
+    async def verify(self,dest,mid):
+        x=self.sent[mid]
+        if self.bad:
+            return RemoteReceipt(dest,mid,x.part_key,"0"*64,x.size_bytes,x.filename,x.request_token)
+        return x
+    async def find(self,dest,token):
+        return next((mid for mid,r in self.sent.items() if r.request_token==token),None)
+
+class V4(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.root=Path(self.tmp.name)
+        self.db=StateV2(self.root/"db.sqlite")
+        self.db.bind_destination(DEST)
+        self.db.add_source(-101)
+        self.db.conn.execute("INSERT INTO filename_inventory VALUES(?,0,1)",(DEST,))
+        self.remote=Fake()
+        self.now=[1000.0]
+        self.q=AckQueue(self.db,max_files=2,max_bytes=20,clock=lambda:self.now[0])
+        self.pubs=[Publisher(self.db,self.remote,slot=i,account_id=100+i,destination_id=DEST,
+                   roots=[self.root],max_upload_bytes=100,manifest_reader=lambda p:(p.read_text(),),
+                   filename_only=True,ack_queue=self.q,clock=lambda:self.now[0]) for i in range(1,5)]
+        self.db.conn.execute("UPDATE runtime_control SET paused=0")
+        set_publish_enabled(self.db,DEST,True)
+        self.v=VerificationWorker(self.q,self.pubs)
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+    def add(self,mid,key):
+        path=self.root/f"{mid}.edz"
+        path.write_text(key)
+        sha=hashlib.sha256(path.read_bytes()).hexdigest()
+        self.db.scan_batch(-101,[(mid,path.name,"edz",path.stat().st_size)],mid)
+        self.db._part(key)
+        self.db.conn.execute("INSERT INTO outputs(part_key,chat_id,message_id,path,sha256) VALUES(?,?,?,?,?)",(key,-101,mid,str(path),sha))
+        oid=self.db.conn.execute("SELECT id FROM outputs WHERE message_id=?",(mid,)).fetchone()[0]
+        self.db.conn.execute("INSERT INTO output_validation(output_id,sha256,generated) VALUES(?,?,0)",(oid,sha))
+    def run_async(self,coro):
+        return asyncio.run(coro)
+    def test_ack_handoff_slot_released_bound_and_proof(self):
+        for i,key in enumerate(("A","B","C"),1): self.add(i,key)
+        self.assertEqual(self.run_async(self.pubs[0].run_once()),"awaiting_verification")
+        self.assertFalse(publication_in_flight(self.db))
+        self.assertEqual(self.db.conn.execute("SELECT count(*) FROM upload_proofs").fetchone()[0],0)
+        self.assertEqual(self.run_async(self.pubs[0].run_once()),"awaiting_verification")
+        self.assertIsNone(self.pubs[1].claim())
+        self.assertEqual(self.q.stats()["v4_ack_pending"],2)
+        self.assertEqual(self.run_async(self.v.run_once()),"posted")
+        self.assertEqual(self.db.conn.execute("SELECT count(*) FROM upload_proofs").fetchone()[0],1)
+        self.assertEqual(self.run_async(self.pubs[1].run_once()),"awaiting_verification")
+        self.assertEqual(self.remote.calls,3)
+        self.assertIsNone(self.db.conn.execute("PRAGMA foreign_key_check").fetchone())
+    def test_restart_and_inventory_observation_no_duplicate(self):
+        self.add(1,"A")
+        self.add(2,"a")
+        self.assertEqual(self.run_async(self.pubs[0].run_once()),"awaiting_verification")
+        self.db.recover_exclusive()
+        record_name(self.db,DEST,101,"A.edz")
+        self.assertIsNone(self.pubs[1].claim())
+        self.assertEqual(self.run_async(self.v.run_once()),"posted")
+        self.assertEqual(self.remote.calls,1)
+        self.assertEqual(self.q.stats()["v4_reserved"],0)
+    def test_bad_proof_keeps_file_and_backoff(self):
+        self.add(1,"A")
+        self.run_async(self.pubs[0].run_once())
+        self.remote.bad=True
+        self.assertEqual(self.run_async(self.v.run_once()),"ambiguous")
+        self.assertEqual(self.q.stats()["v4_reserved"],1)
+        self.assertEqual(self.db.conn.execute("SELECT count(*) FROM upload_proofs").fetchone()[0],0)
+        self.assertIsNone(self.run_async(self.v.run_once()))
+        self.now[0]+=61
+        self.remote.bad=False
+        self.assertEqual(self.run_async(self.v.run_once()),"posted")
+        self.assertEqual(self.remote.calls,1)
+    def test_lost_ack_reconcile_without_resend(self):
+        self.add(1,"A")
+        self.remote.fail=True
+        self.assertEqual(self.run_async(self.pubs[0].run_once()),"ambiguous")
+        self.assertEqual(self.q.stats()["v4_reserved"],1)
+        self.assertIsNone(self.q.due())
+        token=self.db.conn.execute("SELECT token FROM publish").fetchone()[0]
+        self.assertEqual(self.run_async(self.pubs[0].reconcile(token)),"posted")
+        self.assertEqual(self.q.stats()["v4_reserved"],0)
+        self.assertEqual(self.remote.calls,1)
+    def test_proven_unsent_releases_reservation(self):
+        self.add(1,"A")
+        self.remote.unsent=True
+        self.assertEqual(self.run_async(self.pubs[0].run_once()),"deferred_before_send")
+        self.assertEqual(self.q.stats()["v4_reserved"],0)
+        self.assertIsNone(self.pubs[1].claim())
+    def test_byte_capacity(self):
+        self.add(1,"A"*15)
+        self.add(2,"B"*15)
+        self.assertEqual(self.run_async(self.pubs[0].run_once()),"awaiting_verification")
+        self.assertEqual(self.run_async(self.pubs[1].run_once()),"backpressure")
+        self.assertEqual(self.remote.calls,1)
+        self.assertEqual(self.run_async(self.v.run_once()),"posted")
+        self.assertEqual(self.run_async(self.pubs[1].run_once()),"awaiting_verification")
+    def test_shared_gate_respects_pause_and_deadline(self):
+        from edzbot.source_scanner import ScanCooldown
+        pacer=SendPacer(self.db,12,destination=DEST)
+        self.db.conn.execute("UPDATE runtime_control SET paused=1")
+        with self.assertRaises(ScanCooldown):
+            self.run_async(pacer.wait())
+        self.db.conn.execute("UPDATE runtime_control SET paused=0")
+        self.db.conn.execute("INSERT INTO scanner_control VALUES('flood_until',?)",(time.time()+60,))
+        with self.assertRaises(ScanCooldown):
+            self.run_async(pacer.wait())
+        with self.assertRaises(ValueError):
+            SendPacer(self.db,0)

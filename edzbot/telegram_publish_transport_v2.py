@@ -22,14 +22,27 @@ def field(text,name):
     return values[0].strip()
 
 class SendPacer:
-    def __init__(self,db,interval=6):
+    def __init__(self,db,interval=12,*,destination=None):
+        import math
         self.db,self.interval=db,float(interval)
+        if not math.isfinite(self.interval) or not 1.2<=self.interval<=3600:
+            raise ValueError("Shared send interval must be 1.2..3600 seconds")
+        self.destination=destination
         self.lock=asyncio.Lock()
-    def check(self):
+    def check_cooldown(self):
         row=self.db.conn.execute("SELECT value FROM scanner_control WHERE key='flood_until'").fetchone()
         if row and row[0]>time.time():
             from .source_scanner import ScanCooldown
             raise ScanCooldown("Shared Telegram cooldown")
+    def check(self):
+        self.check_cooldown()
+        if self.destination is not None:
+            from .filename_inventory_v2 import name_ready
+            from .source_scanner import ScanCooldown
+            if (self.db.conn.execute("SELECT paused FROM runtime_control WHERE id=1").fetchone()[0]
+                or not self.db.conn.execute("SELECT enabled FROM publish_policy WHERE id=1").fetchone()[0]
+                or not name_ready(self.db,self.destination)):
+                raise ScanCooldown("Publication admission closed")
     async def wait(self):
         async with self.lock:
             self.check()
@@ -53,7 +66,7 @@ class TelegramPublisherTransport:
             await self.pacer.wait()
             return uploaded
         except Exception as exc:
-            if type(exc).__name__ in ("FloodWaitError","FloodWait","FloodPremiumWaitError","ScanCooldown"):
+            if type(exc).__name__ in ("FloodWaitError","FloodWait","FloodPremiumWaitError","SlowModeWaitError","SlowModeWait","ScanCooldown"):
                 raise NoSendRetry(exc) from exc
             raise
 
@@ -96,6 +109,7 @@ class TelegramPublisherTransport:
     async def verify(self,destination,message_id):
         if destination!=self.dest:
             raise PublishHeld("Destination mismatch")
+        self.pacer.check_cooldown()
         msg=await self.reader.get_messages(destination,ids=message_id)
         if msg is None or not getattr(msg,"document",None):
             raise PublishHeld("Remote document unavailable")
@@ -106,9 +120,19 @@ class TelegramPublisherTransport:
         size=msg.document.size
         digest=hashlib.sha256()
         count=0
-        async for chunk in self.reader.chunks(destination,message_id,msg.document.id,0):
-            count+=len(chunk)
-            digest.update(chunk)
+        stream=self.reader.chunks(destination,message_id,msg.document.id,0).__aiter__()
+        try:
+            while True:
+                self.pacer.check_cooldown()
+                try:
+                    chunk=await anext(stream)
+                except StopAsyncIteration:
+                    break
+                count+=len(chunk)
+                digest.update(chunk)
+        finally:
+            if hasattr(stream,'aclose'):
+                await stream.aclose()
         if count!=size or digest.hexdigest()!=expected:
             raise PublishHeld("Remote bytes do not match caption")
         token=field(msg.raw_text,"Request")
