@@ -347,7 +347,7 @@ class Publisher:
         if self._cooldown() or (self.ack_queue is not None and self.ack_queue.proof_delay()):
             return "ambiguous"
         try:
-            _,size=await asyncio.to_thread(self._local,row)
+            path,size=await asyncio.to_thread(self._local,row)
             mid=row["candidate_message_id"]
             if mid is None:
                 mid=await asyncio.wait_for(self.adapter.find(self.dest,token),self.timeout)
@@ -361,7 +361,10 @@ class Publisher:
                     if current is not None and current!=mid:
                         raise StateError("Conflicting reconciliation candidates")
                     self.db.conn.execute("UPDATE publish_attempts SET candidate_message_id=? WHERE token=?",(mid,token))
-            receipt=await asyncio.wait_for(self.adapter.verify(self.dest,mid),self.timeout)
+            verify_local=getattr(self.adapter,"verify_local",None)
+            operation=(verify_local(self.dest,mid,path,row["sha256"],size,token)
+                       if verify_local is not None else self.adapter.verify(self.dest,mid))
+            receipt=await asyncio.wait_for(operation,self.timeout)
             self._confirm(token,receipt,size)
             return "posted"
         except asyncio.CancelledError:

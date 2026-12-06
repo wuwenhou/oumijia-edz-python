@@ -117,6 +117,8 @@ async def run(db,data,owner):
         rate=RatePolicy(db,default=float(os.getenv('EDZ_SEND_INTERVAL_SECONDS','12')),minimum=float(os.getenv('EDZ_MIN_SEND_INTERVAL_SECONDS','12')))
         pacer=SendPacer(db,rate.interval,destination=dest,policy=rate)
         fast_path=os.getenv('EDZ_FAST_PATH','false').lower()=='true'
+        hash_proof=os.getenv('EDZ_HASH_PROOF','false').lower()=='true'
+        log(stage="hash_proof_v6",enabled=hash_proof)
         queue=AckQueue(db,max_files=8,max_bytes=2*GIB)
         log(stage='publisher_v4',interval=pacer.interval,verify_max_files=queue.max_files,verify_max_bytes=queue.max_bytes)
         adapters=[]
@@ -141,7 +143,7 @@ async def run(db,data,owner):
                         raise
                     peer=await asyncio.wait_for(bot.get_input_entity(username),90)
                 if utils.get_peer_id(peer)!=dest: raise StateError("Publisher destination mismatch")
-                adapters.append((TelegramPublisherTransport(bot,peer,readers[1],dest,pacer,fast_path=fast_path),2*GIB))
+                adapters.append((TelegramPublisherTransport(bot,peer,readers[1],dest,pacer,fast_path=fast_path,hash_proof=hash_proof),2*GIB))
                 log(worker=f"publisher{slot}",state="connected",transport="mtproto")
             except ValueError as exc:
                 # A fresh MTProto session may lack the private channel entity.

@@ -79,9 +79,10 @@ class SendPacer:
                 self.db.conn.execute("INSERT INTO scanner_control VALUES('next_send',?) ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)",(time.time()+interval,))
 
 class TelegramPublisherTransport:
-    def __init__(self,bot,peer,reader,destination,pacer,*,fast_path=False):
+    def __init__(self,bot,peer,reader,destination,pacer,*,fast_path=False,hash_proof=False):
         self.bot,self.peer,self.reader,self.dest,self.pacer=bot,peer,reader,destination,pacer
         self.fast_path=bool(fast_path)
+        self.hash_proof=bool(hash_proof)
         self.unavailable_sources={}
     async def _prepare_upload(self,path):
         # upload_file transfers bytes to temporary Telegram storage, but
@@ -201,6 +202,39 @@ class TelegramPublisherTransport:
             raise PublishHeld("Upload acknowledgement mismatch")
         return sent.id
 
+    async def verify_local(self,destination,message_id,path,sha,size,request_token):
+        """Verify all server hash ranges against the validated local artifact."""
+        if not self.hash_proof:
+            return await self.verify(destination,message_id)
+        from .hash_proof_v6 import verify_document, HashUnavailable
+        import logging
+        if destination!=self.dest:
+            raise PublishHeld("Destination mismatch")
+        self.pacer.check_cooldown()
+        msg=await self.reader.get_messages(destination,ids=message_id)
+        if msg is None or not getattr(msg,"document",None) or getattr(msg,"noforwards",False):
+            raise PublishHeld("Remote document unavailable or protected")
+        key=(await CaptionInventoryVerifier(destination)(msg))[0]
+        if (msg.id!=message_id or msg.document.size!=size or field(msg.raw_text,"SHA-256")!=sha
+            or field(msg.raw_text,"Request")!=request_token or field(msg.raw_text,"File")!=msg.file.name):
+            raise PublishHeld("Remote proof identity mismatch")
+        try:
+            await verify_document(self.reader,msg.document,path,size,sha,self.pacer.check_cooldown)
+        except HashUnavailable:
+            # Unsupported or incomplete API response is not proof. Use the
+            # existing full remote byte verifier; never on a wait or mismatch.
+            logging.getLogger(__name__).warning("HASH_PROOF_FALLBACK")
+            return await self.verify(destination,message_id)
+        # Detect document replacement or caption edits during proof.
+        self.pacer.check_cooldown()
+        final=await self.reader.get_messages(destination,ids=message_id)
+        if (final is None or not getattr(final,"document",None) or getattr(final,"noforwards",False)
+            or final.id!=message_id or final.chat_id!=destination
+            or final.document.id!=msg.document.id or final.document.size!=size
+            or final.raw_text!=msg.raw_text or final.file.name!=msg.file.name):
+            raise PublishHeld("Remote document changed during proof")
+        return RemoteReceipt(destination,message_id,key,sha,size,msg.file.name,request_token)
+
     async def verify(self,destination,message_id):
         if destination!=self.dest:
             raise PublishHeld("Destination mismatch")
@@ -225,6 +259,10 @@ class TelegramPublisherTransport:
                     break
                 count+=len(chunk)
                 digest.update(chunk)
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning("BYTE_PROOF_STOP type=%s covered=%d size=%d",type(exc).__name__,count,size)
+            raise
         finally:
             if hasattr(stream,'aclose'):
                 await stream.aclose()
