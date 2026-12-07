@@ -10,5 +10,15 @@ def _group_limit():
     return int(raw)*GIB
 
 MAX_GROUP = _group_limit()
-RESERVE = 20*GIB
-PROCESS_HEADROOM = 8*GIB
+def storage_limits(env=None):
+    """Explicit opt-in settings; never lower the default automatically."""
+    env = os.environ if env is None else env
+    def integer(name, default, minimum, maximum):
+        raw = env.get(name, str(default)).strip()
+        if not raw.isascii() or not raw.isdecimal() or not minimum <= int(raw) <= maximum:
+            raise ValueError(f"{name} must be an integer from {minimum} to {maximum}")
+        return int(raw)*GIB
+    return (integer("EDZ_V2_DISK_RESERVE_GIB",20,15,128),
+            integer("EDZ_V2_PROCESS_HEADROOM_GIB",8,8,64))
+
+RESERVE, PROCESS_HEADROOM = storage_limits()
