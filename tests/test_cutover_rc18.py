@@ -27,6 +27,7 @@ class CutoverEnvironment(unittest.TestCase):
         self.assertNotIn("line1",output.getvalue())
         self.assertNotIn("second",output.getvalue())
         self.assertIn("duplicate_keys= 2",output.getvalue())
+        self.assertIn("multiline_values= 1",output.getvalue())
 
     def test_identical_duplicates_can_be_normalized(self):
         self.assertTrue(cutover.equivalent_env(["A=x","B=y","A=x"],["B=y","A=x"]))
@@ -61,3 +62,12 @@ class CutoverEnvironment(unittest.TestCase):
             validate.assert_called_once_with(old,candidate)
             create.assert_not_called()
             docker.assert_called_once_with("image","inspect",cutover.NEW_IMAGE)
+
+    def test_literal_backslash_sequences_remain_valid(self):
+        entries=[r"A=literal\x00",r"B=literal\n",r"C=literal\r"]
+        old={"Config":{"Env":entries}}
+        output=io.StringIO()
+        with contextlib.redirect_stdout(output):
+            actual=cutover.candidate_env(old)
+        self.assertEqual(actual[:3],entries)
+        self.assertIn("multiline_values= 0",output.getvalue())
