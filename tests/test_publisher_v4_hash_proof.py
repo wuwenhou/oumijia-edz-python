@@ -97,3 +97,83 @@ class HashProof(unittest.TestCase):
         with patch("edzbot.hash_proof_v6.verify_document",new=AsyncMock()) as probe:
             with self.assertRaises(PublishHeld): self.local()
             probe.assert_not_awaited()
+
+    def test_hybrid_verified_prefix_and_exact_tail(self):
+        prefix=b"a"*(128*1024)
+        tail=b"b"*3987
+        data=prefix+tail
+        self.path.write_bytes(data)
+        fetch=AsyncMock(side_effect=[[entry(0,prefix)],[]])
+        offsets=[]
+        async def suffix(offset):
+            offsets.append(offset)
+            yield tail[:1000]
+            yield tail[1000:]
+        asyncio.run(compare_ranges(fetch,self.path,len(data),hashlib.sha256(data).hexdigest(),lambda:None,tail=suffix))
+        self.assertEqual(offsets,[len(prefix)])
+        self.assertEqual(fetch.await_count,2)
+
+    def test_hybrid_short_tail_mismatch_truncation_overrun(self):
+        for chunks in ((b"xxx",),(b"de",),(b"defg",),(b"def",b"x")):
+            async def suffix(offset):
+                self.assertEqual(offset,3)
+                for chunk in chunks:
+                    yield chunk
+            with self.subTest(chunks=chunks),self.assertRaises(PublishHeld):
+                asyncio.run(compare_ranges(AsyncMock(side_effect=[[entry(0,b"abc")],[]]),self.path,6,self.sha,lambda:None,tail=suffix))
+
+    def test_hybrid_flood_does_not_fetch_tail_or_retry(self):
+        calls=[]
+        async def suffix(offset):
+            calls.append(offset)
+            yield b"def"
+        fetch=AsyncMock(side_effect=[[entry(0,b"abc")],FloodPremiumWaitError()])
+        with self.assertRaises(FloodPremiumWaitError):
+            asyncio.run(compare_ranges(fetch,self.path,6,self.sha,lambda:None,tail=suffix))
+        self.assertEqual(calls,[])
+        async def limited(offset):
+            calls.append(offset)
+            yield b"d"
+            raise FloodPremiumWaitError()
+        with self.assertRaises(FloodPremiumWaitError):
+            asyncio.run(compare_ranges(AsyncMock(side_effect=[[entry(0,b"abc")],[]]),self.path,6,self.sha,lambda:None,tail=limited))
+        self.assertEqual(calls,[3])
+
+    def test_hybrid_no_prefix_or_large_missing_range_no_tail(self):
+        calls=[]
+        async def suffix(offset):
+            calls.append(offset)
+            yield b"def"
+        with self.assertRaises(HashUnavailable):
+            asyncio.run(compare_ranges(AsyncMock(return_value=[]),self.path,6,self.sha,lambda:None,tail=suffix))
+        data=b"a"+b"b"*(1024*1024+1)
+        self.path.write_bytes(data)
+        with self.assertRaises(HashUnavailable):
+            asyncio.run(compare_ranges(AsyncMock(side_effect=[[entry(0,b"a")],[]]),self.path,len(data),hashlib.sha256(data).hexdigest(),lambda:None,tail=suffix))
+        self.assertEqual(calls,[])
+
+    def test_hybrid_transport_actual_offset_and_remote_identity(self):
+        async def wait(op): return await op
+        self.reader._wait=wait
+        self.reader.client=AsyncMock(side_effect=[[entry(0,b"abc")],[]])
+        offsets=[]
+        async def chunks(dest,mid,doc,offset):
+            offsets.append((dest,mid,doc,offset))
+            yield b"def"
+        self.reader.chunks=chunks
+        receipt=self.local()
+        self.assertEqual(offsets,[(-2001,100,123,3)])
+        self.assertEqual(receipt.sha256,self.sha)
+        self.adapter.verify.assert_not_awaited()
+        self.assertEqual(self.reader.get_messages.await_count,2)
+
+    def test_hybrid_transport_tail_flood_never_full_download(self):
+        async def wait(op): return await op
+        self.reader._wait=wait
+        self.reader.client=AsyncMock(side_effect=[[entry(0,b"abc")],[]])
+        async def chunks(dest,mid,doc,offset):
+            yield b"d"
+            raise FloodPremiumWaitError()
+        self.reader.chunks=chunks
+        with self.assertRaises(FloodPremiumWaitError): self.local()
+        self.adapter.verify.assert_not_awaited()

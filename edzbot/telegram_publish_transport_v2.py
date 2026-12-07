@@ -220,7 +220,8 @@ class TelegramPublisherTransport:
             or field(msg.raw_text,"Request")!=request_token or field(msg.raw_text,"File")!=msg.file.name):
             raise PublishHeld("Remote proof identity mismatch")
         try:
-            await verify_document(self.reader,msg.document,path,size,sha,self.pacer.check_cooldown)
+            await verify_document(self.reader,msg.document,path,size,sha,self.pacer.check_cooldown,
+                tail=lambda offset:self.reader.chunks(destination,message_id,msg.document.id,offset))
         except HashUnavailable:
             # Unsupported or incomplete API response is not proof. Use the
             # existing full remote byte verifier; never on a wait or mismatch.
