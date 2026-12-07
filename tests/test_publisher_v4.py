@@ -489,3 +489,56 @@ class V4(unittest.TestCase):
             self.assertEqual(self.db.conn.execute("SELECT count(*) FROM upload_proofs").fetchone()[0],0)
             self.assertEqual(self.remote.calls,1)
         self.run_async(scenario())
+
+    def test_v16_proof_hold_stops_new_claims_without_changing_capacity(self):
+        self.q.flow_control=True
+        self.q.buffered=True
+        self.add(1,"A")
+        self.add(2,"B")
+        self.db.conn.execute("INSERT INTO scanner_control VALUES('v5_proof_until',?)",(self.now[0]+30,))
+        self.assertTrue(self.q.send_held())
+        self.assertTrue(self.q.reader_held())
+        self.assertIsNone(self.pubs[0].claim())
+        self.assertEqual(self.q._usage(),(0,0))
+        self.now[0]+=31
+        self.assertFalse(self.q.send_held())
+        self.assertEqual(self.run_async(self.pubs[0].run_once()),"awaiting_verification")
+
+    def test_v16_pressure_hysteresis_and_recovery_fairness(self):
+        self.q.flow_control=True
+        self.q.recovery=True
+        self.q.max_files=4
+        for i,key in enumerate(("A","B","C","D"),1): self.add(i,key)
+        cleaned=[]
+        async def clean(slot,path): cleaned.append(slot)
+        async def scenario():
+            self.remote.fail=True
+            await self.pubs[0].run_once()
+            self.remote.fail=False
+            await self.pubs[1].run_once()
+            await self.pubs[2].run_once()
+            self.assertTrue(self.q.send_held())
+            self.assertIsNone(self.pubs[3].claim())
+            lock=asyncio.Lock()
+            recovery=RecoveryWorker(self.q,self.pubs,lock,clean)
+            self.assertEqual(await recovery.run_once(),"posted")
+            self.assertEqual(cleaned,[1])
+            self.assertIsNone(await recovery.run_once())
+            self.assertFalse(self.q.send_held())
+            self.assertEqual(await self.pubs[3].run_once(),"awaiting_verification")
+            self.assertTrue(self.q.pressure())
+            self.assertEqual(self.q.max_files,4)
+            self.assertEqual(self.remote.calls,4)
+        self.run_async(scenario())
+
+    def test_v16_pressure_byte_limit_hysteresis(self):
+        self.q.flow_control=True
+        self.q.max_files=8
+        self.q.max_bytes=20
+        self.add(1,"A"*15)
+        self.add(2,"B")
+        self.assertEqual(self.run_async(self.pubs[0].run_once()),"awaiting_verification")
+        self.assertTrue(self.q.reader_held())
+        self.assertIsNone(self.pubs[1].claim())
+        self.assertEqual(self.run_async(self.v.run_once()),"posted")
+        self.assertFalse(self.q.reader_held())

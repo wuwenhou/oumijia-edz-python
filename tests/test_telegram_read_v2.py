@@ -195,3 +195,19 @@ def test_proof_tail_aligned_and_exact(pair):
         return b"".join([b async for b in t.proof_tail(CHAT,7,99,3801088)])
     assert asyncio.run(collect())==b"y"*9148
     assert offsets==[3670016]
+
+def test_v16_snapshot_tail_no_extra_message_fetch_and_protected_gate(pair):
+    c,t=pair
+    async def collect():
+        msg=await t.get_messages(CHAT,ids=7)
+        async def unexpected(*args,**kwargs):
+            raise AssertionError("unexpected metadata refresh")
+        c.get_messages=unexpected
+        return b"".join([x async for x in t.proof_tail_from_message(CHAT,7,msg,3)])
+    assert asyncio.run(collect())==b"def"
+    assert c.calls==1
+    c.msg.noforwards=True
+    async def protected():
+        return [x async for x in t.proof_tail_from_message(CHAT,7,c.msg,3)]
+    with pytest.raises(StateError):
+        asyncio.run(protected())

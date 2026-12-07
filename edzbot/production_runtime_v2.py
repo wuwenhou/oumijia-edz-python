@@ -120,7 +120,9 @@ async def run(db,data,owner):
         rate=RatePolicy(db,default=float(os.getenv('EDZ_SEND_INTERVAL_SECONDS','12')),minimum=float(os.getenv('EDZ_MIN_SEND_INTERVAL_SECONDS','12')),slot_gap=slot_gap)
         log(stage="slot_gap_v11",seconds=slot_gap.interval,shared_destination_guard=True)
         buffered=os.getenv('EDZ_BUFFERED_PUBLISH','false').lower()=='true'
-        pacer=SendPacer(db,rate.interval,destination=dest,policy=rate,buffered=buffered)
+        flow_control=os.getenv("EDZ_FLOW_CONTROL_V16","true").lower()=="true"
+        # At the actual post admission gate also honor local proof hold.
+        pacer=SendPacer(db,rate.interval,destination=dest,policy=rate,buffered=buffered and not flow_control)
         fast_path=os.getenv('EDZ_FAST_PATH','false').lower()=='true'
         hash_proof=os.getenv('EDZ_HASH_PROOF','false').lower()=='true'
         log(stage="hash_proof_v6",enabled=hash_proof)
@@ -130,7 +132,9 @@ async def run(db,data,owner):
         independent=os.getenv("EDZ_INDEPENDENT_PIPELINE_V13","true").lower()=="true"
         recovery=independent and os.getenv("EDZ_RECOVERY_QUEUE_V15","true").lower()=="true"
         queue=AckQueue(db,max_files=64 if buffered else 8,
-                       max_bytes=(4 if buffered else 2)*GIB,buffered=buffered,dispatcher=dispatch,recovery=recovery)
+                       max_bytes=(4 if buffered else 2)*GIB,buffered=buffered,dispatcher=dispatch,recovery=recovery,flow_control=flow_control)
+        log(stage="flow_control_v16",enabled=flow_control,high_water=0.75,low_water=0.5,
+            hold_new_uploads_during_proof_wait=True,hold_new_shared_reader_downloads=True)
         log(stage="recovery_queue_v15",enabled=recovery,interval=300,
             shared_capacity=True,shared_rate_guard=True,**queue.recovery_stats())
         log(stage="buffered_publish_v7",enabled=buffered,max_files=queue.max_files,max_bytes=queue.max_bytes)
@@ -157,7 +161,8 @@ async def run(db,data,owner):
                         raise
                     peer=await asyncio.wait_for(bot.get_input_entity(username),90)
                 if utils.get_peer_id(peer)!=dest: raise StateError("Publisher destination mismatch")
-                adapters.append((TelegramPublisherTransport(bot,peer,readers[1],dest,pacer,fast_path=fast_path,hash_proof=hash_proof,proof_checkpoints=proof_checkpoints),2*GIB))
+                adapters.append((TelegramPublisherTransport(bot,peer,readers[1],dest,pacer,fast_path=fast_path,hash_proof=hash_proof,proof_checkpoints=proof_checkpoints,
+                    snapshot_tail=flow_control),2*GIB))
                 log(worker=f"publisher{slot}",state="connected",transport="mtproto")
             except ValueError as exc:
                 # A fresh MTProto session may lack the private channel entity.
@@ -540,6 +545,8 @@ async def run(db,data,owner):
                 return outcome
             return outcome if outcome is not None else await p.run_once()
         async def download(manager):
+            if manager.adapter is readers[1] and queue.reader_held():
+                return None
             return await manager.run_once()
         managers=[DownloadManager(db,readers[i],incoming) for i in (0,1,1)]
         seen=set()

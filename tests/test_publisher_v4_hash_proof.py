@@ -261,3 +261,30 @@ class HashProof(unittest.TestCase):
             self.assertEqual(db.conn.execute("SELECT count(*) FROM publisher_v12_prefix").fetchone()[0],0)
         finally:
             db.conn.close()
+
+    def test_v16_snapshot_tail_keeps_final_identity_check(self):
+        async def wait(op): return await op
+        self.reader._wait=wait
+        self.reader.client=AsyncMock(side_effect=[[entry(0,b"abc")],[]])
+        calls=[]
+        async def snapshot(dest,mid,msg,offset):
+            calls.append((dest,mid,msg.id,offset))
+            yield b"def"
+        self.reader.proof_tail_from_message=snapshot
+        self.adapter.snapshot_tail=True
+        self.assertEqual(self.local().sha256,self.sha)
+        self.assertEqual(calls,[(-2001,100,100,3)])
+        self.assertEqual(self.reader.get_messages.await_count,2)
+
+    def test_v16_snapshot_tail_rejects_changed_final_message(self):
+        async def wait(op): return await op
+        self.reader._wait=wait
+        self.reader.client=AsyncMock(side_effect=[[entry(0,b"abc")],[]])
+        async def snapshot(dest,mid,msg,offset):
+            yield b"def"
+        self.reader.proof_tail_from_message=snapshot
+        self.adapter.snapshot_tail=True
+        changed=NS(**vars(self.msg))
+        changed.document=NS(id=999,size=6)
+        self.reader.get_messages.side_effect=[self.msg,changed]
+        with self.assertRaises(PublishHeld): self.local()

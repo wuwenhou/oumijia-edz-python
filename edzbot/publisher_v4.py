@@ -11,13 +11,15 @@ import asyncio
 from .state_v2 import StateError
 
 class AckQueue:
-    def __init__(self,db,*,max_files=8,max_bytes=2*1024**3,clock=time.time,buffered=False,dispatcher=False,recovery=False):
+    def __init__(self,db,*,max_files=8,max_bytes=2*1024**3,clock=time.time,buffered=False,dispatcher=False,recovery=False,flow_control=False):
         if max_files<1 or max_bytes<1:
             raise ValueError("Positive queue capacity required")
         self.db,self.max_files,self.max_bytes,self.clock=db,max_files,max_bytes,clock
         self.buffered=bool(buffered)
         self.dispatcher=bool(dispatcher)
         self.recovery=bool(recovery)
+        self.flow_control=bool(flow_control)
+        self.pressure_latched=False
         self.preparation=asyncio.Semaphore(2)
         self.wake=asyncio.Event()
         with db.tx():
@@ -99,10 +101,26 @@ class AckQueue:
         row=self.db.conn.execute("SELECT count(*),COALESCE(sum(size_bytes),0) FROM publisher_v4_queue").fetchone()
         return int(row[0]),int(row[1])
 
+    def pressure(self):
+        """Hysteresis on TOTAL reservations; no removal or capacity expansion."""
+        n,b=self._usage()
+        if n*4>=3*self.max_files or b*4>=3*self.max_bytes:
+            self.pressure_latched=True
+        elif n*2<=self.max_files and b*2<=self.max_bytes:
+            self.pressure_latched=False
+        return self.pressure_latched
+
     def send_held(self):
-        # The locally imposed proof retry delay applies to proof only in
-        # buffered mode. Server flood_until remains a shared hard gate.
+        if self.flow_control:
+            # Don't accumulate new unverified files during local proof waits.
+            # In-flight sends retain the existing hard reservation bounds.
+            return bool(self.proof_delay()) or self.pressure()
         return not self.buffered and bool(self.proof_delay())
+
+    def reader_held(self):
+        # Only NEW source downloads on the shared proof reader are deferred.
+        # Existing streams and server deadline handling are unchanged.
+        return self.flow_control and (bool(self.proof_delay()) or self.pressure())
 
     def can_claim(self):
         if self.send_held():
@@ -223,7 +241,10 @@ class AckQueue:
         if self.dispatcher:
             for slot,count in self.db.conn.execute("SELECT slot,count(*) FROM publisher_v10_dispatch GROUP BY slot"):
                 slots[str(slot)]=count
-        return {**self.recovery_stats(),"v10_dispatch":self.dispatcher,"v10_waiting_by_slot":slots,"v4_reserved":n,"v4_reserved_bytes":b,"v4_ack_pending":pending,
+        return {**self.recovery_stats(),"v16_flow_control":self.flow_control,
+            "v16_pressure_hold":self.pressure() if self.flow_control else False,
+            "v16_send_held":self.send_held(),"v16_reader_held":self.reader_held(),
+            "v10_dispatch":self.dispatcher,"v10_waiting_by_slot":slots,"v4_reserved":n,"v4_reserved_bytes":b,"v4_ack_pending":pending,
             "v5_proof_retry_seconds":int(self.proof_delay()),
             "v7_buffered":self.buffered,"v7_ack_last_hour":ack_hour,
             "v7_queue_max_files":self.max_files,"v7_queue_max_bytes":self.max_bytes,
@@ -300,6 +321,8 @@ class RecoveryWorker:
     """Single bounded read-only recovery lane; never sends or releases claims.
     Prefer fresh ACKs across ALL slots. Retry one old record per 300 seconds
     globally, with a durable start deadline, not a burst on restart.
+    RC16 allows this single scheduled recovery at high total pressure,
+    even if fresh ACKs are waiting, to avoid starvation.
     """
     def __init__(self,queue,publishers,proof_lock,cleanup,writer=None,*,interval=300):
         if interval<300:
@@ -318,7 +341,8 @@ class RecoveryWorker:
             if q._value("v15_next_recovery")>q.clock():
                 return None
             exclude=self.writer.tokens() if self.writer is not None else ()
-            if q.due(exclude=exclude,normal=True) is not None:
+            fresh=q.due(exclude=exclude,normal=True) is not None
+            if fresh and not (q.flow_control and q.pressure()):
                 return None
             row=q.recovery_due(exclude)
             if row is None:

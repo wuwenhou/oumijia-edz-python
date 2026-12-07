@@ -80,11 +80,12 @@ class SendPacer:
                 self.db.conn.execute("INSERT INTO scanner_control VALUES('next_send',?) ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)",(time.time()+interval,))
 
 class TelegramPublisherTransport:
-    def __init__(self,bot,peer,reader,destination,pacer,*,fast_path=False,hash_proof=False,proof_checkpoints=None):
+    def __init__(self,bot,peer,reader,destination,pacer,*,fast_path=False,hash_proof=False,proof_checkpoints=None,snapshot_tail=False):
         self.bot,self.peer,self.reader,self.dest,self.pacer=bot,peer,reader,destination,pacer
         self.fast_path=bool(fast_path)
         self.hash_proof=bool(hash_proof)
         self.proof_checkpoints=proof_checkpoints
+        self.snapshot_tail=bool(snapshot_tail)
         self.unavailable_sources={}
     async def _prepare_upload(self,path):
         # upload_file transfers bytes to temporary Telegram storage, but
@@ -220,7 +221,11 @@ class TelegramPublisherTransport:
         if (msg.id!=message_id or msg.document.size!=size or field(msg.raw_text,"SHA-256")!=sha
             or field(msg.raw_text,"Request")!=request_token or field(msg.raw_text,"File")!=msg.file.name):
             raise PublishHeld("Remote proof identity mismatch")
+        started=time.monotonic()
         def tail_reader(offset):
+            snapshot=getattr(self.reader,"proof_tail_from_message",None)
+            if self.snapshot_tail and callable(snapshot):
+                return snapshot(destination,message_id,msg,offset)
             method=getattr(self.reader,"proof_tail",None)
             if not callable(method):
                 method=self.reader.chunks
@@ -243,6 +248,8 @@ class TelegramPublisherTransport:
             or final.document.id!=msg.document.id or final.document.size!=size
             or final.raw_text!=msg.raw_text or final.file.name!=msg.file.name):
             raise PublishHeld("Remote document changed during proof")
+        logging.getLogger(__name__).warning("PROOF_V16_COMPLETE bytes=%d elapsed_ms=%d snapshot_tail=%s",
+            size,round((time.monotonic()-started)*1000),self.snapshot_tail)
         return RemoteReceipt(destination,message_id,key,sha,size,msg.file.name,request_token)
 
     async def verify(self,destination,message_id):

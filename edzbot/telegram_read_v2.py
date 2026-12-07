@@ -151,13 +151,15 @@ class ReadTransport:
         item=SourceScanner._file(msg) if msg is not None else None
         if item is None or msg.document.id!=document_id or not 0<=offset<=item[3]:
             raise DownloadHeld("Remote document identity or offset changed")
-        if offset==item[3]:
+        async for chunk in self._document_chunks(msg.document,item[3],offset):
+            yield chunk
+
+    async def _document_chunks(self,document,size,offset):
+        if offset==size:
             return
-        # Telethon iter_download supports arbitrary offsets; equal request and
-        # chunk sizes minimize extra copying. The caller checkpoints actual bytes.
-        iterator=self.client.iter_download(msg.document,offset=offset,
-            request_size=512*1024,chunk_size=512*1024,file_size=item[3]).__aiter__()
-        remaining=item[3]-offset
+        iterator=self.client.iter_download(document,offset=offset,
+            request_size=512*1024,chunk_size=512*1024,file_size=size).__aiter__()
+        remaining=size-offset
         try:
             while remaining:
                 try:
@@ -180,8 +182,27 @@ class ReadTransport:
         if type(offset) is not int or offset<=0:
             raise DownloadHeld("Invalid proof tail offset")
         aligned=offset-offset%(512*1024)
-        skip=offset-aligned
-        stream=self.chunks(chat_id,message_id,document_id,aligned).__aiter__()
+        async for chunk in self._skip_prefix(self.chunks(chat_id,message_id,document_id,aligned),offset-aligned):
+            yield chunk
+
+    async def proof_tail_from_message(self,chat_id,message_id,msg,offset):
+        """Only for a destination snapshot freshly validated by verify_local.
+        Its caller MUST re-fetch and compare identity/caption after proof.
+        No extra metadata fetch in the middle; use the same document reference.
+        """
+        if chat_id in self.source_chats:
+            raise DownloadHeld("Snapshot proof cannot read a source")
+        await self.entity(chat_id)  # cached, still enforces allowed peer/protection
+        msg=self._message(chat_id,msg)
+        item=SourceScanner._file(msg) if msg is not None else None
+        if item is None or msg.id!=message_id or type(offset) is not int or not 0<offset<=item[3]:
+            raise DownloadHeld("Invalid snapshot proof identity or offset")
+        aligned=offset-offset%(512*1024)
+        async for chunk in self._skip_prefix(self._document_chunks(msg.document,item[3],aligned),offset-aligned):
+            yield chunk
+
+    async def _skip_prefix(self,stream,skip):
+        stream=stream.__aiter__()
         try:
             async for chunk in stream:
                 if skip:
