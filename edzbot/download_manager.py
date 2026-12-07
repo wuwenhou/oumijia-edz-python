@@ -200,8 +200,8 @@ class DownloadManager:
             self.db.conn.execute("UPDATE jobs SET state=?,token=NULL WHERE id=?",("held" if held else "queued",job["id"]))
             self.db.conn.execute("UPDATE download_state SET attempts=?,retry_at=?,reason=?,reserved_bytes=0 WHERE job_id=?",(count,self.clock()+delay,type(exc).__name__,job["id"]))
             if flood:
-                self.db.conn.execute("""INSERT INTO scanner_control VALUES('flood_until',?)
-                    ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)""",(self.clock()+delay,))
+                from .rate_v4 import record_read_flood
+                record_read_flood(self.db,self.clock()+delay)
 
     @staticmethod
     def _open(path, flags):

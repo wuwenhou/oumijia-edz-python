@@ -214,3 +214,43 @@ class V4(unittest.TestCase):
             self.run_async(pacer.wait())
         with self.assertRaises(ValueError):
             SendPacer(self.db,0)
+
+    def test_dispatcher_owns_distinct_durable_queues(self):
+        from edzbot.publisher_v4 import Dispatcher
+        self.q.dispatcher=True
+        self.q.max_files=64
+        self.q.max_bytes=1000
+        for i,key in enumerate(("A","a","B","C","D","E","F","G","H"),1):
+            self.add(i,key)
+        dispatch=Dispatcher(self.q,self.pubs,depth=2)
+        self.assertEqual(dispatch.fill(),8)
+        self.assertEqual(self.q.stats()["v10_waiting_by_slot"],{"1":2,"2":2,"3":2,"4":2})
+        self.assertEqual(dispatch.fill(),0)
+        self.db.recover_exclusive()
+        ids={r[0]:r[1] for r in self.db.conn.execute("SELECT output_id,slot FROM publisher_v10_dispatch")}
+        for pub in self.pubs:
+            row=pub.claim()
+            self.assertEqual(ids[row["id"]],pub.slot)
+            self.assertEqual(self.run_async(pub.execute(row)),"awaiting_verification")
+        self.assertEqual(self.q.stats()["v10_waiting_by_slot"],{"1":1,"2":1,"3":1,"4":1})
+        self.assertEqual(self.remote.calls,4)
+        self.assertEqual(self.q.stats()["v4_ack_pending"],4)
+        self.assertIsNone(self.db.conn.execute("PRAGMA foreign_key_check").fetchone())
+
+    def test_dispatcher_revalidates_inventory_and_pause(self):
+        from edzbot.publisher_v4 import Dispatcher
+        self.q.dispatcher=True
+        self.add(1,"A")
+        self.add(2,"B")
+        dispatch=Dispatcher(self.q,self.pubs,depth=1)
+        self.assertEqual(dispatch.fill(),2)
+        record_name(self.db,DEST,999,"A.edz")
+        self.assertIsNone(self.pubs[0].claim())
+        self.db.conn.execute("UPDATE runtime_control SET paused=1")
+        self.assertEqual(dispatch.fill(),0)
+        self.assertIsNone(self.pubs[1].claim())
+        self.db.conn.execute("UPDATE runtime_control SET paused=0")
+        dispatch.fill()
+        self.assertEqual(self.q.stats()["v10_waiting_by_slot"]["1"],0)
+        self.assertEqual(self.run_async(self.pubs[1].run_once()),"awaiting_verification")
+        self.assertEqual(self.remote.calls,1)

@@ -228,3 +228,22 @@ class Features(unittest.TestCase):
             rate.command(["reset"])
             self.assertEqual(rate._get("v8_max_mode"),0)
         finally: db.close()
+
+    def test_read_flood_preserves_shared_deadline_without_send_penalty(self):
+        from edzbot.rate_v4 import record_read_flood
+        from edzbot.publisher_v4 import AckQueue
+        db=StateV2(self.root/"state.sqlite")
+        try:
+            now=[1000.]
+            rate=RatePolicy(db,minimum=1.2,clock=lambda:now[0])
+            queue=AckQueue(db,clock=lambda:now[0])
+            with db.tx(): record_read_flood(db,1100.)
+            self.assertEqual(rate.tick(queue),"read_backoff")
+            self.assertEqual(rate.interval,12)
+            self.assertEqual(rate._get("next_send"),1100.)
+            with db.tx(): record_read_flood(db,1050.)
+            self.assertEqual(rate._get("flood_until"),1100.)
+            rate._set("flood_until",1200.)
+            self.assertEqual(rate.tick(queue),"backoff")
+            self.assertEqual(rate.interval,18)
+        finally: db.close()

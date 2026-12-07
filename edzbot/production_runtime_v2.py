@@ -20,7 +20,7 @@ from .telegram_read_v2 import ReadTransport
 from .download_manager import DownloadManager
 from .processor_v2 import Processor
 from .publisher_v2 import Publisher, set_publish_enabled, _inventory_ready, publication_in_flight
-from .publisher_v4 import AckQueue, VerificationWorker
+from .publisher_v4 import AckQueue, VerificationWorker, Dispatcher
 from .rate_v4 import RatePolicy
 from .update_publisher import UpdatePublisher
 from .cleanup_v2 import Cleanup
@@ -120,8 +120,9 @@ async def run(db,data,owner):
         fast_path=os.getenv('EDZ_FAST_PATH','false').lower()=='true'
         hash_proof=os.getenv('EDZ_HASH_PROOF','false').lower()=='true'
         log(stage="hash_proof_v6",enabled=hash_proof)
+        dispatch=os.getenv("EDZ_DISPATCH_V10","true").lower()=="true"
         queue=AckQueue(db,max_files=64 if buffered else 8,
-                       max_bytes=(4 if buffered else 2)*GIB,buffered=buffered)
+                       max_bytes=(4 if buffered else 2)*GIB,buffered=buffered,dispatcher=dispatch)
         log(stage="buffered_publish_v7",enabled=buffered,max_files=queue.max_files,max_bytes=queue.max_bytes)
         log(stage='publisher_v4',interval=pacer.interval,verify_max_files=queue.max_files,verify_max_bytes=queue.max_bytes)
         adapters=[]
@@ -166,6 +167,8 @@ async def run(db,data,owner):
             structural_auto=structural,preserve_archive=True,filename_only=True,ack_queue=queue) for i,(adapter,cap) in enumerate(adapters,1)]
         updates=[UpdatePublisher(p) for p in publishers]
         verifier=VerificationWorker(queue,publishers)
+        dispatcher=Dispatcher(queue,publishers) if dispatch else None
+        log(stage="dispatch_v10",enabled=dispatch,depth_per_slot=4)
         supervisor=Supervisor(db,owner)
         cleanup=Cleanup(db,incoming,work,dest,enabled=True,caption_duplicates=caption_duplicates,filename_only=True)
         with db.tx():
@@ -485,6 +488,9 @@ async def run(db,data,owner):
         async def volumes():
             if not cooldown(db) and not wanted("operator_paused"):
                 await plan_observed(db,managers[0],readers[0],seen)
+        async def dispatch_tick():
+            if dispatcher is not None and not inventory_busy and not cooldown(db):
+                return dispatcher.fill() or None
         async def rate_tick():
             return rate.tick(queue)
         async def report():
@@ -508,7 +514,8 @@ async def run(db,data,owner):
         tasks.append(asyncio.create_task(worker("processor",process,1)))
         for i,(p,u) in enumerate(zip(publishers,updates),1):
             tasks.append(asyncio.create_task(worker(f"publisher{i}",lambda p=p,u=u:send(p,u),1)))
-        tasks.extend([asyncio.create_task(worker("rate",rate_tick,5)),
+        tasks.extend([asyncio.create_task(worker("dispatcher",dispatch_tick,1)),
+            asyncio.create_task(worker("rate",rate_tick,5)),
             asyncio.create_task(worker("verifier",verify_pending,1)),
             asyncio.create_task(worker("reconciler",reconcile_pending,5)),
             asyncio.create_task(worker("cleanup",clean,10)),

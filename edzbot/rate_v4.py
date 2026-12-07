@@ -76,10 +76,11 @@ class RatePolicy:
                 self._set("v8_last_flood_at",max(now,flood))
                 self._set("v4_clean_since",max(now,flood))
                 proof=self._get("v5_proof_last_flood")>=flood
-                if not proof:
+                read=self._get("v10_read_flood_until")==flood
+                if not (proof or read):
                     self._set("v4_interval",min(self._backoff_cap(),self._bound(max(self.interval*1.5,self.default))))
                 self._set("next_send",max(self._get("next_send"),flood))
-                return "proof_backoff" if proof else "backoff"
+                return "proof_backoff" if proof else "read_backoff" if read else "backoff"
             if (not self._get("v4_auto") or flood>now or self._get("v5_proof_until")>now):
                 return None
             since=self._get("v4_clean_since")
@@ -120,3 +121,12 @@ class RatePolicy:
                 self._set("v4_clean_since",now)
                 return "recover"
         return None
+
+def record_read_flood(db,deadline):
+    """Called within existing read-worker transaction; never shorten global wait."""
+    if not db.conn.in_transaction:
+        raise RuntimeError("Read cooldown requires transaction")
+    previous=db.conn.execute("SELECT value FROM scanner_control WHERE key='flood_until'").fetchone()
+    if previous is None or deadline>previous[0]:
+        db.conn.execute("INSERT INTO scanner_control VALUES('v10_read_flood_until',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(deadline,))
+    db.conn.execute("INSERT INTO scanner_control VALUES('flood_until',?) ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)",(deadline,))

@@ -54,8 +54,8 @@ class SourceScanner:
             seconds = getattr(exc, "seconds", None)
             if type(exc).__name__ in ("FloodWaitError", "FloodWait", "FloodPremiumWaitError") and isinstance(seconds, (int, float)):
                 until = self.clock() + max(1, seconds)
-                self.db.conn.execute("""INSERT INTO scanner_control VALUES('flood_until',?)
-                    ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)""", (until,))
+                from .rate_v4 import record_read_flood
+                record_read_flood(self.db,until)
 
     def _begin(self, chat_id):
         with self.db.tx():

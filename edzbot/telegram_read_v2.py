@@ -172,3 +172,26 @@ class ReadTransport:
             close=getattr(iterator,"close",None)
             if close is not None:
                 await self._wait(close())
+
+    async def proof_tail(self,chat_id,message_id,document_id,offset):
+        # Align the request to a 512 KiB boundary so Telegram's getFile
+        # alignment/limit constraints are satisfied. Discard only the already
+        # hash-verified prefix of this last block; compare every missing byte.
+        if type(offset) is not int or offset<=0:
+            raise DownloadHeld("Invalid proof tail offset")
+        aligned=offset-offset%(512*1024)
+        skip=offset-aligned
+        stream=self.chunks(chat_id,message_id,document_id,aligned).__aiter__()
+        try:
+            async for chunk in stream:
+                if skip:
+                    n=min(skip,len(chunk))
+                    skip-=n
+                    chunk=chunk[n:]
+                if chunk:
+                    yield chunk
+            if skip:
+                raise DownloadHeld("Remote proof prefix truncated")
+        finally:
+            if hasattr(stream,"aclose"):
+                await stream.aclose()

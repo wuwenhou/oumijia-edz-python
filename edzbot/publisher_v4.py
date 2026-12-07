@@ -11,11 +11,12 @@ import asyncio
 from .state_v2 import StateError
 
 class AckQueue:
-    def __init__(self,db,*,max_files=8,max_bytes=2*1024**3,clock=time.time,buffered=False):
+    def __init__(self,db,*,max_files=8,max_bytes=2*1024**3,clock=time.time,buffered=False,dispatcher=False):
         if max_files<1 or max_bytes<1:
             raise ValueError("Positive queue capacity required")
         self.db,self.max_files,self.max_bytes,self.clock=db,max_files,max_bytes,clock
         self.buffered=bool(buffered)
+        self.dispatcher=bool(dispatcher)
         self.preparation=asyncio.Semaphore(2)
         self.wake=asyncio.Event()
         with db.tx():
@@ -48,6 +49,12 @@ class AckQueue:
                 size_bytes INTEGER NOT NULL CHECK(size_bytes>0),
                 ack_at REAL, verified_at REAL NOT NULL)""")
             db.conn.execute("CREATE INDEX IF NOT EXISTS publisher_v4_confirmed_time ON publisher_v4_confirmed(verified_at)")
+            self.db.conn.execute("""CREATE TABLE IF NOT EXISTS publisher_v10_dispatch(
+                output_id INTEGER PRIMARY KEY REFERENCES outputs(id) ON DELETE CASCADE,
+                part_key TEXT NOT NULL UNIQUE, name_key TEXT NOT NULL UNIQUE,
+                slot INTEGER NOT NULL CHECK(slot BETWEEN 1 AND 4),
+                source_bytes INTEGER NOT NULL CHECK(source_bytes>0))""")
+            self.db.conn.execute("CREATE INDEX IF NOT EXISTS publisher_v10_slot ON publisher_v10_dispatch(slot,output_id)")
             # A rollback to V2 may have confirmed an outstanding token.
             db.conn.execute("DELETE FROM publisher_v4_queue WHERE token IN (SELECT token FROM publish_attempts WHERE stage='posted')")
             # One-time RC4 upgrade: retain ACKs and seed a conservative proof
@@ -173,7 +180,11 @@ class AckQueue:
             )""",(now-3600,now-3600)).fetchone()[0]
         day=self.db.conn.execute("""SELECT count(*) FROM publisher_v4_confirmed
             WHERE verified_at>=? AND ack_at IS NOT NULL""",(now-86400,)).fetchone()[0]
-        return {"v4_reserved":n,"v4_reserved_bytes":b,"v4_ack_pending":pending,
+        slots={str(i):0 for i in range(1,5)}
+        if self.dispatcher:
+            for slot,count in self.db.conn.execute("SELECT slot,count(*) FROM publisher_v10_dispatch GROUP BY slot"):
+                slots[str(slot)]=count
+        return {"v10_dispatch":self.dispatcher,"v10_waiting_by_slot":slots,"v4_reserved":n,"v4_reserved_bytes":b,"v4_ack_pending":pending,
             "v5_proof_retry_seconds":int(self.proof_delay()),
             "v7_buffered":self.buffered,"v7_ack_last_hour":ack_hour,
             "v7_queue_max_files":self.max_files,"v7_queue_max_bytes":self.max_bytes,
@@ -197,3 +208,55 @@ class VerificationWorker:
         if result!="posted":
             self.queue.defer(row["token"],row["failures"])
         return result
+
+class Dispatcher:
+    """Bounded persistent ownership of unsent outputs. No network or copies.
+    Active and uncertain sends remain governed by publish_attempts/ACK queue.
+    Assignment is a scheduling hint, revalidated under the claim transaction.
+    """
+    def __init__(self,queue,publishers,depth=4):
+        if not queue.dispatcher or depth<1 or not publishers:
+            raise ValueError("Invalid dispatcher")
+        self.queue,self.db,self.pubs,self.depth=queue,queue.db,tuple(publishers),depth
+        if any(not p.filename_only or p.ack_queue is not queue for p in self.pubs):
+            raise ValueError("Dispatcher requires shared filename policy")
+
+    def fill(self):
+        if not self.queue.can_claim():
+            return 0
+        with self.db.tx():
+            p=self.pubs[0]
+            part=p._ready()
+            raw=p.preserve_archive and p._ready(original=True)
+            if not (part or raw) or p._cooldown():
+                return 0
+            # Revalidate waiting entries after inventory catch-up, manual update,
+            # rollback or changes to outputs. No active claim can be reassigned.
+            counts={}
+            sizes={}
+            for pub in self.pubs:
+                valid={r["id"] for r in pub.candidates(part,raw,assignment="owned",limit=self.depth)}
+                for row in self.db.conn.execute("SELECT output_id FROM publisher_v10_dispatch WHERE slot=?",(pub.slot,)).fetchall():
+                    if row[0] not in valid:
+                        self.db.conn.execute("DELETE FROM publisher_v10_dispatch WHERE output_id=?",(row[0],))
+                n,b=self.db.conn.execute("SELECT count(*),COALESCE(sum(source_bytes),0) FROM publisher_v10_dispatch WHERE slot=?",(pub.slot,)).fetchone()
+                counts[pub.slot],sizes[pub.slot]=n,b
+            available=sum(self.depth-n for n in counts.values())
+            if available<=0:
+                return 0
+            added=0
+            # Source size is only a balancing estimate, never a delivery proof.
+            # SQL uniqueness prevents assigning aliases to different queues.
+            for row in p.candidates(part,raw,assignment="unassigned",limit=available*4):
+                slots=[s for s,n in counts.items() if n<self.depth]
+                if not slots:
+                    break
+                slot=min(slots,key=lambda s:(counts[s],sizes[s],s))
+                key=self.db.conn.execute("SELECT name_key FROM publisher_v4_names WHERE output_id=?",(row["id"],)).fetchone()[0]
+                n=self.db.conn.execute("INSERT OR IGNORE INTO publisher_v10_dispatch VALUES(?,?,?,?,?)",
+                    (row["id"],row["part_key"],key,slot,row["source_bytes"])).rowcount
+                if n:
+                    counts[slot]+=1
+                    sizes[slot]+=row["source_bytes"]
+                    added+=1
+            return added

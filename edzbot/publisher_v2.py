@@ -170,35 +170,51 @@ class Publisher:
                 return None
             if self.db.conn.execute("SELECT 1 FROM update_requests WHERE slot=? AND state IN ('preparing','sending')",(self.slot,)).fetchone():
                 return None
-            query="""SELECT o.* FROM outputs o JOIN output_validation v ON v.output_id=o.id
-                JOIN source_files f ON f.chat_id=o.chat_id AND f.message_id=o.message_id
-                WHERE v.sha256=o.sha256 AND (v.generated=0 OR v.approval IS NOT NULL OR ?=1)
-                AND ((?=1 AND o.part_key LIKE '@edz-file:%') OR
-                     (?=1 AND o.part_key NOT LIKE '@edz-file:%' AND (?=0 OR f.kind='edz')))
-                AND NOT EXISTS(SELECT 1 FROM update_requests u WHERE u.chat_id=o.chat_id AND u.message_id=o.message_id)
-                AND NOT EXISTS(SELECT 1 FROM publish p WHERE p.part_key=o.part_key)
-                AND (?=1 OR NOT EXISTS(SELECT 1 FROM receipts r WHERE r.destination_id=? AND r.part_key=o.part_key))
-                AND (?=0 OR (
-                    NOT EXISTS(SELECT 1 FROM receipts r WHERE r.destination_id=? AND r.part_key=edz_name_key(o.part_key,o.path))
-                    AND NOT EXISTS(SELECT 1 FROM publish p JOIN outputs x ON x.id=p.output_id
-                      WHERE p.destination_id=? AND edz_name_key(x.part_key,x.path)=edz_name_key(o.part_key,o.path))
-                    AND NOT EXISTS(SELECT 1 FROM update_requests u JOIN outputs x ON x.id=u.output_id
-                      WHERE u.state<>'posted' AND edz_name_key(x.part_key,x.path)=edz_name_key(o.part_key,o.path))
-                ))
-                ORDER BY o.id LIMIT 1"""
-            if self.ack_queue is not None:
-                query=query.replace("FROM outputs o JOIN output_validation","FROM outputs o JOIN publisher_v4_names n ON n.output_id=o.id JOIN output_validation")
-                query=query.replace("publish p JOIN outputs x ON x.id=p.output_id","publish p JOIN publisher_v4_names x ON x.output_id=p.output_id")
-                query=query.replace("update_requests u JOIN outputs x ON x.id=u.output_id","update_requests u JOIN publisher_v4_names x ON x.output_id=u.output_id")
-                query=query.replace("edz_name_key(o.part_key,o.path)","n.name_key").replace("edz_name_key(x.part_key,x.path)","x.name_key")
-            row=self.db.conn.execute(query,(int(self.structural_auto),int(raw_ready),int(part_ready),int(self.preserve_archive),
-                    int(self.filename_only),self.dest,int(self.filename_only),self.dest,self.dest)).fetchone()
+            owned=self.ack_queue is not None and getattr(self.ack_queue,"dispatcher",False)
+            rows=self.candidates(part_ready,raw_ready,assignment="owned" if owned else None,limit=1)
+            row=rows[0] if rows else None
             if row is None:
                 return None
             token=uuid.uuid4().hex
             self.db.conn.execute("INSERT INTO publish VALUES(?,?,?,'claimed',?,?)",(row["part_key"],self.dest,row["id"],token,self.clock()))
             self.db.conn.execute("INSERT INTO publish_attempts(token,slot,stage,started_at) VALUES(?,?,'preparing',?)",(token,self.slot,self.clock()))
+            if owned:
+                self.db.conn.execute("DELETE FROM publisher_v10_dispatch WHERE output_id=? AND slot=?",(row["id"],self.slot))
             return dict(row,token=token)
+
+    def candidates(self,part_ready,raw_ready,*,assignment=None,limit=1):
+        query="""SELECT o.*,f.size_bytes AS source_bytes FROM outputs o JOIN output_validation v ON v.output_id=o.id
+            JOIN source_files f ON f.chat_id=o.chat_id AND f.message_id=o.message_id
+            WHERE v.sha256=o.sha256 AND (v.generated=0 OR v.approval IS NOT NULL OR ?=1)
+            AND ((?=1 AND o.part_key LIKE '@edz-file:%') OR
+                 (?=1 AND o.part_key NOT LIKE '@edz-file:%' AND (?=0 OR f.kind='edz')))
+            AND NOT EXISTS(SELECT 1 FROM update_requests u WHERE u.chat_id=o.chat_id AND u.message_id=o.message_id)
+            AND NOT EXISTS(SELECT 1 FROM publish p WHERE p.part_key=o.part_key)
+            AND (?=1 OR NOT EXISTS(SELECT 1 FROM receipts r WHERE r.destination_id=? AND r.part_key=o.part_key))
+            AND (?=0 OR (
+                NOT EXISTS(SELECT 1 FROM receipts r WHERE r.destination_id=? AND r.part_key=edz_name_key(o.part_key,o.path))
+                AND NOT EXISTS(SELECT 1 FROM publish p JOIN outputs x ON x.id=p.output_id
+                  WHERE p.destination_id=? AND edz_name_key(x.part_key,x.path)=edz_name_key(o.part_key,o.path))
+                AND NOT EXISTS(SELECT 1 FROM update_requests u JOIN outputs x ON x.id=u.output_id
+                  WHERE u.state<>'posted' AND edz_name_key(x.part_key,x.path)=edz_name_key(o.part_key,o.path))
+            ))
+            ORDER BY o.id LIMIT ?"""
+        if self.ack_queue is not None:
+            query=query.replace("FROM outputs o JOIN output_validation","FROM outputs o JOIN publisher_v4_names n ON n.output_id=o.id JOIN output_validation")
+            query=query.replace("publish p JOIN outputs x ON x.id=p.output_id","publish p JOIN publisher_v4_names x ON x.output_id=p.output_id")
+            query=query.replace("update_requests u JOIN outputs x ON x.id=u.output_id","update_requests u JOIN publisher_v4_names x ON x.output_id=u.output_id")
+            query=query.replace("edz_name_key(o.part_key,o.path)","n.name_key").replace("edz_name_key(x.part_key,x.path)","x.name_key")
+
+        args=(int(self.structural_auto),int(raw_ready),int(part_ready),int(self.preserve_archive),
+              int(self.filename_only),self.dest,int(self.filename_only),self.dest,self.dest)
+        if assignment=="owned":
+            query=query.replace("WHERE v.sha256", "JOIN publisher_v10_dispatch d ON d.output_id=o.id AND d.name_key=n.name_key AND d.part_key=o.part_key WHERE d.slot=? AND v.sha256")
+            args=(self.slot,)+args
+        elif assignment=="unassigned":
+            query=query.replace("ORDER BY o.id LIMIT ?", """AND NOT EXISTS(SELECT 1 FROM publisher_v10_dispatch d
+                WHERE d.output_id=o.id OR d.part_key=o.part_key OR d.name_key=n.name_key)
+                ORDER BY o.id LIMIT ?""")
+        return self.db.conn.execute(query,(*args,limit)).fetchall()
 
     def _get(self, token):
         row=self.db.conn.execute("""SELECT p.*,a.slot,a.stage,a.candidate_message_id,o.path,o.sha256

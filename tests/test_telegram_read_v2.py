@@ -180,3 +180,18 @@ def test_source_policy_requires_allowed_chat(pair):
     c,_=pair
     with pytest.raises(ValueError,match="explicitly allowed"):
         ReadTransport(c,[CHAT,DEST],source_chats=[-100999])
+
+def test_proof_tail_aligned_and_exact(pair):
+    c,t=pair
+    data=b"x"*(3801088)+b"y"*9148
+    c.msg.document.size=len(data)
+    offsets=[]
+    async def chunks(chat,mid,doc,offset):
+        offsets.append(offset)
+        for i in range(offset,len(data),512*1024):
+            yield data[i:i+512*1024]
+    t.chunks=chunks
+    async def collect():
+        return b"".join([b async for b in t.proof_tail(CHAT,7,99,3801088)])
+    assert asyncio.run(collect())==b"y"*9148
+    assert offsets==[3670016]
