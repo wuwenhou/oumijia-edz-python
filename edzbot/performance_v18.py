@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 
 _CURRENT=contextvars.ContextVar("edz_perf_worker",default=None)
+_WORKER_NAME=contextvars.ContextVar("edz_perf_worker_name",default=None)
 _IO_KEYS=("rchar","wchar","read_bytes","write_bytes")
 
 
@@ -24,11 +25,20 @@ def note_proof_read(size):
         row["proof_local_bytes"]+=size
 
 
+def note_archive_hash_read(size):
+    row=_CURRENT.get()
+    if row is not None:
+        row["archive_hash_bytes"]+=size
+
+
 class MeasuredLock(asyncio.Lock):
     def __init__(self,clock):
         super().__init__()
         self.clock=clock
         self.acquired=None
+        self.owner=None
+        self.last_owner=None
+        self.max_hold_seconds=0.0
         self.waiters=0
         self.acquisitions=0
         self.wait_seconds=0.0
@@ -47,12 +57,17 @@ class MeasuredLock(asyncio.Lock):
         self.wait_seconds+=elapsed
         self.max_wait_seconds=max(self.max_wait_seconds,elapsed)
         self.acquired=self.clock()
+        self.owner=_WORKER_NAME.get()
         return result
 
     def release(self):
         super().release()
         if self.acquired is not None:
-            self.hold_seconds+=max(0,self.clock()-self.acquired)
+            elapsed=max(0,self.clock()-self.acquired)
+            self.hold_seconds+=elapsed
+            self.max_hold_seconds=max(self.max_hold_seconds,elapsed)
+            self.last_owner=self.owner
+            self.owner=None
             self.acquired=None
 
     def snapshot(self):
@@ -60,6 +75,8 @@ class MeasuredLock(asyncio.Lock):
                     wait_seconds=round(self.wait_seconds,3),
                     hold_seconds=round(self.hold_seconds,3),
                     max_wait_seconds=round(self.max_wait_seconds,3),
+                    owner=self.owner,last_owner=self.last_owner,
+                    max_hold_seconds=round(self.max_hold_seconds,3),
                     current_hold_seconds=round(max(0,self.clock()-self.acquired),3)
                     if self.acquired is not None else 0)
 
@@ -87,10 +104,11 @@ class Profiler:
         if not self.enabled:
             return await operation()
         row=self.workers.setdefault(name,dict(calls=0,nonidle=0,idle=0,
-            errors=0,cancelled=0,seconds=0.0,max_seconds=0.0,proof_local_bytes=0))
+            errors=0,cancelled=0,seconds=0.0,max_seconds=0.0,proof_local_bytes=0,archive_hash_bytes=0))
         start=self.clock()
         self.active[name]=start
         token=_CURRENT.set(row)
+        name_token=_WORKER_NAME.set(name)
         try:
             result=await operation()
             row["idle" if result in (None,False,{},[]) else "nonidle"]+=1
@@ -102,6 +120,7 @@ class Profiler:
             row["errors"]+=1
             raise
         finally:
+            _WORKER_NAME.reset(name_token)
             _CURRENT.reset(token)
             self.active.pop(name,None)
             elapsed=max(0,self.clock()-start)
