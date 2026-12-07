@@ -4,6 +4,7 @@ import hashlib
 import logging
 import os
 import re
+from collections import OrderedDict
 from telethon.tl.functions.upload import GetFileHashesRequest
 from telethon.tl.types import InputDocumentFileLocation
 from .publisher_v2 import PublishHeld, ProofSliceYield
@@ -19,6 +20,20 @@ UNSUPPORTED={"MethodInvalidError","BotMethodInvalidError","LocationInvalidError"
 
 MAX_TAIL=1024*1024
 
+# Volatile local SHA contexts only; durable checkpoint validation and
+# remote proof identity remain mandatory.
+_LOCAL_CONTEXTS=OrderedDict()
+_MAX_LOCAL_CONTEXTS=64
+
+def _context_key(path,expected,saved):
+    return (os.path.abspath(path),expected,saved[0],saved[1],saved[2])
+
+def _remember_context(key,full):
+    _LOCAL_CONTEXTS[key]=full.copy()
+    _LOCAL_CONTEXTS.move_to_end(key)
+    while len(_LOCAL_CONTEXTS)>_MAX_LOCAL_CONTEXTS:
+        _LOCAL_CONTEXTS.popitem(last=False)
+
 
 def fingerprint(s):
     return (s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
@@ -33,13 +48,16 @@ async def compare_ranges(fetch,path,size,expected,check,*,tail=None,checkpoint=N
     calls=0
     prefix=None
     before=None
+    cached_used=False
+    context_enabled=(os.getenv("EDZ_HASH_CONTEXT_V18","false").lower()=="true"
+                     and slice_budget is not None)
     try:
         with open(path,"rb") as stream:
             before=os.fstat(stream.fileno())
             if before.st_size!=size:
                 raise PublishHeld("Local size changed")
-            # Re-read the cached prefix locally; never trust a serialized hash
-            # state or an offset without matching file identity and prefix digest.
+            # Never trust an offset without matching file identity and prefix
+            # digest. On a volatile cache miss, reconstruct the SHA context locally.
             if checkpoint is not None:
                 saved=checkpoint.load()
                 if saved is not None:
@@ -47,13 +65,21 @@ async def compare_ranges(fetch,path,size,expected,check,*,tail=None,checkpoint=N
                     if (type(pos) is int and 0<pos<size and fp==fingerprint(before)
                         and isinstance(digest,str) and re.fullmatch(r"[0-9a-f]{64}",digest)):
                         check()
-                        remaining=pos
-                        while remaining:
-                            chunk=await asyncio.to_thread(stream.read,min(remaining,1024*1024))
-                            if not chunk:
-                                raise PublishHeld("Cached prefix truncated")
-                            full.update(chunk)
-                            remaining-=len(chunk)
+                        cached=(_LOCAL_CONTEXTS.pop(_context_key(path,expected,saved),None)
+                                if context_enabled else None)
+                        if cached is not None and cached.hexdigest()==digest:
+                            full=cached
+                            stream.seek(pos)
+                            cached_used=True
+                            log.warning("HASH_CONTEXT_V18_HIT covered=%d size=%d",pos,size)
+                        else:
+                            remaining=pos
+                            while remaining:
+                                chunk=await asyncio.to_thread(stream.read,min(remaining,1024*1024))
+                                if not chunk:
+                                    raise PublishHeld("Cached prefix truncated")
+                                full.update(chunk)
+                                remaining-=len(chunk)
                         if full.hexdigest()==digest:
                             offset=pos
                             prefix=(pos,digest,fp)
@@ -103,6 +129,8 @@ async def compare_ranges(fetch,path,size,expected,check,*,tail=None,checkpoint=N
                         # loop with no durable progress. Finish this turn
                         # under the existing hard 128-RPC guard instead.
                         if checkpoint.load()==prefix:
+                            if context_enabled:
+                                _remember_context(_context_key(path,expected,prefix),full)
                             log.warning("HASH_PROOF_YIELD covered=%d size=%d rpc=%d",offset,size,calls)
                             raise ProofSliceYield()
                         log.warning("HASH_PROOF_YIELD_CACHE_UNAVAILABLE")
@@ -137,6 +165,21 @@ async def compare_ranges(fetch,path,size,expected,check,*,tail=None,checkpoint=N
                     if offset!=size:
                         raise PublishHeld("Remote tail truncated")
                     log.warning("HASH_PROOF_TAIL_COMPLETE offset=%d bytes=%d",tail_start,size-tail_start)
+            # A RAM hit never substitutes for fresh full local integrity proof.
+            if cached_used:
+                stream.seek(0)
+                final=hashlib.sha256()
+                remaining=size
+                while remaining:
+                    check()
+                    chunk=await asyncio.to_thread(stream.read,min(remaining,1024*1024))
+                    if not chunk:
+                        raise PublishHeld("Final local hash truncated")
+                    final.update(chunk)
+                    remaining-=len(chunk)
+                if final.hexdigest()!=expected:
+                    raise PublishHeld("Final local hash mismatch")
+                log.warning("HASH_CONTEXT_V18_FINAL_SHA_OK size=%d",size)
             after=os.fstat(stream.fileno())
             current=os.stat(path,follow_symlinks=False)
             if fingerprint(before)!=fingerprint(after) or fingerprint(after)!=fingerprint(current) or full.hexdigest()!=expected:
