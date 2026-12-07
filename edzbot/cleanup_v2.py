@@ -29,6 +29,45 @@ class CleanupHeld(StateError):
     pass
 
 
+class CleanupCursor:
+    """Volatile high-water ID sweep; no change to durable delete eligibility.
+
+    Alternate output and download rows so an expanding output backlog cannot
+    starve downloads. Rows skipped or blocked are revisited on the next sweep.
+    """
+    def __init__(self):
+        self.last={"outputs":0,"downloads":0}
+        self.high={"outputs":None,"downloads":None}
+        self.next="outputs"
+
+    def batch(self,db,limit):
+        source=self.next
+        self.next="downloads" if source=="outputs" else "outputs"
+        if source=="outputs":
+            table="outputs"
+            predicate="1=1"
+        else:
+            table="jobs"
+            predicate="stage='download' AND state='done'"
+        if self.high[source] is None:
+            self.high[source]=db.conn.execute(
+                f"SELECT COALESCE(MAX(id),0) FROM {table} WHERE {predicate}").fetchone()[0]
+        # Bound raw rows, including already-cleaned rows, not just successful
+        # deletes. IDs are indexed; avoid sorting the full 52k-path union.
+        rows=db.conn.execute(f"""SELECT t.id,t.path,c.state AS cleanup_state
+            FROM {table} t LEFT JOIN cleanup_journal c ON c.path=t.path
+            WHERE {predicate} AND t.id>? AND t.id<=?
+            ORDER BY t.id LIMIT ?""",
+            (self.last[source],self.high[source],limit)).fetchall()
+        if not rows:
+            self.last[source]=0
+            self.high[source]=None
+        return source,rows
+
+    def advance(self,source,row_id):
+        self.last[source]=row_id
+
+
 class Cleanup:
     def __init__(self, db: StateV2, incoming: Path, work: Path, destination_id: int,
                  *, enabled=False, manifest_reader=verified_manifest_keys, clock=time.time, caption_duplicates=False, filename_only=False):
@@ -308,4 +347,36 @@ class Cleanup:
                 # Report blocked, but never delete or invent completion.
                 continue
         self.last_scratch_result=ScratchCleaner(self.db,self.work,enabled=self.enabled,clock=self.clock).sweep(limit)
+        return results
+
+    def run_slice(self,cursor,*,limit=20,scan_limit=64,seconds=2.0,monotonic=time.monotonic):
+        """Registered artifacts only; release the caller's lock between slices.
+
+        The time budget is soft: never interrupt an in-progress clean() or
+        unlink transaction. Scratch maintenance is scheduled separately.
+        """
+        if limit<1 or scan_limit<1 or seconds<=0:
+            raise ValueError("Invalid cleanup slice budget")
+        if not self.enabled or (self.filename_only and not name_ready(self.db,self.dest)):
+            return {}
+        started=monotonic()
+        results={}
+        visited=0
+        checked=0
+        blocked=0
+        source,rows=cursor.batch(self.db,scan_limit)
+        for row in rows:
+            if len(results)>=limit or (visited and monotonic()-started>=seconds):
+                break
+            visited+=1
+            if row["path"] is not None and row["cleanup_state"] not in ("cleaned","held"):
+                checked+=1
+                try:
+                    if self.clean(row["path"])=="cleaned":
+                        results[row["path"]]="cleaned"
+                except (OSError,ValueError,StateError):
+                    blocked+=1
+            cursor.advance(source,row["id"])
+        log.warning("CLEANUP_V19_SLICE source=%s visited=%d checked=%d cleaned=%d blocked=%d elapsed_ms=%d",
+                    source,visited,checked,len(results),blocked,round((monotonic()-started)*1000))
         return results
