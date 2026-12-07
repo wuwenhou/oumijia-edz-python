@@ -35,6 +35,7 @@ from .volume_runtime_v2 import plan_observed
 from .limits_v2 import GIB, RESERVE, PROCESS_HEADROOM
 from .disk_admission_v18 import snapshot as disk_admission_snapshot
 from .performance_v18 import Profiler
+from .shutdown_v18 import Shutdown, supervise_startup, drain_workers
 from .filename_inventory_v2 import index_filenames, name_ready, reuse_part_inventory, record_name
 
 def log(**fields):
@@ -84,7 +85,8 @@ def local_backup(data):
     finally:
         if tmp.exists(): tmp.unlink()
 
-async def run(db,data,owner):
+async def run(db,data,owner,stop=None):
+    stop=stop if stop is not None else Shutdown()
     log(stage="configuration")
     sources,dest=chats()
     tokens,bot_dest,control_chat,admins=bot_config(os.environ)
@@ -291,6 +293,7 @@ async def run(db,data,owner):
             updates=await asyncio.to_thread(control_api.call,"getUpdates",offset=offset,timeout=20,
                 allowed_updates=json.dumps(["message","callback_query"]))
             for item in updates:
+                if stop.requested: break
                 await control_ui.handle_update(item)
                 with db.tx():
                     db.conn.execute("INSERT INTO scanner_control VALUES('control_update_offset',?) ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)",(item["update_id"]+1,))
@@ -307,7 +310,7 @@ async def run(db,data,owner):
         log(stage="performance_v18",enabled=profiler.enabled)
         async def worker(name,operation,idle):
             supervisor.expect(name,86400)
-            while True:
+            while not stop.requested:
                 result=None
                 try:
                     supervisor.heartbeat(name)
@@ -328,7 +331,8 @@ async def run(db,data,owner):
                         record_flood(db,exc)
                     except sqlite3.Error as write_error:
                         log(worker=name,error="FLOOD_STATE_WRITE_FAILED",sqlite_error=getattr(write_error,"sqlite_errorname","UNKNOWN"))
-                    await asyncio.sleep(15)
+                    await stop.sleep(15)
+                if stop.requested: break
                 if name.startswith('publisher') and result=='awaiting_verification' and not cooldown(db):
                     # Yield fairly but do not impose another three-second delay after ACK.
                     await asyncio.sleep(0)
@@ -340,7 +344,7 @@ async def run(db,data,owner):
                         try: await asyncio.wait_for(queue.wake.wait(),1)
                         except TimeoutError: pass
                 else:
-                    await asyncio.sleep(max(idle,cooldown(db)) if name.startswith(('reader','publisher','verifier','reconciler')) else idle)
+                    await stop.sleep(max(idle,cooldown(db)) if name.startswith(('reader','publisher','verifier','reconciler')) else idle)
         local_lock=profiler.lock("local")
         async def process():
             if not name_ready(db,dest):
@@ -350,6 +354,7 @@ async def run(db,data,owner):
                 try: return Processor(own,incoming,work,preserve_archive=True,destination_id=dest).run_once()
                 finally: own.close()
             async with local_lock:
+                if stop.requested: return None
                 return await asyncio.to_thread(job)
         async def clean():
             if not name_ready(db,dest):
@@ -359,6 +364,7 @@ async def run(db,data,owner):
                 try: return Cleanup(own,incoming,work,dest,enabled=True,caption_duplicates=caption_duplicates,filename_only=True).run_once()
                 finally: own.close()
             async with local_lock:
+                if stop.requested: return None
                 result=await asyncio.to_thread(job)
             return len(result) or None
         async def clean_owned(slot,path):
@@ -382,6 +388,7 @@ async def run(db,data,owner):
                 finally:
                     own.close()
             async with local_lock:
+                if stop.requested: return None
                 result=await asyncio.to_thread(job)
             log(worker=f"cleanup{slot}",result=result)
         # Receipt writer owns only final positive confirmation commits.
@@ -413,11 +420,12 @@ async def run(db,data,owner):
                 supervisor.pause()
             try:
                 for _ in range(60):
+                    if stop.requested: return None
                     if not (db.conn.execute("SELECT 1 FROM jobs WHERE state='active'").fetchone()
                         or db.conn.execute("SELECT 1 FROM publish_attempts WHERE stage IN ('preparing','sending')").fetchone()
                         or db.conn.execute("SELECT 1 FROM update_requests WHERE state IN ('preparing','sending')").fetchone()):
                         break
-                    await asyncio.sleep(5)
+                    await stop.sleep(5)
                 else:
                     return "held_export_deferred_active_work"
                 def export():
@@ -425,9 +433,10 @@ async def run(db,data,owner):
                     try: return len(HeldExporter(own,incoming,work,held,reserve_bytes=max(20*GIB,RESERVE)).run_once())
                     finally: own.close()
                 async with local_lock:
+                    if stop.requested: return None
                     return await asyncio.to_thread(export)
             finally:
-                if not wanted("operator_paused") and not db.conn.execute("SELECT 1 FROM incidents WHERE resolved=0").fetchone():
+                if not stop.requested and not wanted("operator_paused") and not db.conn.execute("SELECT 1 FROM incidents WHERE resolved=0").fetchone():
                     supervisor.resume()
         inventory_busy=False
         async def filename_index():
@@ -584,7 +593,8 @@ async def run(db,data,owner):
         async def wake(event):
             if event.chat_id in readers[0].source_chats:
                 scanner.notify()
-        tasks.append(asyncio.create_task(scanner.run(poll_seconds=86400),name="scanner"))
+        scanner_task=asyncio.create_task(scanner.run(poll_seconds=86400),name="scanner")
+        tasks.append(scanner_task)
         for i,m in enumerate(managers,1):
             tasks.append(asyncio.create_task(worker(f"reader{i}",lambda m=m:download(m),2)))
         tasks.append(asyncio.create_task(worker("processor",process,1)))
@@ -616,13 +626,32 @@ async def run(db,data,owner):
             asyncio.create_task(worker("control",control_poll,1))])
         if profiler.enabled:
             tasks.append(asyncio.create_task(worker("performance_report",performance_report,60)))
-        await asyncio.gather(*tasks)
+        stop.ready=True
+        await drain_workers(stop,tasks,scanner_task,receipt_writer,supervisor.pause,log)
     finally:
         for task in tasks: task.cancel()
         if tasks: await asyncio.gather(*tasks,return_exceptions=True)
         for c in reversed(clients):
-            try: await c.disconnect()
+            try: await asyncio.wait_for(c.disconnect(),2 if stop.requested else 30)
             except Exception: pass
+
+async def run_service(db,data,owner):
+    stop=Shutdown()
+    with stop.signals():
+        try:
+            delay=cooldown(db)
+            if delay:
+                log(state="cooldown",seconds=round(delay))
+                await stop.sleep(delay)
+            if not stop.requested:
+                await supervise_startup(stop,run(db,data,owner,stop))
+        except Exception as exc:
+            record_flood(db,exc)
+            log(state="stopped",error=diagnostic_reason(exc),frames=[
+                {"file":Path(f.filename).name,"line":f.lineno,"function":f.name}
+                for f in traceback.extract_tb(exc.__traceback__)[-6:]])
+            await stop.sleep(max(30,min(3600,cooldown(db))))
+            raise SystemExit(1) from None
 
 def main():
     os.umask(0o077)
@@ -631,19 +660,8 @@ def main():
     data,_,_=configuration(1)
     with InstanceLock(data/"edzbot.lock"),InstanceLock(data/"runtime.lock") as owner:
         db=StateV2(data/"state-v2.sqlite3")
-        try:
-            if cooldown(db):
-                log(state="cooldown",seconds=round(cooldown(db)))
-                time.sleep(cooldown(db))
-            asyncio.run(run(db,data,owner))
+        try: asyncio.run(run_service(db,data,owner))
         except KeyboardInterrupt: pass
-        except Exception as exc:
-            record_flood(db,exc)
-            log(state="stopped",error=diagnostic_reason(exc),frames=[
-                {"file":Path(f.filename).name,"line":f.lineno,"function":f.name}
-                for f in traceback.extract_tb(exc.__traceback__)[-6:]])
-            time.sleep(max(30,min(3600,cooldown(db))))
-            raise SystemExit(1) from None
         finally: db.close()
 
 if __name__=="__main__":
