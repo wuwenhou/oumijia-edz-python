@@ -11,12 +11,13 @@ import asyncio
 from .state_v2 import StateError
 
 class AckQueue:
-    def __init__(self,db,*,max_files=8,max_bytes=2*1024**3,clock=time.time,buffered=False,dispatcher=False):
+    def __init__(self,db,*,max_files=8,max_bytes=2*1024**3,clock=time.time,buffered=False,dispatcher=False,recovery=False):
         if max_files<1 or max_bytes<1:
             raise ValueError("Positive queue capacity required")
         self.db,self.max_files,self.max_bytes,self.clock=db,max_files,max_bytes,clock
         self.buffered=bool(buffered)
         self.dispatcher=bool(dispatcher)
+        self.recovery=bool(recovery)
         self.preparation=asyncio.Semaphore(2)
         self.wake=asyncio.Event()
         with db.tx():
@@ -146,10 +147,12 @@ class AckQueue:
             ON CONFLICT(key) DO UPDATE SET value=0""")
         self.wake.set()
 
-    def due(self,slot=None,exclude=()):
+    def due(self,slot=None,exclude=(),*,normal=False):
         if self.proof_delay():
             return None
         skip=(" AND q.token NOT IN ("+",".join("?" for _ in exclude)+")") if exclude else ""
+        if normal:
+            skip+=" AND q.failures=0 AND a.reason='ACK_PENDING_VERIFY'"
         return self.db.conn.execute("""SELECT q.token,a.slot,q.failures FROM publisher_v4_queue q
             JOIN publish_attempts a USING(token) WHERE q.ack_at IS NOT NULL
             AND q.next_verify_at<=? AND a.stage='ambiguous' AND a.candidate_message_id IS NOT NULL
@@ -165,6 +168,38 @@ class AckQueue:
             AND q.next_verify_at<=? AND a.stage='ambiguous'
             AND (? IS NULL OR a.slot=?)"""+skip+
             " ORDER BY q.next_verify_at,a.started_at,q.token LIMIT 1",(self.clock(),slot,slot,*exclude)).fetchone()
+
+    def recovery_due(self,exclude=()):
+        """One eligible uncertain/failed attempt, including pre-V4 history.
+        Fresh ACKs are never selected here. All existing retry deadlines stay.
+        """
+        if self.proof_delay() or self._value("flood_until")>self.clock():
+            return None
+        skip=(" AND a.token NOT IN ("+",".join("?" for _ in exclude)+")") if exclude else ""
+        return self.db.conn.execute("""SELECT a.token,a.slot,q.failures FROM publish_attempts a
+            JOIN publish p USING(token) LEFT JOIN publisher_v4_queue q USING(token)
+            WHERE a.stage='ambiguous' AND p.state='ambiguous'
+            AND (q.token IS NULL OR (q.next_verify_at<=? AND
+                (q.ack_at IS NULL OR a.candidate_message_id IS NULL OR q.failures>0
+                 OR COALESCE(a.reason,'')<>'ACK_PENDING_VERIFY')))"""+skip+
+            " ORDER BY p.updated_at,a.token LIMIT 1",(self.clock(),*exclude)).fetchone()
+
+    def recovery_stats(self):
+        row=self.db.conn.execute("""SELECT
+            COALESCE(SUM(CASE WHEN a.stage='ambiguous' AND q.ack_at IS NOT NULL
+                AND a.candidate_message_id IS NOT NULL AND q.failures=0
+                AND a.reason='ACK_PENDING_VERIFY' THEN 1 ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN a.stage='ambiguous' AND NOT (
+                q.ack_at IS NOT NULL AND a.candidate_message_id IS NOT NULL
+                AND q.failures=0 AND COALESCE(a.reason,'')='ACK_PENDING_VERIFY')
+                THEN 1 ELSE 0 END),0)
+            FROM publisher_v4_queue q JOIN publish_attempts a USING(token)""").fetchone()
+        legacy=self.db.conn.execute("""SELECT count(*) FROM publish_attempts a
+            JOIN publish p USING(token) WHERE a.stage='ambiguous' AND p.state='ambiguous'
+            AND NOT EXISTS(SELECT 1 FROM publisher_v4_queue q WHERE q.token=a.token)""").fetchone()[0]
+        return {"v15_recovery_enabled":self.recovery,"v15_normal_ack":int(row[0]),
+            "v15_recovery_reserved":int(row[1]),"v15_recovery_legacy":int(legacy),
+            "v15_recovery_wait_seconds":max(0,round(self._value("v15_next_recovery")-self.clock()))}
 
     def defer(self,token,failures):
         with self.db.tx():
@@ -188,7 +223,7 @@ class AckQueue:
         if self.dispatcher:
             for slot,count in self.db.conn.execute("SELECT slot,count(*) FROM publisher_v10_dispatch GROUP BY slot"):
                 slots[str(slot)]=count
-        return {"v10_dispatch":self.dispatcher,"v10_waiting_by_slot":slots,"v4_reserved":n,"v4_reserved_bytes":b,"v4_ack_pending":pending,
+        return {**self.recovery_stats(),"v10_dispatch":self.dispatcher,"v10_waiting_by_slot":slots,"v4_reserved":n,"v4_reserved_bytes":b,"v4_ack_pending":pending,
             "v5_proof_retry_seconds":int(self.proof_delay()),
             "v7_buffered":self.buffered,"v7_ack_last_hour":ack_hour,
             "v7_queue_max_files":self.max_files,"v7_queue_max_bytes":self.max_bytes,
@@ -233,8 +268,8 @@ class PublisherLane:
             if p._cooldown() or self.queue.proof_delay():
                 return None
             exclude=self.writer.tokens() if self.writer is not None else ()
-            row=self.queue.due(p.slot,exclude)
-            if row is None:
+            row=self.queue.due(p.slot,exclude,normal=self.queue.recovery)
+            if row is None and not self.queue.recovery:
                 # Give the owner's positive ACKs priority; unknown requests
                 # retain their token and their durable retry deadline.
                 row=self.queue.due_unknown(p.slot,exclude)
@@ -257,6 +292,56 @@ class PublisherLane:
         # Existing Cleanup.clean rechecks ALL aliases, parents, receipts,
         # hashes and durable delete intent. A crash here is safe: fallback
         # maintenance discovers the already-confirmed output from SQLite.
+        await self.cleanup(p.slot,path)
+        return result
+
+
+class RecoveryWorker:
+    """Single bounded read-only recovery lane; never sends or releases claims.
+    Prefer fresh ACKs across ALL slots. Retry one old record per 300 seconds
+    globally, with a durable start deadline, not a burst on restart.
+    """
+    def __init__(self,queue,publishers,proof_lock,cleanup,writer=None,*,interval=300):
+        if interval<300:
+            raise ValueError("Recovery interval must be at least 300s")
+        self.queue,self.by_slot=queue,{p.slot:p for p in publishers}
+        self.lock,self.cleanup,self.writer=proof_lock,cleanup,writer
+        self.interval=interval
+
+    async def run_once(self):
+        q=self.queue
+        if q.proof_delay() or q._value("flood_until")>q.clock():
+            return None
+        async with self.lock:
+            if q.proof_delay() or q._value("flood_until")>q.clock():
+                return None
+            if q._value("v15_next_recovery")>q.clock():
+                return None
+            exclude=self.writer.tokens() if self.writer is not None else ()
+            if q.due(exclude=exclude,normal=True) is not None:
+                return None
+            row=q.recovery_due(exclude)
+            if row is None:
+                return None
+            p=self.by_slot[row["slot"]]
+            if p._cooldown():
+                return None
+            token=row["token"]
+            with q.db.tx():
+                q._max_value("v15_next_recovery",q.clock()+self.interval)
+            # Legacy tokens also go through the durable receipt writer.
+            # A negative lookup remains ambiguous and its local bytes stay.
+            result=await p.reconcile(token,receipt_sink=self.writer.submit if self.writer is not None else None)
+            if result=="buffered":
+                return result
+            if result!="posted":
+                if row["failures"] is not None:
+                    q.defer(token,row["failures"])
+                return result
+            confirmed=p._get(token)
+            if confirmed["stage"]!="posted" or confirmed["state"]!="posted":
+                raise StateError("Recovery receipt not committed")
+            path=confirmed["path"]
         await self.cleanup(p.slot,path)
         return result
 

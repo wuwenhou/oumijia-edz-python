@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from edzbot.publisher_v2 import Publisher, RemoteReceipt, NoSendRetry, publication_in_flight, set_publish_enabled
-from edzbot.publisher_v4 import AckQueue, VerificationWorker, PublisherLane
+from edzbot.publisher_v4 import AckQueue, VerificationWorker, PublisherLane, RecoveryWorker
 from edzbot.state_v2 import StateV2
 from edzbot.filename_inventory_v2 import record_name
 from edzbot.telegram_publish_transport_v2 import SendPacer
@@ -405,4 +405,87 @@ class V4(unittest.TestCase):
             self.assertEqual(self.q.stats()["v4_reserved"],2)
             self.assertEqual(await writer.run_once(),2)
             self.assertEqual(notified,[1,2])
+        self.run_async(scenario())
+
+    def test_v15_fresh_ack_has_global_priority_and_recovery_preserves_capacity(self):
+        self.q.recovery=True
+        self.add(1,"A")
+        self.add(2,"B")
+        cleaned=[]
+        async def clean(slot,path): cleaned.append(slot)
+        async def scenario():
+            self.remote.fail=True
+            self.assertEqual(await self.pubs[0].run_once(),"ambiguous")
+            self.remote.fail=False
+            self.assertEqual(await self.pubs[1].run_once(),"awaiting_verification")
+            lock=asyncio.Lock()
+            lane=PublisherLane(self.q,self.pubs[0],lock,clean)
+            recovery=RecoveryWorker(self.q,self.pubs,lock,clean)
+            self.assertEqual(self.q.recovery_stats()["v15_recovery_reserved"],1)
+            self.assertEqual(self.q.recovery_stats()["v15_normal_ack"],1)
+            self.assertIsNone(self.pubs[2].claim())
+            self.assertIsNone(await lane.run_once())
+            self.assertIsNone(await recovery.run_once())
+            self.assertEqual(await PublisherLane(self.q,self.pubs[1],lock,clean).run_once(),"posted")
+            self.assertEqual(await recovery.run_once(),"posted")
+            self.assertEqual(cleaned,[2,1])
+            self.assertEqual(self.remote.calls,2)
+        self.run_async(scenario())
+
+    def test_v15_legacy_recovery_backoff_and_negative_lookup(self):
+        from unittest.mock import AsyncMock
+        self.q.recovery=True
+        self.add(1,"A")
+        self.add(2,"B")
+        cleaned=[]
+        async def clean(slot,path): cleaned.append(slot)
+        async def scenario():
+            self.remote.fail=True
+            await self.pubs[0].run_once()
+            # Synthetic legacy record, not a production removal.
+            self.db.conn.execute("DELETE FROM publisher_v4_queue")
+            await self.pubs[1].run_once()
+            self.remote.find=AsyncMock(return_value=None)
+            lock=asyncio.Lock()
+            recovery=RecoveryWorker(self.q,self.pubs,lock,clean)
+            self.assertEqual(self.q.recovery_stats()["v15_recovery_legacy"],1)
+            self.assertEqual(await recovery.run_once(),"ambiguous")
+            self.assertEqual(self.remote.find.await_count,1)
+            self.assertEqual(cleaned,[])
+            self.assertIsNone(await RecoveryWorker(self.q,self.pubs,lock,clean).run_once())
+            self.now[0]+=301
+            self.db.conn.execute("INSERT INTO scanner_control VALUES('flood_until',?)",(self.now[0]+30,))
+            self.assertIsNone(await recovery.run_once())
+            self.now[0]+=31
+            self.assertEqual(await recovery.run_once(),"ambiguous")
+            self.assertEqual(self.remote.find.await_count,2)
+            self.assertEqual(self.remote.calls,2)
+            self.assertEqual(self.q.recovery_stats()["v15_recovery_legacy"],1)
+            self.assertEqual(self.q._usage()[0],1)
+        self.run_async(scenario())
+
+    def test_v15_failed_hash_never_cleans_and_respects_proof_delay(self):
+        self.q.recovery=True
+        self.add(1,"A")
+        cleaned=[]
+        async def clean(slot,path): cleaned.append(slot)
+        async def scenario():
+            await self.pubs[0].run_once()
+            self.remote.bad=True
+            lock=asyncio.Lock()
+            lane=PublisherLane(self.q,self.pubs[0],lock,clean)
+            recovery=RecoveryWorker(self.q,self.pubs,lock,clean)
+            self.assertEqual(await lane.run_once(),"ambiguous")
+            self.assertEqual(self.q.recovery_stats()["v15_normal_ack"],0)
+            self.assertEqual(self.q.recovery_stats()["v15_recovery_reserved"],1)
+            self.assertIsNone(await recovery.run_once())
+            self.now[0]+=61
+            self.db.conn.execute("INSERT INTO scanner_control VALUES('v5_proof_until',?)",(self.now[0]+10,))
+            self.assertIsNone(await recovery.run_once())
+            self.now[0]+=11
+            self.assertEqual(await recovery.run_once(),"ambiguous")
+            self.assertEqual(cleaned,[])
+            self.assertEqual(self.q._usage()[0],1)
+            self.assertEqual(self.db.conn.execute("SELECT count(*) FROM upload_proofs").fetchone()[0],0)
+            self.assertEqual(self.remote.calls,1)
         self.run_async(scenario())

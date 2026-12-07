@@ -20,7 +20,7 @@ from .telegram_read_v2 import ReadTransport
 from .download_manager import DownloadManager
 from .processor_v2 import Processor
 from .publisher_v2 import Publisher, set_publish_enabled, _inventory_ready, publication_in_flight
-from .publisher_v4 import AckQueue, VerificationWorker, Dispatcher, PublisherLane
+from .publisher_v4 import AckQueue, VerificationWorker, Dispatcher, PublisherLane, RecoveryWorker
 from .rate_v4 import RatePolicy, SlotGap
 from .proof_checkpoint_v12 import ProofCheckpoints
 from .receipt_writer_v14 import ReceiptWriter
@@ -127,8 +127,12 @@ async def run(db,data,owner):
         proof_checkpoints=ProofCheckpoints(db) if hash_proof and os.getenv("EDZ_PROOF_CHECKPOINT_V12","true").lower()=="true" else None
         log(stage="proof_checkpoint_v12",enabled=proof_checkpoints is not None)
         dispatch=os.getenv("EDZ_DISPATCH_V10","true").lower()=="true"
+        independent=os.getenv("EDZ_INDEPENDENT_PIPELINE_V13","true").lower()=="true"
+        recovery=independent and os.getenv("EDZ_RECOVERY_QUEUE_V15","true").lower()=="true"
         queue=AckQueue(db,max_files=64 if buffered else 8,
-                       max_bytes=(4 if buffered else 2)*GIB,buffered=buffered,dispatcher=dispatch)
+                       max_bytes=(4 if buffered else 2)*GIB,buffered=buffered,dispatcher=dispatch,recovery=recovery)
+        log(stage="recovery_queue_v15",enabled=recovery,interval=300,
+            shared_capacity=True,shared_rate_guard=True,**queue.recovery_stats())
         log(stage="buffered_publish_v7",enabled=buffered,max_files=queue.max_files,max_bytes=queue.max_bytes)
         log(stage='publisher_v4',interval=pacer.interval,verify_max_files=queue.max_files,verify_max_bytes=queue.max_bytes)
         adapters=[]
@@ -173,7 +177,6 @@ async def run(db,data,owner):
             structural_auto=structural,preserve_archive=True,filename_only=True,ack_queue=queue) for i,(adapter,cap) in enumerate(adapters,1)]
         updates=[UpdatePublisher(p) for p in publishers]
         verifier=VerificationWorker(queue,publishers)
-        independent=os.getenv("EDZ_INDEPENDENT_PIPELINE_V13","true").lower()=="true"
         log(stage="independent_pipeline_v13",enabled=independent,slots=4,
             shared_destination_guard=True,shared_reader_proof_lock=True,
             targeted_cleanup=True,maintenance_cleanup=True)
@@ -505,7 +508,7 @@ async def run(db,data,owner):
                 async with verify_lock:
                     if cooldown(db) or queue.proof_delay() or queue._usage()[0]:
                         return None
-                    row=db.conn.execute("""SELECT a.token FROM publish_attempts a JOIN publish p USING(token)
+                    row=None if recovery else db.conn.execute("""SELECT a.token FROM publish_attempts a JOIN publish p USING(token)
                         WHERE a.slot=? AND a.stage='ambiguous'
                         AND NOT EXISTS(SELECT 1 FROM publisher_v4_queue q WHERE q.token=a.token)
                         ORDER BY p.updated_at,a.token LIMIT 1""",(p.slot,)).fetchone()
@@ -577,6 +580,9 @@ async def run(db,data,owner):
                     tasks.append(asyncio.create_task(worker(f"cleanup_lane{p.slot}",lambda slot=p.slot:clean_committed(slot),0)))
             if receipt_writer is not None:
                 tasks.append(asyncio.create_task(worker("receipt_writer",receipt_writer.run_once,0)))
+            if recovery:
+                recovery_worker=RecoveryWorker(queue,publishers,verify_lock,clean_owned,writer=receipt_writer)
+                tasks.append(asyncio.create_task(worker("reconciler_v15",recovery_worker.run_once,5)))
         else:
             tasks.append(asyncio.create_task(worker("verifier",verify_pending,1)))
         tasks.extend([asyncio.create_task(worker("dispatcher",dispatch_tick,1)),
