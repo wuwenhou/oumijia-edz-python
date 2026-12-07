@@ -118,13 +118,15 @@ async def run(sizes):
             new=await measure(path,size,sha,entries,True)
             turns=list(range(8*MIB,size,8*MIB))+[size]
             assert legacy["local_read_bytes"]==sum(turns)
-            assert new["local_read_bytes"]==size*(2 if len(turns)>1 else 1)
+            eligible=size>=32*MIB
+            expected_read=size*(2 if len(turns)>1 else 1) if eligible else sum(turns)
+            assert new["local_read_bytes"]==expected_read
             assert legacy["rpc"]==new["rpc"]
             row=dict(mib=mib,legacy=legacy,v18=new,
                      logical_read_reduction_pct=round(100*(1-new["local_read_bytes"]/legacy["local_read_bytes"]),2))
             if mib>=24:
                 recovered=await measure(path,size,sha,entries,True,restart=True)
-                assert recovered["local_read_bytes"]==new["local_read_bytes"]+8*MIB
+                assert recovered["local_read_bytes"]==new["local_read_bytes"]+(8*MIB if eligible else 0)
                 row["v18_restart"]=recovered
             results.append(row)
             path.unlink()
@@ -133,7 +135,7 @@ async def run(sizes):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sizes",type=int,nargs="+",default=[8,16,24,64,128])
+    parser.add_argument("--sizes",type=int,nargs="+",default=[8,16,24,31,32,64,128])
     args=parser.parse_args()
     if any(not 1<=n<=128 for n in args.sizes) or len(set(args.sizes))!=len(args.sizes):
         parser.error("Use unique sizes from 1 to 128 MiB")
