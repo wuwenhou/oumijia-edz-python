@@ -19,6 +19,7 @@ from .destination_inventory import verified_manifest_keys, validate_keys
 from .download_manager import GIB, MAX_GROUP, RESERVE, VOLUME, _fsync_dir
 from .state_v2 import StateV2, StateError
 from .limits_v2 import PROCESS_HEADROOM
+from .disk_admission_v18 import note_blocked
 from .filename_inventory_v2 import file_key, has_name
 
 
@@ -140,7 +141,9 @@ class Processor:
                 return None
             if self.db.conn.execute("SELECT 1 FROM jobs WHERE stage='process' AND state='active'").fetchone():
                 return None
-            if self.free_bytes()-self.reserve-self._download_reserved()<self.budget:
+            available=self.free_bytes()-self.reserve-self._download_reserved()
+            if available<self.budget:
+                note_blocked("process",available,self.budget)
                 return None
             row=self.db.conn.execute("""SELECT j.*,f.kind,f.name FROM jobs j
                 JOIN source_files f USING(chat_id,message_id) JOIN sources s USING(chat_id)
