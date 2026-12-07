@@ -1,4 +1,8 @@
 """Read-only disk reservation telemetry for the V2 runtime."""
+import logging
+import threading
+import time
+
 from .limits_v2 import RESERVE, PROCESS_HEADROOM
 
 
@@ -21,3 +25,18 @@ def snapshot(db, free_bytes, *, reserve=RESERVE, headroom=PROCESS_HEADROOM):
                 processor_available_bytes=processing,
                 download_budget_exhausted=download<=0,
                 processor_budget_exhausted=processing<headroom)
+
+_LOG=logging.getLogger(__name__)
+_LOCK=threading.Lock()
+_LAST={}
+
+
+def note_blocked(stage, available, required):
+    """Bound log frequency across short-lived Processor instances."""
+    now=time.monotonic()
+    with _LOCK:
+        if now-_LAST.get(stage,float("-inf"))<60:
+            return
+        _LAST[stage]=now
+    _LOG.warning("DISK_ADMISSION_V18_BLOCKED stage=%s available_bytes=%d required_bytes=%d",
+                 stage,available,required)
