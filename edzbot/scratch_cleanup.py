@@ -7,6 +7,7 @@ is removed by age. This is intentionally separate from receipt-based cleanup.
 from __future__ import annotations
 
 import os
+import logging
 import re
 import stat
 import time
@@ -16,18 +17,59 @@ from .archive import sha256_file
 from .download_manager import _fsync_dir
 from .state_v2 import StateV2
 
+log=logging.getLogger(__name__)
+
 TTL_SECONDS = 72 * 3600
 ATTEMPT = re.compile(r"member-(0|[1-9][0-9]*)-[0-9a-f]{32}")
 
 
+class ScratchCursor:
+    """A resumable directory iterator used by a single serialized worker."""
+    def __init__(self):
+        self.iterator=None
+
+    def close(self):
+        if self.iterator is not None:
+            self.iterator.close()
+            self.iterator=None
+
+    def take(self,work):
+        if self.iterator is None:
+            self.iterator=self._entries(work)
+        try:
+            return next(self.iterator)
+        except StopIteration:
+            self.close()
+            return None
+
+    @staticmethod
+    def _entries(work):
+        # Yield each raw directory entry, including non-candidates, so that
+        # filtering cannot hide an unbounded directory scan inside one turn.
+        with os.scandir(work) as folders:
+            for entry in folders:
+                folder=Path(entry.path)
+                yield folder,None
+                try:
+                    if (not re.fullmatch(r"[1-9][0-9]*",folder.name)
+                        or folder.is_symlink() or not folder.is_dir() or folder.is_mount()):
+                        continue
+                    with os.scandir(folder) as attempts:
+                        for attempt in attempts:
+                            yield folder,Path(attempt.path)
+                except (OSError,ValueError):
+                    continue
+
+
 class ScratchCleaner:
-    def __init__(self, db: StateV2, work: Path, *, enabled=False, clock=time.time):
+    def __init__(self, db: StateV2, work: Path, *, enabled=False, clock=time.time, cleaned_only=False):
         self.db = db
         raw = Path(work)
         if raw.is_symlink() or not raw.is_dir():
             raise ValueError("Unsafe work root")
         self.work = raw.resolve(strict=True)
         self.enabled, self.clock = enabled, clock
+        self.cleaned_only=cleaned_only
 
     def _tracked(self):
         return {Path(r[0]) for r in self.db.conn.execute(
@@ -47,11 +89,18 @@ class ScratchCleaner:
             WHERE m.job_id=? AND m.ordinal=?""", (job, ordinal)).fetchall()
         if not outputs:
             return False
+        if self.cleaned_only and any(out["state"]!="cleaned" for out in outputs):
+            return False
         for out in outputs:
             p=Path(out["path"])
             if out["state"] == "cleaned":
                 if p.exists() or p.is_symlink() or out["cleaned_sha"]!=out["sha256"]:
                     return False
+            elif self.cleaned_only:
+                # Conservative deferral: never rehash a large registered
+                # member during sliced scratch maintenance. Wait for its
+                # normal receipt-based cleanup, retaining all scratch meanwhile.
+                return False
             elif p.is_symlink() or not p.is_file() or sha256_file(p)!=out["sha256"]:
                 return False
         return True
@@ -180,4 +229,47 @@ class ScratchCleaner:
                     result[str(attempt)]=count
                     if len(result)>=limit:
                         return result
+        return result
+
+    def sweep_slice(self,cursor,*,limit=20,scan_limit=16,seconds=2.0,monotonic=time.monotonic):
+        """Bound directory candidates; do not interrupt an atomic sweep."""
+        if limit<1 or scan_limit<1 or seconds<=0:
+            raise ValueError("Invalid scratch slice budget")
+        if not self.enabled:
+            return {}
+        if not self.cleaned_only:
+            raise ValueError("Sliced scratch requires cleaned-only eligibility")
+        started=monotonic()
+        cutoff=self.clock()-TTL_SECONDS
+        visited=0
+        result={}
+        while visited<scan_limit and len(result)<limit:
+            if visited and monotonic()-started>=seconds:
+                break
+            item=cursor.take(self.work)
+            if item is None:
+                break
+            visited+=1
+            folder,attempt=item
+            try:
+                if (not re.fullmatch(r"[1-9][0-9]*",folder.name)
+                    or folder.is_symlink() or not folder.is_dir() or folder.is_mount()):
+                    continue
+                if attempt is None:
+                    count=self._sweep_volumes(folder,cutoff)
+                    if count:
+                        result[str(folder/"volumes")]=count
+                    continue
+                match=ATTEMPT.fullmatch(attempt.name)
+                if not match or attempt.is_symlink() or not attempt.is_dir() or attempt.is_mount():
+                    continue
+                if attempt.stat().st_mtime>cutoff:
+                    continue
+                count=self._sweep_attempt(folder,attempt,int(match[1]),cutoff)
+                if count or not attempt.exists():
+                    result[str(attempt)]=count
+            except (OSError,ValueError):
+                continue
+        log.warning("SCRATCH_V19_SLICE visited=%d cleaned=%d elapsed_ms=%d",
+                    visited,len(result),round((monotonic()-started)*1000))
         return result
