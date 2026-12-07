@@ -259,3 +259,57 @@ def test_startup_missing_tracked_file_blocks_resume(system):
         assert db.conn.execute("SELECT count(*) FROM incidents WHERE worker='storage'").fetchone()[0]==1
         with pytest.raises(StateError):
             s.resume()
+
+
+def test_v19_slice_preserves_receipts_and_parent_gate(system):
+    from edzbot.cleanup_v2 import CleanupCursor
+    db,c,_=system
+    parent,paths=build(system)
+    inventory_receipt(db,"P1",1)
+    cursor=CleanupCursor()
+    assert c.run_slice(cursor,scan_limit=1)=={str(paths[0]):"cleaned"}
+    assert c.run_slice(cursor,scan_limit=1)=={}
+    assert parent.exists() and paths[1].exists()
+    assert c.run_slice(cursor,scan_limit=1)=={}
+    inventory_receipt(db,"P2",2)
+    for _ in range(12):
+        c.run_slice(cursor,scan_limit=1)
+    assert not any(p.exists() for p in [parent,*paths])
+
+
+def test_v19_slice_bounds_blocked_candidates(system,monkeypatch):
+    from edzbot.cleanup_v2 import CleanupCursor
+    db,c,_=system
+    _,paths=build(system,tuple("P%d"%i for i in range(1,101)))
+    seen=[]
+    def blocked(path):
+        seen.append(path)
+        raise CleanupHeld("No receipt")
+    monkeypatch.setattr(c,"clean",blocked)
+    cursor=CleanupCursor()
+    assert c.run_slice(cursor,scan_limit=64)=={}
+    assert len(seen)==64
+    c.run_slice(cursor,scan_limit=64)
+    assert len(seen)==65
+    c.run_slice(cursor,scan_limit=64)
+    assert len(seen)==101
+    assert all(p.exists() for p in paths)
+
+
+def test_v19_soft_deadline_revisits_unvisited_rows(system,monkeypatch):
+    from edzbot.cleanup_v2 import CleanupCursor
+    _,c,_=system
+    _,paths=build(system)
+    seen=[]
+    now=[0.0]
+    def blocked(path):
+        seen.append(path)
+        now[0]+=3.0
+        raise CleanupHeld("No receipt")
+    monkeypatch.setattr(c,"clean",blocked)
+    cursor=CleanupCursor()
+    c.run_slice(cursor,monotonic=lambda:now[0])
+    assert seen==[str(paths[0])]
+    c.run_slice(cursor,monotonic=lambda:now[0])
+    c.run_slice(cursor,monotonic=lambda:now[0])
+    assert seen[-1]==str(paths[1])
