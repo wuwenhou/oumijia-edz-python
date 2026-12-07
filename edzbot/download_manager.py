@@ -22,6 +22,7 @@ from pathlib import Path
 from .state_v2 import StateError, StateV2
 
 from .limits_v2 import GIB, MAX_GROUP, RESERVE, PROCESS_HEADROOM
+from .disk_admission_v18 import note_blocked
 MAX_CHUNK = 4*1024**2
 VOLUME = re.compile(r"(.+\.7z)\.(\d{3,})$",re.I)
 BRANDS = (
@@ -141,6 +142,7 @@ class DownloadManager:
                 LEFT JOIN download_state d ON d.job_id=j.id
                 WHERE j.stage='download' AND j.state='queued' AND s.enabled=1
                 AND COALESCE(d.retry_at,0)<=?""",(now,)).fetchall()
+            disk_required=None
             for row in sorted(rows,key=lambda r:(priority(r["name"]),r["size_bytes"],r["id"])):
                 if row["size_bytes"]>MAX_GROUP:
                     self.db.conn.execute("UPDATE jobs SET state='held' WHERE id=?",(row["id"],))
@@ -152,11 +154,14 @@ class DownloadManager:
                         JOIN volume_plan v USING(chat_id,group_name) WHERE m.job_id=?""",(row["id"],)).fetchone()
                     if not group["admitted"]:
                         if group["total_bytes"]>available:
+                            disk_required=group["total_bytes"] if disk_required is None else min(disk_required,group["total_bytes"])
                             continue
                         self.db.conn.execute("UPDATE volume_plan SET admitted=1 WHERE chat_id=? AND group_name=?",(group["chat_id"],group["group_name"]))
                     elif available<0:
+                        disk_required=0
                         continue
                 elif row["size_bytes"]>available:
+                    disk_required=row["size_bytes"] if disk_required is None else min(disk_required,row["size_bytes"])
                     continue
                 # Reserve full file size conservatively even if a partial exists.
                 token=uuid.uuid4().hex
@@ -164,6 +169,8 @@ class DownloadManager:
                 self.db.conn.execute("""INSERT INTO download_state(job_id,reserved_bytes) VALUES(?,?)
                     ON CONFLICT(job_id) DO UPDATE SET reserved_bytes=excluded.reserved_bytes""",(row["id"],row["size_bytes"]))
                 return dict(row,token=token,state="active")
+            if disk_required is not None:
+                note_blocked("download",available,disk_required)
             return None
 
     def _assert_claim(self, job):
