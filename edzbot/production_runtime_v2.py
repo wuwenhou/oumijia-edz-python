@@ -25,7 +25,8 @@ from .rate_v4 import RatePolicy, SlotGap
 from .proof_checkpoint_v12 import ProofCheckpoints
 from .receipt_writer_v14 import ReceiptWriter
 from .update_publisher import UpdatePublisher
-from .cleanup_v2 import Cleanup
+from .cleanup_v2 import Cleanup, CleanupCursor
+from .scratch_cleanup import ScratchCleaner, ScratchCursor
 from .control_v2 import Control
 from .control_dashboard_v2 import Dashboard, ControlUI
 from .held_export import HeldExporter
@@ -346,6 +347,11 @@ async def run(db,data,owner,stop=None):
                 else:
                     await stop.sleep(max(idle,cooldown(db)) if name.startswith(('reader','publisher','verifier','reconciler')) else idle)
         local_lock=profiler.lock("local")
+        sliced_cleanup=os.getenv("EDZ_CLEANUP_SLICE_V19","false").lower()=="true"
+        cleanup_cursor=CleanupCursor()
+        scratch_cursor=ScratchCursor()
+        log(stage="cleanup_slice_v19",enabled=sliced_cleanup,scan_limit=64,
+            scratch_scan_limit=16,soft_seconds=2.0,scratch_cleaned_only=sliced_cleanup)
         async def process():
             if not name_ready(db,dest):
                 return None
@@ -361,7 +367,21 @@ async def run(db,data,owner,stop=None):
                 return None
             def job():
                 own=StateV2(data/"state-v2.sqlite3")
-                try: return Cleanup(own,incoming,work,dest,enabled=True,caption_duplicates=caption_duplicates,filename_only=True).run_once()
+                try:
+                    cleaner=Cleanup(own,incoming,work,dest,enabled=True,caption_duplicates=caption_duplicates,filename_only=True)
+                    return cleaner.run_slice(cleanup_cursor) if sliced_cleanup else cleaner.run_once()
+                finally: own.close()
+            async with local_lock:
+                if stop.requested: return None
+                result=await asyncio.to_thread(job)
+            return len(result) or None
+        async def clean_scratch():
+            if not name_ready(db,dest):
+                return None
+            def job():
+                own=StateV2(data/"state-v2.sqlite3")
+                try:
+                    return ScratchCleaner(own,work,enabled=True,cleaned_only=True).sweep_slice(scratch_cursor)
                 finally: own.close()
             async with local_lock:
                 if stop.requested: return None
@@ -616,7 +636,7 @@ async def run(db,data,owner,stop=None):
         tasks.extend([asyncio.create_task(worker("dispatcher",dispatch_tick,1)),
             asyncio.create_task(worker("rate",rate_tick,5)),
             asyncio.create_task(worker("reconciler",reconcile_pending,5)),
-            asyncio.create_task(worker("cleanup",clean,10)),
+            asyncio.create_task(worker("cleanup",clean,1 if sliced_cleanup else 10)),
             asyncio.create_task(worker("volumes",volumes,300)),
             asyncio.create_task(worker("status",report,900)),
             asyncio.create_task(worker("backup",backup,3600)),
@@ -624,6 +644,8 @@ async def run(db,data,owner,stop=None):
             asyncio.create_task(worker("caption_fill",fill_caption,10)),
             asyncio.create_task(worker("filename_index",filename_index,60)),
             asyncio.create_task(worker("control",control_poll,1))])
+        if sliced_cleanup:
+            tasks.append(asyncio.create_task(worker("scratch_cleanup",clean_scratch,5)))
         if profiler.enabled:
             tasks.append(asyncio.create_task(worker("performance_report",performance_report,60)))
         stop.ready=True
