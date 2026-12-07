@@ -12,6 +12,8 @@ import re
 import shutil
 import subprocess
 
+from .performance_v18 import note_archive_hash_read
+
 
 @dataclass(frozen=True)
 class Member:
@@ -170,4 +172,5 @@ def sha256_file(path: Path) -> str:
     with path.open('rb') as f:
         for chunk in iter(lambda: f.read(4*1024*1024), b''):
             digest.update(chunk)
+            note_archive_hash_read(len(chunk))
     return digest.hexdigest()
