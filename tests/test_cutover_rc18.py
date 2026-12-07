@@ -1,0 +1,63 @@
+"""Offline cutover configuration tests; never contact a Docker daemon."""
+import contextlib
+import importlib.util
+import io
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+path=Path(__file__).resolve().parents[1]/"scripts"/"cutover_rc18.py"
+spec=importlib.util.spec_from_file_location("cutover_rc18",path)
+cutover=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cutover)
+
+
+class CutoverEnvironment(unittest.TestCase):
+    def test_multiline_and_duplicate_environment_preserved(self):
+        old={"Config":{"Env":["SECRET=line1\nline2\r","A=first","A=second",
+                              "EMPTY=","EQUALS=a=b","EDZ_HASH_CONTEXT_V18=false",
+                              "EDZ_HASH_CONTEXT_V18=true"]}}
+        output=io.StringIO()
+        with contextlib.redirect_stdout(output):
+            actual=cutover.candidate_env(old)
+        self.assertEqual(actual[:5],old["Config"]["Env"][:5])
+        self.assertEqual([e for e in actual if e.startswith("EDZ_HASH_CONTEXT_V18=")],
+                         ["EDZ_HASH_CONTEXT_V18=true"])
+        self.assertNotIn("SECRET",output.getvalue())
+        self.assertNotIn("line1",output.getvalue())
+        self.assertNotIn("second",output.getvalue())
+        self.assertIn("duplicate_keys= 2",output.getvalue())
+
+    def test_identical_duplicates_can_be_normalized(self):
+        self.assertTrue(cutover.equivalent_env(["A=x","B=y","A=x"],["B=y","A=x"]))
+
+    def test_conflicting_duplicates_or_mutated_values_rejected(self):
+        original=["A=x","A=y","B=first\nsecond"]
+        for changed in (["A=y","B=first\nsecond"],
+                        ["A=y","A=x","B=first\nsecond"],
+                        ["A=x","A=y","B=firstsecond"]):
+            self.assertFalse(cutover.equivalent_env(original,changed))
+
+    def test_malformed_entries_rejected_without_values(self):
+        for entry in ("invalid","=secret","A=secret\x00"):
+            with self.assertRaises(RuntimeError) as exc:
+                cutover.environment_groups([entry])
+            self.assertNotIn("secret",str(exc.exception))
+
+    def test_preflight_does_not_stop_or_start_runtime(self):
+        old={"Id":"old"}
+        candidate={"Id":"new"}
+        image=[{"Config":{"Labels":{"org.opencontainers.image.revision":cutover.REV}}}]
+        with patch.object(cutover,"inspect",side_effect=[old,None,candidate]), \
+             patch.object(cutover,"assert_layout"), \
+             patch.object(cutover,"assert_no_other_owner"), \
+             patch.object(cutover.shutil,"disk_usage") as disk, \
+             patch.object(cutover,"docker",return_value=cutover.json.dumps(image)) as docker, \
+             patch.object(cutover,"validate_candidate") as validate, \
+             patch.object(cutover,"status"), \
+             patch.object(cutover,"create_candidate") as create:
+            disk.return_value.free=10*1024**3
+            cutover.preflight()
+            validate.assert_called_once_with(old,candidate)
+            create.assert_not_called()
+            docker.assert_called_once_with("image","inspect",cutover.NEW_IMAGE)
