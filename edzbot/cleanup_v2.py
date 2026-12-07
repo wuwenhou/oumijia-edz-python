@@ -48,10 +48,10 @@ class CleanupCursor:
             predicate="1=1"
         else:
             table="jobs"
-            predicate="stage='download' AND state='done'"
+            predicate="t.stage='download' AND t.state='done'"
         if self.high[source] is None:
             self.high[source]=db.conn.execute(
-                f"SELECT COALESCE(MAX(id),0) FROM {table} WHERE {predicate}").fetchone()[0]
+                f"SELECT COALESCE(MAX(t.id),0) FROM {table} t WHERE {predicate}").fetchone()[0]
         # Bound raw rows, including already-cleaned rows, not just successful
         # deletes. IDs are indexed; avoid sorting the full 52k-path union.
         rows=db.conn.execute(f"""SELECT t.id,t.path,c.state AS cleanup_state
