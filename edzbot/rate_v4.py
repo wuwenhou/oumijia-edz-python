@@ -1,11 +1,13 @@
 """Persistent destination pacing. Never erase or shorten Telegram cooldowns."""
 from __future__ import annotations
+import asyncio
 import math
 import time
 
 class RatePolicy:
-    def __init__(self,db,*,default=12,minimum=12,clock=time.time):
+    def __init__(self,db,*,default=12,minimum=12,clock=time.time,slot_gap=None):
         self.db,self.clock=db,clock
+        self.slot_gap=slot_gap
         self.default,self.minimum=float(default),float(minimum)
         if not (math.isfinite(self.default) and math.isfinite(self.minimum) and 1.2<=self.minimum<=self.default<=3600):
             raise ValueError("Approved pacing range: 1.2 <= minimum <= default <= 3600")
@@ -36,7 +38,8 @@ class RatePolicy:
     @property
     def interval(self): return self._bound(self._get("v4_interval"))
     def status(self):
-        return f"Khoảng gửi chung: {self.interval:g}s; tối thiểu đã cấu hình: {self.minimum:g}s; AUTO={'MAX' if self._get('v8_max_mode') else ('ON' if self._get('v4_auto') else 'OFF')}; target={self._bound(self._get('v4_target')):g}s; cooldown={max(0,int(self._get('flood_until')-self.clock()))}s; chờ thử xác minh={max(0,int(self._get('v5_proof_until')-self.clock()))}s"
+        slot_text=f"; nghỉ riêng mỗi bot: {self.slot_gap.interval:g}s" if self.slot_gap is not None else ""
+        return f"Khoảng gửi chung: {self.interval:g}s; tối thiểu đã cấu hình: {self.minimum:g}s; AUTO={'MAX' if self._get('v8_max_mode') else ('ON' if self._get('v4_auto') else 'OFF')}; target={self._bound(self._get('v4_target')):g}s; cooldown={max(0,int(self._get('flood_until')-self.clock()))}s; chờ thử xác minh={max(0,int(self._get('v5_proof_until')-self.clock()))}s{slot_text}"
     def command(self,args):
         if not args: return self.status()
         if len(args)!=1: raise ValueError("Dùng /limit [số giây|auto|max|reset]")
@@ -130,3 +133,30 @@ def record_read_flood(db,deadline):
     if previous is None or deadline>previous[0]:
         db.conn.execute("INSERT INTO scanner_control VALUES('v10_read_flood_until',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(deadline,))
     db.conn.execute("INSERT INTO scanner_control VALUES('flood_until',?) ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)",(deadline,))
+
+class SlotGap:
+    """Independent minimum quiet period after each slot's work outcome.
+    Uses monotonic time, not a remote rate allowance. Shared destination
+    pacing and every persisted server deadline remain authoritative.
+    Each production slot has exactly one send coroutine.
+    """
+    def __init__(self,interval=0.5,*,clock=time.monotonic,sleep=asyncio.sleep):
+        self.interval=float(interval)
+        if not math.isfinite(self.interval) or not 0.5<=self.interval<=3600:
+            raise ValueError("Bot gap must be 0.5..3600 seconds")
+        self.clock,self.sleep=clock,sleep
+        self.next_at={slot:0.0 for slot in range(1,5)}
+    async def run(self,slot,operation):
+        if slot not in self.next_at:
+            raise ValueError("Invalid publisher slot")
+        while (remaining:=self.next_at[slot]-self.clock())>0:
+            await self.sleep(remaining)
+        # The operation rechecks global admission and cooldown after the wait.
+        try:
+            result=await operation()
+        except BaseException:
+            self.next_at[slot]=self.clock()+self.interval
+            raise
+        if result is not None:
+            self.next_at[slot]=self.clock()+self.interval
+        return result

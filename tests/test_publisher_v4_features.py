@@ -247,3 +247,47 @@ class Features(unittest.TestCase):
             self.assertEqual(rate.tick(queue),"backoff")
             self.assertEqual(rate.interval,18)
         finally: db.close()
+
+    def test_slot_gap_independent_minimum_after_outcome(self):
+        from edzbot.rate_v4 import SlotGap
+        now=[100.]
+        waits=[]
+        async def sleep(seconds):
+            waits.append(seconds)
+            now[0]+=seconds
+        gap=SlotGap(.5,clock=lambda:now[0],sleep=sleep)
+        seen=[]
+        async def send(slot):
+            seen.append((slot,now[0]))
+            return "awaiting_verification"
+        async def run():
+            await gap.run(1,lambda:send(1))
+            await gap.run(2,lambda:send(2))
+            await gap.run(1,lambda:send(1))
+            await gap.run(3,lambda:send(3))
+            await gap.run(4,lambda:send(4))
+        asyncio.run(run())
+        self.assertEqual(waits,[.5])
+        self.assertEqual(seen,[(1,100.),(2,100.),(1,100.5),(3,100.5),(4,100.5)])
+    def test_slot_gap_rechecks_admission_after_delay(self):
+        from edzbot.rate_v4 import SlotGap
+        from edzbot.source_scanner import ScanCooldown
+        now=[100.]
+        db=StateV2(self.root/"state.sqlite")
+        try:
+            from edzbot.telegram_publish_transport_v2 import SendPacer
+            pacer=SendPacer(db,2)
+            async def sleep(seconds):
+                now[0]+=seconds
+                db.conn.execute("INSERT INTO scanner_control VALUES('flood_until',?)",(__import__('time').time()+60,))
+            gap=SlotGap(.5,clock=lambda:now[0],sleep=sleep)
+            async def operation():
+                pacer.check()
+                return "awaiting_verification"
+            async def run():
+                await gap.run(1,operation)
+                with self.assertRaises(ScanCooldown):
+                    await gap.run(1,operation)
+            asyncio.run(run())
+            self.assertEqual(gap.next_at[1],101.)
+        finally: db.close()

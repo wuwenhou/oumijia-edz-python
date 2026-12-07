@@ -21,7 +21,7 @@ from .download_manager import DownloadManager
 from .processor_v2 import Processor
 from .publisher_v2 import Publisher, set_publish_enabled, _inventory_ready, publication_in_flight
 from .publisher_v4 import AckQueue, VerificationWorker, Dispatcher
-from .rate_v4 import RatePolicy
+from .rate_v4 import RatePolicy, SlotGap
 from .update_publisher import UpdatePublisher
 from .cleanup_v2 import Cleanup
 from .control_v2 import Control
@@ -114,7 +114,9 @@ async def run(db,data,owner):
         if int(os.environ["READER_USER_ID_1"])==int(os.environ["READER_USER_ID_2"]):
             raise StateError("Reader identities must differ")
         _,api_id,api_hash=configuration(1)
-        rate=RatePolicy(db,default=float(os.getenv('EDZ_SEND_INTERVAL_SECONDS','12')),minimum=float(os.getenv('EDZ_MIN_SEND_INTERVAL_SECONDS','12')))
+        slot_gap=SlotGap(float(os.getenv("EDZ_BOT_INTERVAL_SECONDS","0.5")))
+        rate=RatePolicy(db,default=float(os.getenv('EDZ_SEND_INTERVAL_SECONDS','12')),minimum=float(os.getenv('EDZ_MIN_SEND_INTERVAL_SECONDS','12')),slot_gap=slot_gap)
+        log(stage="slot_gap_v11",seconds=slot_gap.interval,shared_destination_guard=True)
         buffered=os.getenv('EDZ_BUFFERED_PUBLISH','false').lower()=='true'
         pacer=SendPacer(db,rate.interval,destination=dest,policy=rate,buffered=buffered)
         fast_path=os.getenv('EDZ_FAST_PATH','false').lower()=='true'
@@ -467,6 +469,8 @@ async def run(db,data,owner):
                         if after>before:
                             with db.tx(): queue.note_proof_flood(after)
         async def send(p,u):
+            return await slot_gap.run(p.slot,lambda:send_once(p,u))
+        async def send_once(p,u):
             if inventory_busy or not name_ready(db,dest) or cooldown(db) or queue.send_held():
                 return None
             # Manual updates still require synchronous proof. Do not run them
@@ -497,7 +501,7 @@ async def run(db,data,owner):
             stale=supervisor.watchdog()
             if stale: log(worker="watchdog",stale=stale)
             status=stat(db,dest)
-            log(worker="status",**status,**queue.stats())
+            log(worker="status",v11_bot_gap_seconds=slot_gap.interval,**status,**queue.stats())
             log(worker="caption_fill_status",counts={r[0]:r[1] for r in db.conn.execute("SELECT state,count(*) FROM caption_fill_queue GROUP BY state")})
             if not cooldown(db):
                 await control_ui.show("home")
