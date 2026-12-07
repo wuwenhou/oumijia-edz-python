@@ -57,7 +57,7 @@ def environment_groups(entries):
     # Retain order of repeated values for each key. Never print values or keys.
     groups={}
     for entry in entries:
-        require(isinstance(entry,str) and "=" in entry and "\\x00" not in entry,
+        require(isinstance(entry,str) and "=" in entry and "\x00" not in entry,
                 "Invalid environment entry")
         key,value=entry.split("=",1)
         require(bool(key),"Empty environment key")
@@ -70,7 +70,7 @@ def candidate_env(old):
     groups=environment_groups(entries)
     print("ENV_LAYOUT entries=",len(entries),
           "duplicate_keys=",sum(len(v)>1 for v in groups.values()),
-          "multiline_values=",sum("\\n" in v or "\\r" in v for vs in groups.values() for v in vs),
+          "multiline_values=",sum("\n" in v or "\r" in v for vs in groups.values() for v in vs),
           flush=True)
     # Do not normalize, strip or rewrite unmodified credentials/configuration.
     result=[entry for entry in entries if entry.split("=",1)[0] not in FLAGS]
