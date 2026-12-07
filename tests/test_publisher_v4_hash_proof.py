@@ -177,3 +177,87 @@ class HashProof(unittest.TestCase):
         self.reader.chunks=chunks
         with self.assertRaises(FloodPremiumWaitError): self.local()
         self.adapter.verify.assert_not_awaited()
+
+    def test_checkpoint_resume_after_flood_and_exact_full_hash(self):
+        class Cache:
+            value=None
+            def load(self): return self.value
+            def save(self,*value): self.value=value
+            def clear(self): self.value=None
+        cache=Cache()
+        first=AsyncMock(side_effect=[[entry(0,b"abc")],FloodPremiumWaitError()])
+        with self.assertRaises(FloodPremiumWaitError):
+            asyncio.run(compare_ranges(first,self.path,6,self.sha,lambda:None,checkpoint=cache))
+        self.assertEqual(cache.value[0],3)
+        retry=AsyncMock(return_value=[entry(3,b"def")])
+        asyncio.run(compare_ranges(retry,self.path,6,self.sha,lambda:None,checkpoint=cache))
+        self.assertEqual([c.args[0] for c in retry.call_args_list],[3])
+        self.assertIsNone(cache.value)
+
+    def test_checkpoint_stale_local_or_wrong_digest_never_skips_ranges(self):
+        from edzbot.hash_proof_v6 import fingerprint
+        class Cache:
+            def load(self): return self.value
+            def save(self,*value): self.value=value
+            def clear(self): self.value=None
+        for fp,digest in ((fingerprint(self.path.stat()),"0"*64),
+                         ((0,0,6,0,0),hashlib.sha256(b"abc").hexdigest())):
+            cache=Cache()
+            cache.value=(3,digest,fp)
+            fetch=AsyncMock(return_value=[entry(0,self.data)])
+            asyncio.run(compare_ranges(fetch,self.path,6,self.sha,lambda:None,checkpoint=cache))
+            self.assertEqual(fetch.call_args.args[0],0)
+            self.assertIsNone(cache.value)
+
+    def test_checkpoint_tail_partial_never_saved_as_hash_prefix(self):
+        class Cache:
+            value=None
+            def load(self): return self.value
+            def save(self,*value): self.value=value
+            def clear(self): self.value=None
+        cache=Cache()
+        async def limited(offset):
+            yield b"d"
+            raise FloodPremiumWaitError()
+        with self.assertRaises(FloodPremiumWaitError):
+            asyncio.run(compare_ranges(AsyncMock(side_effect=[[entry(0,b"abc")],[]]),
+                self.path,6,self.sha,lambda:None,tail=limited,checkpoint=cache))
+        self.assertEqual(cache.value[0],3)
+        self.assertEqual(cache.value[1],hashlib.sha256(b"abc").hexdigest())
+
+    def test_checkpoint_sqlite_restart_and_remote_binding(self):
+        import sqlite3
+        from contextlib import contextmanager
+        from edzbot.proof_checkpoint_v12 import ProofCheckpoints
+        class DB:
+            def __init__(self,path):
+                self.conn=sqlite3.connect(path,isolation_level=None)
+                self.conn.execute("PRAGMA foreign_keys=ON")
+            @contextmanager
+            def tx(self):
+                self.conn.execute("BEGIN IMMEDIATE")
+                try:
+                    yield
+                    self.conn.execute("COMMIT")
+                except BaseException:
+                    self.conn.execute("ROLLBACK")
+                    raise
+        dbpath=self.path.parent/"cache.sqlite"
+        db=DB(dbpath)
+        db.conn.execute("CREATE TABLE publish_attempts(token TEXT PRIMARY KEY,stage TEXT)")
+        db.conn.execute("INSERT INTO publish_attempts VALUES(?,'ambiguous')",(self.token,))
+        def bind(store,doc):
+            return store.bind(self.token,-2001,100,doc,self.msg.raw_text,"A.edz",self.sha,6,self.path)
+        cache=bind(ProofCheckpoints(db),self.doc)
+        cache.save(3,hashlib.sha256(b"abc").hexdigest(),(1,2,6,4,5))
+        db.conn.close()
+        db=DB(dbpath)
+        try:
+            store=ProofCheckpoints(db)
+            self.assertEqual(bind(store,self.doc).load()[0],3)
+            changed=NS(id=999,access_hash=456)
+            self.assertIsNone(bind(store,changed).load())
+            db.conn.execute("DELETE FROM publish_attempts")
+            self.assertEqual(db.conn.execute("SELECT count(*) FROM publisher_v12_prefix").fetchone()[0],0)
+        finally:
+            db.conn.close()

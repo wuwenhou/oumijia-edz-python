@@ -80,10 +80,11 @@ class SendPacer:
                 self.db.conn.execute("INSERT INTO scanner_control VALUES('next_send',?) ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)",(time.time()+interval,))
 
 class TelegramPublisherTransport:
-    def __init__(self,bot,peer,reader,destination,pacer,*,fast_path=False,hash_proof=False):
+    def __init__(self,bot,peer,reader,destination,pacer,*,fast_path=False,hash_proof=False,proof_checkpoints=None):
         self.bot,self.peer,self.reader,self.dest,self.pacer=bot,peer,reader,destination,pacer
         self.fast_path=bool(fast_path)
         self.hash_proof=bool(hash_proof)
+        self.proof_checkpoints=proof_checkpoints
         self.unavailable_sources={}
     async def _prepare_upload(self,path):
         # upload_file transfers bytes to temporary Telegram storage, but
@@ -224,8 +225,11 @@ class TelegramPublisherTransport:
             if not callable(method):
                 method=self.reader.chunks
             return method(destination,message_id,msg.document.id,offset)
+        checkpoint=(self.proof_checkpoints.bind(request_token,destination,message_id,msg.document,
+            msg.raw_text,msg.file.name,sha,size,path) if self.proof_checkpoints is not None else None)
         try:
-            await verify_document(self.reader,msg.document,path,size,sha,self.pacer.check_cooldown,tail=tail_reader)
+            await verify_document(self.reader,msg.document,path,size,sha,self.pacer.check_cooldown,
+                tail=tail_reader,checkpoint=checkpoint)
         except HashUnavailable:
             # Unsupported or incomplete API response is not proof. Use the
             # existing full remote byte verifier; never on a wait or mismatch.

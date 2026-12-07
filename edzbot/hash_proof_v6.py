@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import re
 from telethon.tl.functions.upload import GetFileHashesRequest
 from telethon.tl.types import InputDocumentFileLocation
 from .publisher_v2 import PublishHeld
@@ -18,17 +19,49 @@ UNSUPPORTED={"MethodInvalidError","BotMethodInvalidError","LocationInvalidError"
 
 MAX_TAIL=1024*1024
 
-async def compare_ranges(fetch,path,size,expected,check,*,tail=None):
+
+def fingerprint(s):
+    return (s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
+
+async def compare_ranges(fetch,path,size,expected,check,*,tail=None,checkpoint=None):
     if type(size) is not int or size<=0:
         raise PublishHeld("Invalid proof size")
     offset=0
     full=hashlib.sha256()
     calls=0
+    prefix=None
+    before=None
     try:
         with open(path,"rb") as stream:
             before=os.fstat(stream.fileno())
             if before.st_size!=size:
                 raise PublishHeld("Local size changed")
+            # Re-read the cached prefix locally; never trust a serialized hash
+            # state or an offset without matching file identity and prefix digest.
+            if checkpoint is not None:
+                saved=checkpoint.load()
+                if saved is not None:
+                    pos,digest,fp=saved
+                    if (type(pos) is int and 0<pos<size and fp==fingerprint(before)
+                        and isinstance(digest,str) and re.fullmatch(r"[0-9a-f]{64}",digest)):
+                        check()
+                        remaining=pos
+                        while remaining:
+                            chunk=await asyncio.to_thread(stream.read,min(remaining,1024*1024))
+                            if not chunk:
+                                raise PublishHeld("Cached prefix truncated")
+                            full.update(chunk)
+                            remaining-=len(chunk)
+                        if full.hexdigest()==digest:
+                            offset=pos
+                            prefix=(pos,digest,fp)
+                            log.warning("HASH_PROOF_RESUME covered=%d size=%d",offset,size)
+                        else:
+                            stream.seek(0)
+                            full=hashlib.sha256()
+                            checkpoint.clear()
+                    else:
+                        checkpoint.clear()
             while offset<size:
                 try:
                     check()
@@ -55,6 +88,8 @@ async def compare_ranges(fetch,path,size,expected,check,*,tail=None):
                             raise PublishHeld("Remote hash range differs from local bytes")
                         full.update(chunk)
                         offset+=length
+                        if checkpoint is not None and offset<size:
+                            prefix=(offset,full.hexdigest(),fingerprint(before))
                     if offset==start:
                         raise HashUnavailable("Hash response made no progress")
                 except HashUnavailable:
@@ -89,16 +124,35 @@ async def compare_ranges(fetch,path,size,expected,check,*,tail=None):
                     log.warning("HASH_PROOF_TAIL_COMPLETE offset=%d bytes=%d",tail_start,size-tail_start)
             after=os.fstat(stream.fileno())
             current=os.stat(path,follow_symlinks=False)
-            def fp(s): return (s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
-            if fp(before)!=fp(after) or fp(after)!=fp(current) or full.hexdigest()!=expected:
+            if fingerprint(before)!=fingerprint(after) or fingerprint(after)!=fingerprint(current) or full.hexdigest()!=expected:
                 raise PublishHeld("Local artifact changed during hash proof")
             check()
-    except Exception as exc:
+    except BaseException as exc:
+        # Store only contiguous positively matched server hash ranges, never
+        # partially read tails. No retry, deadline change or fallback on waits.
+        if checkpoint is not None:
+            transient=(isinstance(exc,(asyncio.CancelledError,TimeoutError,ConnectionError))
+                or type(exc).__name__ in ("FloodWaitError","FloodWait","FloodPremiumWaitError",
+                    "SlowModeWaitError","SlowModeWait","ScanCooldown"))
+            if transient:
+                if prefix is not None:
+                    try:
+                        if fingerprint(os.stat(path,follow_symlinks=False))==prefix[2]:
+                            checkpoint.save(*prefix)
+                            log.warning("HASH_PROOF_CHECKPOINT covered=%d size=%d",prefix[0],size)
+                        else:
+                            checkpoint.clear()
+                    except OSError:
+                        checkpoint.clear()
+            else:
+                checkpoint.clear()
         log.warning("HASH_PROOF_STOP type=%s covered=%d size=%d rpc=%d",type(exc).__name__,offset,size,calls)
         raise
+    if checkpoint is not None:
+        checkpoint.clear()
     log.warning("HASH_PROOF_COMPLETE covered=%d size=%d rpc=%d",offset,size,calls)
 
-async def verify_document(reader,document,path,size,expected,check,*,tail=None):
+async def verify_document(reader,document,path,size,expected,check,*,tail=None,checkpoint=None):
     location=InputDocumentFileLocation(id=document.id,access_hash=document.access_hash,
         file_reference=document.file_reference,thumb_size="")
     async def fetch(offset):
@@ -108,4 +162,4 @@ async def verify_document(reader,document,path,size,expected,check,*,tail=None):
             if type(exc).__name__ in UNSUPPORTED:
                 raise HashUnavailable(type(exc).__name__) from exc
             raise
-    await compare_ranges(fetch,path,size,expected,check,tail=tail)
+    await compare_ranges(fetch,path,size,expected,check,tail=tail,checkpoint=checkpoint)

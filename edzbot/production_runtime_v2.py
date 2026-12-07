@@ -22,6 +22,7 @@ from .processor_v2 import Processor
 from .publisher_v2 import Publisher, set_publish_enabled, _inventory_ready, publication_in_flight
 from .publisher_v4 import AckQueue, VerificationWorker, Dispatcher
 from .rate_v4 import RatePolicy, SlotGap
+from .proof_checkpoint_v12 import ProofCheckpoints
 from .update_publisher import UpdatePublisher
 from .cleanup_v2 import Cleanup
 from .control_v2 import Control
@@ -122,6 +123,8 @@ async def run(db,data,owner):
         fast_path=os.getenv('EDZ_FAST_PATH','false').lower()=='true'
         hash_proof=os.getenv('EDZ_HASH_PROOF','false').lower()=='true'
         log(stage="hash_proof_v6",enabled=hash_proof)
+        proof_checkpoints=ProofCheckpoints(db) if hash_proof and os.getenv("EDZ_PROOF_CHECKPOINT_V12","true").lower()=="true" else None
+        log(stage="proof_checkpoint_v12",enabled=proof_checkpoints is not None)
         dispatch=os.getenv("EDZ_DISPATCH_V10","true").lower()=="true"
         queue=AckQueue(db,max_files=64 if buffered else 8,
                        max_bytes=(4 if buffered else 2)*GIB,buffered=buffered,dispatcher=dispatch)
@@ -149,7 +152,7 @@ async def run(db,data,owner):
                         raise
                     peer=await asyncio.wait_for(bot.get_input_entity(username),90)
                 if utils.get_peer_id(peer)!=dest: raise StateError("Publisher destination mismatch")
-                adapters.append((TelegramPublisherTransport(bot,peer,readers[1],dest,pacer,fast_path=fast_path,hash_proof=hash_proof),2*GIB))
+                adapters.append((TelegramPublisherTransport(bot,peer,readers[1],dest,pacer,fast_path=fast_path,hash_proof=hash_proof,proof_checkpoints=proof_checkpoints),2*GIB))
                 log(worker=f"publisher{slot}",state="connected",transport="mtproto")
             except ValueError as exc:
                 # A fresh MTProto session may lack the private channel entity.
