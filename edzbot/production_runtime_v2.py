@@ -23,6 +23,7 @@ from .publisher_v2 import Publisher, set_publish_enabled, _inventory_ready, publ
 from .publisher_v4 import AckQueue, VerificationWorker, Dispatcher, PublisherLane
 from .rate_v4 import RatePolicy, SlotGap
 from .proof_checkpoint_v12 import ProofCheckpoints
+from .receipt_writer_v14 import ReceiptWriter
 from .update_publisher import UpdatePublisher
 from .cleanup_v2 import Cleanup
 from .control_v2 import Control
@@ -314,7 +315,7 @@ async def run(db,data,owner):
                 if name.startswith('publisher') and result=='awaiting_verification' and not cooldown(db):
                     # Yield fairly but do not impose another three-second delay after ACK.
                     await asyncio.sleep(0)
-                elif name.startswith('verifier') and result=='posted' and not cooldown(db):
+                elif name.startswith('verifier') and result in ('posted','buffered') and not cooldown(db):
                     await asyncio.sleep(0)
                 elif name=='verifier' and result is None and not cooldown(db):
                     queue.wake.clear()
@@ -366,6 +367,26 @@ async def run(db,data,owner):
             async with local_lock:
                 result=await asyncio.to_thread(job)
             log(worker=f"cleanup{slot}",result=result)
+        # Receipt writer owns only final positive confirmation commits.
+        # Claim, ACK, cooldown and cleanup-journal transactions stay immediate.
+        receipt_writer=None
+        cleanup_queues={p.slot:asyncio.Queue(maxsize=64) for p in publishers}
+        def notify_cleanup(slot,path):
+            try:
+                cleanup_queues[slot].put_nowait(path)
+            except asyncio.QueueFull:
+                log(worker=f"cleanup{slot}",result="maintenance_fallback")
+        async def clean_committed(slot):
+            try:
+                path=await asyncio.wait_for(cleanup_queues[slot].get(),1)
+            except TimeoutError:
+                return None
+            await clean_owned(slot,path)
+        if independent and os.getenv("EDZ_RECEIPT_WRITER_V14","true").lower()=="true":
+            receipt_writer=ReceiptWriter(db,publishers,data/"receipt-spool-v14",notify_cleanup)
+        log(stage="receipt_writer_v14",enabled=receipt_writer is not None,
+            capacity=256,batch_size=20,flush_seconds=0.5,scope="verified_receipts",
+            pending=len(receipt_writer.pending) if receipt_writer else 0)
         async def export_held():
             if not name_ready(db,dest):
                 return None
@@ -550,8 +571,12 @@ async def run(db,data,owner):
             tasks.append(asyncio.create_task(worker(f"publisher{i}",lambda p=p,u=u:send(p,u),1)))
         if independent:
             for p in publishers:
-                lane=PublisherLane(queue,p,verify_lock,clean_owned)
+                lane=PublisherLane(queue,p,verify_lock,clean_owned,writer=receipt_writer)
                 tasks.append(asyncio.create_task(worker(f"verifier{p.slot}",lane.run_once,1)))
+                if receipt_writer is not None:
+                    tasks.append(asyncio.create_task(worker(f"cleanup_lane{p.slot}",lambda slot=p.slot:clean_committed(slot),0)))
+            if receipt_writer is not None:
+                tasks.append(asyncio.create_task(worker("receipt_writer",receipt_writer.run_once,0)))
         else:
             tasks.append(asyncio.create_task(worker("verifier",verify_pending,1)))
         tasks.extend([asyncio.create_task(worker("dispatcher",dispatch_tick,1)),

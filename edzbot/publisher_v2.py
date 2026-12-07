@@ -270,20 +270,25 @@ class Publisher:
 
     def _confirm(self, token, receipt, size):
         with self.db.tx():
-            row=self._get(token)
-            if (not isinstance(receipt,RemoteReceipt) or receipt.destination_id!=self.dest
-                or not isinstance(receipt.message_id,int) or receipt.message_id<=0
-                or receipt.message_id!=row["candidate_message_id"]
-                or receipt.part_key!=row["part_key"] or receipt.sha256!=row["sha256"]
-                or receipt.size_bytes!=size):
-                raise PublishHeld("Remote receipt does not match artifact")
-            if row["stage"] not in ("sending","ambiguous"):
-                raise StateError("Invalid receipt stage")
-            commit_upload_receipt(self.db,self.dest,row,receipt,token,filename_only=self.filename_only)
-            self.db.conn.execute("UPDATE publish SET state='posted',updated_at=? WHERE token=?",(self.clock(),token))
-            self.db.conn.execute("UPDATE publish_attempts SET stage='posted',reason=NULL WHERE token=?",(token,))
-            if self.ack_queue is not None:
-                self.ack_queue.finish(token)
+            self._confirm_tx(token,receipt,size)
+
+    def _confirm_tx(self, token, receipt, size):
+        if not self.db.conn.in_transaction:
+            raise StateError("Confirmation requires transaction")
+        row=self._get(token)
+        if (not isinstance(receipt,RemoteReceipt) or receipt.destination_id!=self.dest
+            or not isinstance(receipt.message_id,int) or receipt.message_id<=0
+            or receipt.message_id!=row["candidate_message_id"]
+            or receipt.part_key!=row["part_key"] or receipt.sha256!=row["sha256"]
+            or receipt.size_bytes!=size):
+            raise PublishHeld("Remote receipt does not match artifact")
+        if row["stage"] not in ("sending","ambiguous"):
+            raise StateError("Invalid receipt stage")
+        commit_upload_receipt(self.db,self.dest,row,receipt,token,filename_only=self.filename_only)
+        self.db.conn.execute("UPDATE publish SET state='posted',updated_at=? WHERE token=?",(self.clock(),token))
+        self.db.conn.execute("UPDATE publish_attempts SET stage='posted',reason=NULL WHERE token=?",(token,))
+        if self.ack_queue is not None:
+            self.ack_queue.finish(token)
 
     async def execute(self, claim):
         token=claim["token"]
@@ -355,7 +360,7 @@ class Publisher:
             self._hold(token,exc,"ambiguous" if sending else "held")
             return "ambiguous" if sending else "held"
 
-    async def reconcile(self,token):
+    async def reconcile(self,token,*,receipt_sink=None):
         """No send call, no negative-evidence retries, even when search is empty."""
         row=self._get(token)
         if row["stage"]!="ambiguous":
@@ -381,6 +386,9 @@ class Publisher:
             operation=(verify_local(self.dest,mid,path,row["sha256"],size,token)
                        if verify_local is not None else self.adapter.verify(self.dest,mid))
             receipt=await asyncio.wait_for(operation,self.timeout)
+            if receipt_sink is not None:
+                await receipt_sink(self,token,receipt,size)
+                return "buffered"
             self._confirm(token,receipt,size)
             return "posted"
         except asyncio.CancelledError:

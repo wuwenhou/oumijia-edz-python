@@ -324,3 +324,85 @@ class V4(unittest.TestCase):
                 release.set()
                 await task
         self.run_async(scenario())
+
+    def test_v14_batch_receipts_commit_before_cleanup_and_no_reverify(self):
+        from edzbot.receipt_writer_v14 import ReceiptWriter
+        self.add(1,"A")
+        self.add(2,"B")
+        cleaned=[]
+        def notify(slot,path):
+            self.assertEqual(self.db.conn.execute("SELECT count(*) FROM upload_proofs").fetchone()[0],2)
+            cleaned.append(slot)
+        async def no_cleanup(slot,path):
+            self.fail("lane must not clean buffered receipt")
+        async def scenario():
+            await self.pubs[0].run_once()
+            await self.pubs[1].run_once()
+            writer=ReceiptWriter(self.db,self.pubs,self.root/"spool",notify,flush_seconds=0)
+            lock=asyncio.Lock()
+            lanes=[PublisherLane(self.q,p,lock,no_cleanup,writer=writer) for p in self.pubs]
+            self.assertEqual(await lanes[0].run_once(),"buffered")
+            self.assertEqual(await lanes[1].run_once(),"buffered")
+            self.assertIsNone(await lanes[0].run_once())
+            self.assertEqual(self.remote.verify_calls,2)
+            self.assertEqual(self.db.conn.execute("SELECT count(*) FROM upload_proofs").fetchone()[0],0)
+            self.assertEqual(cleaned,[])
+            self.assertEqual(self.q.stats()["v4_reserved"],2)
+            self.assertEqual(await writer.run_once(),2)
+            self.assertEqual(cleaned,[1,2])
+            self.assertEqual(self.q.stats()["v4_reserved"],0)
+            self.assertEqual(list((self.root/"spool").glob("*.json")),[])
+        self.run_async(scenario())
+
+    def test_v14_durable_replay_and_crash_after_commit(self):
+        from edzbot.receipt_writer_v14 import ReceiptWriter
+        self.add(1,"A")
+        notified=[]
+        async def no_cleanup(slot,path): self.fail("premature cleanup")
+        def notify(slot,path): notified.append(slot)
+        async def scenario():
+            await self.pubs[0].run_once()
+            root=self.root/"spool"
+            writer=ReceiptWriter(self.db,self.pubs,root,notify,flush_seconds=0)
+            lane=PublisherLane(self.q,self.pubs[0],asyncio.Lock(),no_cleanup,writer=writer)
+            self.assertEqual(await lane.run_once(),"buffered")
+            # Simulated process restart before SQLite commit.
+            replay=ReceiptWriter(self.db,self.pubs,root,notify,flush_seconds=0)
+            self.assertEqual(len(replay.tokens()),1)
+            self.assertEqual(len(replay.flush()),1)
+            self.assertEqual(notified,[])
+            # Simulated crash after COMMIT and before journal unlink.
+            again=ReceiptWriter(self.db,self.pubs,root,notify,flush_seconds=0)
+            self.assertEqual(await again.run_once(),1)
+            self.assertEqual(notified,[1])
+            self.assertEqual(self.remote.calls,1)
+            self.assertEqual(self.remote.verify_calls,1)
+            self.assertEqual(self.db.conn.execute("SELECT count(*) FROM upload_proofs").fetchone()[0],1)
+        self.run_async(scenario())
+
+    def test_v14_batch_rollback_keeps_spool_and_blocks_cleanup(self):
+        from unittest.mock import patch
+        from edzbot.receipt_writer_v14 import ReceiptWriter
+        import sqlite3
+        self.add(1,"A")
+        self.add(2,"B")
+        notified=[]
+        async def no_cleanup(slot,path): self.fail("premature cleanup")
+        async def scenario():
+            await self.pubs[0].run_once()
+            await self.pubs[1].run_once()
+            root=self.root/"spool"
+            writer=ReceiptWriter(self.db,self.pubs,root,lambda slot,path:notified.append(slot),flush_seconds=0)
+            lock=asyncio.Lock()
+            for p in self.pubs[:2]:
+                self.assertEqual(await PublisherLane(self.q,p,lock,no_cleanup,writer=writer).run_once(),"buffered")
+            with patch.object(self.pubs[1],"_confirm_tx",side_effect=sqlite3.OperationalError("test commit failure")):
+                with self.assertRaises(sqlite3.OperationalError):
+                    await writer.run_once()
+            self.assertEqual(notified,[])
+            self.assertEqual(len(list(root.glob("*.json"))),2)
+            self.assertEqual(self.db.conn.execute("SELECT count(*) FROM upload_proofs").fetchone()[0],0)
+            self.assertEqual(self.q.stats()["v4_reserved"],2)
+            self.assertEqual(await writer.run_once(),2)
+            self.assertEqual(notified,[1,2])
+        self.run_async(scenario())

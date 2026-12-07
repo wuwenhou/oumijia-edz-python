@@ -146,23 +146,25 @@ class AckQueue:
             ON CONFLICT(key) DO UPDATE SET value=0""")
         self.wake.set()
 
-    def due(self,slot=None):
+    def due(self,slot=None,exclude=()):
         if self.proof_delay():
             return None
+        skip=(" AND q.token NOT IN ("+",".join("?" for _ in exclude)+")") if exclude else ""
         return self.db.conn.execute("""SELECT q.token,a.slot,q.failures FROM publisher_v4_queue q
             JOIN publish_attempts a USING(token) WHERE q.ack_at IS NOT NULL
             AND q.next_verify_at<=? AND a.stage='ambiguous' AND a.candidate_message_id IS NOT NULL
-            AND (? IS NULL OR a.slot=?)
-            ORDER BY q.next_verify_at,q.ack_at,q.token LIMIT 1""",(self.clock(),slot,slot)).fetchone()
+            AND (? IS NULL OR a.slot=?)"""+skip+
+            " ORDER BY q.next_verify_at,q.ack_at,q.token LIMIT 1",(self.clock(),slot,slot,*exclude)).fetchone()
 
-    def due_unknown(self,slot=None):
+    def due_unknown(self,slot=None,exclude=()):
         if self.proof_delay():
             return None
+        skip=(" AND q.token NOT IN ("+",".join("?" for _ in exclude)+")") if exclude else ""
         return self.db.conn.execute("""SELECT q.token,a.slot,q.failures FROM publisher_v4_queue q
             JOIN publish_attempts a USING(token) WHERE q.ack_at IS NULL
             AND q.next_verify_at<=? AND a.stage='ambiguous'
-            AND (? IS NULL OR a.slot=?)
-            ORDER BY q.next_verify_at,a.started_at,q.token LIMIT 1""",(self.clock(),slot,slot)).fetchone()
+            AND (? IS NULL OR a.slot=?)"""+skip+
+            " ORDER BY q.next_verify_at,a.started_at,q.token LIMIT 1",(self.clock(),slot,slot,*exclude)).fetchone()
 
     def defer(self,token,failures):
         with self.db.tx():
@@ -218,9 +220,10 @@ class PublisherLane:
     use the existing shared reader proof lock and persisted cooldown. Cleanup
     happens outside that lock and may be retried by maintenance if blocked.
     """
-    def __init__(self,queue,publisher,proof_lock,cleanup):
+    def __init__(self,queue,publisher,proof_lock,cleanup,writer=None):
         self.queue,self.publisher=queue,publisher
         self.proof_lock,self.cleanup=proof_lock,cleanup
+        self.writer=writer
 
     async def run_once(self):
         p=self.publisher
@@ -229,15 +232,18 @@ class PublisherLane:
         async with self.proof_lock:
             if p._cooldown() or self.queue.proof_delay():
                 return None
-            row=self.queue.due(p.slot)
+            exclude=self.writer.tokens() if self.writer is not None else ()
+            row=self.queue.due(p.slot,exclude)
             if row is None:
                 # Give the owner's positive ACKs priority; unknown requests
                 # retain their token and their durable retry deadline.
-                row=self.queue.due_unknown(p.slot)
+                row=self.queue.due_unknown(p.slot,exclude)
             if row is None:
                 return None
             token=row["token"]
-            result=await p.reconcile(token)
+            result=await p.reconcile(token,receipt_sink=self.writer.submit if self.writer is not None else None)
+            if result=="buffered":
+                return result
             if result!="posted":
                 self.queue.defer(token,row["failures"])
                 return result
