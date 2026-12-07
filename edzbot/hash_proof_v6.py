@@ -8,6 +8,7 @@ from collections import OrderedDict
 from telethon.tl.functions.upload import GetFileHashesRequest
 from telethon.tl.types import InputDocumentFileLocation
 from .publisher_v2 import PublishHeld, ProofSliceYield
+from .performance_v18 import note_proof_read
 
 log=logging.getLogger(__name__)
 
@@ -33,6 +34,12 @@ def _remember_context(key,full):
     _LOCAL_CONTEXTS.move_to_end(key)
     while len(_LOCAL_CONTEXTS)>_MAX_LOCAL_CONTEXTS:
         _LOCAL_CONTEXTS.popitem(last=False)
+
+
+async def _read_local(stream,length):
+    chunk=await asyncio.to_thread(stream.read,length)
+    note_proof_read(len(chunk))
+    return chunk
 
 
 def fingerprint(s):
@@ -75,7 +82,7 @@ async def compare_ranges(fetch,path,size,expected,check,*,tail=None,checkpoint=N
                         else:
                             remaining=pos
                             while remaining:
-                                chunk=await asyncio.to_thread(stream.read,min(remaining,1024*1024))
+                                chunk=await _read_local(stream,min(remaining,1024*1024))
                                 if not chunk:
                                     raise PublishHeld("Cached prefix truncated")
                                 full.update(chunk)
@@ -111,7 +118,7 @@ async def compare_ranges(fetch,path,size,expected,check,*,tail=None,checkpoint=N
                             continue
                         if pos!=offset or pos+length>size:
                             raise HashUnavailable("Incomplete or overlapping range")
-                        chunk=await asyncio.to_thread(stream.read,length)
+                        chunk=await _read_local(stream,length)
                         if len(chunk)!=length or hashlib.sha256(chunk).digest()!=digest:
                             raise PublishHeld("Remote hash range differs from local bytes")
                         full.update(chunk)
@@ -154,7 +161,7 @@ async def compare_ranges(fetch,path,size,expected,check,*,tail=None,checkpoint=N
                                 break
                             if not isinstance(chunk,bytes) or not 0<len(chunk)<=size-offset:
                                 raise PublishHeld("Invalid remote tail length")
-                            local=await asyncio.to_thread(stream.read,len(chunk))
+                            local=await _read_local(stream,len(chunk))
                             if chunk!=local:
                                 raise PublishHeld("Remote tail differs from local bytes")
                             full.update(local)
@@ -172,7 +179,7 @@ async def compare_ranges(fetch,path,size,expected,check,*,tail=None,checkpoint=N
                 remaining=size
                 while remaining:
                     check()
-                    chunk=await asyncio.to_thread(stream.read,min(remaining,1024*1024))
+                    chunk=await _read_local(stream,min(remaining,1024*1024))
                     if not chunk:
                         raise PublishHeld("Final local hash truncated")
                     final.update(chunk)
