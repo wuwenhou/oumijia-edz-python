@@ -666,6 +666,9 @@ async def run_service(db,data,owner):
                 log(state="cooldown",seconds=round(delay))
                 await stop.sleep(delay)
             if not stop.requested:
+                if os.getenv("EDZ_CLEANUP_SLICE_V19","false").lower()=="true":
+                    from .cleanup_indexes_v19 import install
+                    log(stage="cleanup_indexes_v19",**install(db,data,reserve_bytes=RESERVE))
                 await supervise_startup(stop,run(db,data,owner,stop))
         except Exception as exc:
             record_flood(db,exc)
