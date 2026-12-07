@@ -71,3 +71,22 @@ class CutoverEnvironment(unittest.TestCase):
             actual=cutover.candidate_env(old)
         self.assertEqual(actual[:3],entries)
         self.assertIn("multiline_values= 0",output.getvalue())
+
+    def test_oom_unset_and_false_are_equivalent(self):
+        for a,b in ((None,False),(False,None),(None,None),(False,False),(True,True)):
+            with self.subTest(a=a,b=b):
+                self.assertEqual(cutover.host_config_differences(
+                    {"OomKillDisable":a},{"OomKillDisable":b}),[])
+        self.assertEqual(cutover.host_config_differences({},{"OomKillDisable":False}),[])
+
+    def test_oom_policy_changes_are_rejected(self):
+        for a,b in ((None,True),(False,True),(True,False),(True,None),(False,0),(False,"false")):
+            with self.subTest(a=a,b=b):
+                self.assertEqual(cutover.host_config_differences(
+                    {"OomKillDisable":a},{"OomKillDisable":b}),["OomKillDisable"])
+
+    def test_other_host_settings_are_not_normalized(self):
+        self.assertEqual(cutover.host_config_differences(
+            {"OomKillDisable":None,"Memory":5368709120,"ReadonlyRootfs":True},
+            {"OomKillDisable":False,"Memory":1073741824,"ReadonlyRootfs":False}),
+            ["Memory","ReadonlyRootfs"])
