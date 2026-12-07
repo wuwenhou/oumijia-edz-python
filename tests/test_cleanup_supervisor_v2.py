@@ -142,7 +142,8 @@ def test_replaced_inode_after_intent(system,monkeypatch):
     _,paths=build(system)
     inventory_receipt(db,"P1",1)
     original=c._finish_pending
-    def crash(path):
+    def crash(path,**kwargs):
+        # Simulate a crash before pending cleanup with either implementation.
         raise KeyboardInterrupt()
     monkeypatch.setattr(c,"_finish_pending",crash)
     with pytest.raises(KeyboardInterrupt):
