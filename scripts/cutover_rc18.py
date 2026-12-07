@@ -12,7 +12,9 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
-import tempfile
+import http.client
+import socket
+from urllib.parse import urlencode
 
 LIVE="edz-v2-production"
 OLD="edz-v2-production-rc17-rollback"
@@ -51,13 +53,61 @@ def require(condition,message):
         raise RuntimeError(message)
 
 
-def env_map(container):
-    env={}
-    for entry in container["Config"]["Env"]:
-        k,v=entry.split("=",1)
-        require(k not in env and "\n" not in v and "\r" not in v,"Unsupported environment format")
-        env[k]=v
-    return env
+def environment_groups(entries):
+    # Retain order of repeated values for each key. Never print values or keys.
+    groups={}
+    for entry in entries:
+        require(isinstance(entry,str) and "=" in entry and "\\x00" not in entry,
+                "Invalid environment entry")
+        key,value=entry.split("=",1)
+        require(bool(key),"Empty environment key")
+        groups.setdefault(key,[]).append(value)
+    return groups
+
+
+def candidate_env(old):
+    entries=old["Config"]["Env"]
+    groups=environment_groups(entries)
+    print("ENV_LAYOUT entries=",len(entries),
+          "duplicate_keys=",sum(len(v)>1 for v in groups.values()),
+          "multiline_values=",sum("\\n" in v or "\\r" in v for vs in groups.values() for v in vs),
+          flush=True)
+    # Do not normalize, strip or rewrite unmodified credentials/configuration.
+    result=[entry for entry in entries if entry.split("=",1)[0] not in FLAGS]
+    return result+[k+"="+v for k,v in FLAGS.items()]
+
+
+def equivalent_env(expected,actual):
+    # Distinct-key ordering is irrelevant. Identical repeated values may be
+    # normalized by Docker; conflicting duplicates must retain exact ordering.
+    def normalized(entries):
+        return {k:vs[:1] if all(v==vs[0] for v in vs) else vs
+                for k,vs in environment_groups(entries).items()}
+    return normalized(expected)==normalized(actual)
+
+
+class UnixHTTP(http.client.HTTPConnection):
+    def __init__(self):
+        super().__init__("localhost",timeout=30)
+
+    def connect(self):
+        self.sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect("/var/run/docker.sock")
+
+
+def engine(method,path,payload=None):
+    conn=UnixHTTP()
+    try:
+        body=None if payload is None else json.dumps(payload).encode("utf-8")
+        conn.request(method,path,body=body,headers={"Content-Type":"application/json"})
+        response=conn.getresponse()
+        data=response.read()
+        # Engine error body may include configuration; never print it.
+        require(200<=response.status<300,"Docker Engine API HTTP "+str(response.status))
+        return json.loads(data) if data else None
+    finally:
+        conn.close()
 
 
 def mount_set(container):
@@ -128,55 +178,69 @@ def backup(label):
             os.close(fd)
 
 
+def validate_candidate(old,new):
+    assert_layout(new,NEW_IMAGE,False)
+    require(new["Config"]["WorkingDir"]=="/app-rc18","Wrong source directory")
+    require(new["Config"]["Labels"].get("org.opencontainers.image.revision")==REV,
+            "Wrong candidate source revision")
+    require(equivalent_env(candidate_env(old),new["Config"]["Env"]),
+            "Candidate environment differs; no cutover")
+    h=old["HostConfig"]
+    expected=dict(h)
+    expected["RestartPolicy"]={"Name":"no","MaximumRetryCount":0}
+    actual=new["HostConfig"]
+    different=sorted(k for k in set(expected)|set(actual) if expected.get(k)!=actual.get(k))
+    require(not different,"HostConfig differs: "+",".join(different))
+    for key in ("User","Cmd","Entrypoint","Healthcheck","ExposedPorts","Volumes",
+                "StopSignal","StopTimeout","Tty","OpenStdin"):
+        require(new["Config"].get(key)==old["Config"].get(key),"Config differs: "+key)
+    require(new["State"]["Status"]=="created","Candidate has already been started")
+    print("CANDIDATE_CONFIG_OK",flush=True)
+
+
 def create_candidate(old):
-    env=env_map(old)
-    env.update(FLAGS)
     h=old["HostConfig"]
     require(h["RestartPolicy"]["Name"]=="unless-stopped","Unexpected RC17 restart policy")
     require(h["LogConfig"]["Type"]=="json-file","Unexpected log driver")
     require(h.get("SecurityOpt") and all(x in ("no-new-privileges","no-new-privileges:true") for x in h["SecurityOpt"]),"Unexpected security options")
     require(set(h.get("Tmpfs") or {})=={"/tmp"},"Unexpected tmpfs configuration")
-    # Private temporary file, never print the inherited tokens or API keys.
-    fd,path=tempfile.mkstemp(prefix="edz-rc18-env-",dir="/run")
-    try:
-        with os.fdopen(fd,"w") as f:
-            for k,v in env.items():
-                f.write(k+"="+v+"\n")
-        args=["create","--name",NEW,"--restart","unless-stopped","--read-only",
-              "--memory",str(h["Memory"]),"--cpus","2",
-              "--memory-swap",str(h["MemorySwap"]),
-              "--network",h["NetworkMode"],
-              "--log-driver",h["LogConfig"]["Type"],"--env-file",path,
-              "--tmpfs","/tmp:"+h["Tmpfs"]["/tmp"]]
-        for opt in h["SecurityOpt"]:
-            args+=["--security-opt",opt]
-        for key,value in h["LogConfig"]["Config"].items():
-            args+=["--log-opt",key+"="+value]
-        for bind in h["Binds"]:
-            args+=["-v",bind]
-        args += [NEW_IMAGE,*CMD]
-        docker(*args)
-    finally:
-        os.unlink(path)
-    new=inspect(NEW)
-    assert_layout(new,NEW_IMAGE,False)
-    require(new["Config"]["WorkingDir"]=="/app-rc18","Wrong source directory")
-    require(env_map(new)==env,"Candidate environment differs from approved configuration")
-    for key in ("Memory","MemorySwap","NanoCpus","ReadonlyRootfs","SecurityOpt","Tmpfs",
-                "LogConfig","RestartPolicy","NetworkMode","CapAdd","CapDrop","PidsLimit",
-                "Devices","PortBindings","Binds"):
-        require(new["HostConfig"].get(key)==h.get(key),"HostConfig differs: "+key)
-    print("CANDIDATE_CONFIG_OK",flush=True)
+    # JSON preserves newlines and exact values. No secret in argv or env file.
+    info=engine("GET","/info")
+    require(info.get("ID")==docker("info","--format","{{.ID}}"),
+            "Docker CLI and Engine socket do not refer to the same daemon")
+    config=dict(old["Config"])
+    # Docker-generated default hostnames must not be copied from an old ID.
+    if config.get("Hostname")==old["Id"][:12]:
+        config["Hostname"]=""
+    config.update(Image=NEW_IMAGE,WorkingDir="/app-rc18",Env=candidate_env(old))
+    config["Labels"]={**(config.get("Labels") or {}),"org.opencontainers.image.revision":REV}
+    config["HostConfig"]={**h,"RestartPolicy":{"Name":"no","MaximumRetryCount":0}}
+    engine("POST","/containers/create?"+urlencode({"name":NEW}),config)
+    validate_candidate(old,inspect(NEW))
 
 
-def deploy():
+def preflight():
     old=inspect(LIVE)
     assert_layout(old,OLD_IMAGE,True)
-    require(inspect(OLD,True) is None and inspect(NEW,True) is None,"Reserved container name already exists")
+    require(inspect(OLD,True) is None,"Rollback name already exists")
     image=json.loads(docker("image","inspect",NEW_IMAGE))[0]
     require(image["Config"]["Labels"]["org.opencontainers.image.revision"]==REV,"Wrong RC18 source revision")
     assert_no_other_owner({old["Id"]})
-    create_candidate(old)
+    require(shutil.disk_usage(DATA).free>=2*1024**3,"Insufficient free space for backup")
+    candidate=inspect(NEW,True)
+    if candidate is None:
+        create_candidate(old)
+    else:
+        validate_candidate(old,candidate)
+    status()
+    print("PREFLIGHT_COMPLETE: RC17 RUNNING; RC18 NEVER STARTED",flush=True)
+
+
+def deploy():
+    preflight()
+    old=inspect(LIVE)
+    assert_layout(old,OLD_IMAGE,True)
+    validate_candidate(old,inspect(NEW))
     print("STOPPING_RC17 (SIGINT, 120s timeout)",flush=True)
     docker("stop","--signal","SIGINT","--timeout","120",LIVE)
     stopped=inspect(LIVE)
@@ -188,6 +252,7 @@ def deploy():
     docker("rename",LIVE,OLD)
     docker("rename",NEW,LIVE)
     docker("start",LIVE)
+    docker("update","--restart=unless-stopped",LIVE)
     print("RC18_START_REQUESTED",flush=True)
     status()
 
@@ -224,14 +289,14 @@ def status():
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action",choices=("deploy","rollback","status"))
+    parser.add_argument("action",choices=("preflight","deploy","rollback","status"))
     args=parser.parse_args()
     require(os.geteuid()==0,"Run with sudo")
     os.umask(0o077)
     with open("/run/lock/oumijia-edz-runtime-install.lock","a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         try:
-            {"deploy":deploy,"rollback":rollback,"status":status}[args.action]()
+            {"preflight":preflight,"deploy":deploy,"rollback":rollback,"status":status}[args.action]()
         except Exception as exc:
             print("ABORT:",type(exc).__name__,str(exc),flush=True)
             print("Do not start another runtime until container and lock state are checked.",flush=True)
