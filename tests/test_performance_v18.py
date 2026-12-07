@@ -108,3 +108,44 @@ class PerformanceV18(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(p.snapshot()["process_io_delta"])
         p.io_reader=lambda:None
         self.assertIsNone(p.snapshot()["process_io_delta"])
+
+
+    async def test_v19_lock_owner_and_max_hold(self):
+        p=self.setup_profiler()
+        lock=p.lock("local")
+        async def op():
+            async with lock:
+                self.now+=3
+                snap=lock.snapshot()
+                self.assertEqual(snap["owner"],"cleanup")
+                self.assertEqual(snap["current_hold_seconds"],3)
+        await p.run("cleanup",op)
+        snap=lock.snapshot()
+        self.assertIsNone(snap["owner"])
+        self.assertEqual(snap["last_owner"],"cleanup")
+        self.assertEqual(snap["max_hold_seconds"],3)
+        async def other():
+            async with lock:
+                self.now+=1
+                self.assertEqual(lock.snapshot()["owner"],"processor")
+        await p.run("processor",other)
+        self.assertEqual(lock.snapshot()["max_hold_seconds"],3)
+        self.assertEqual(lock.snapshot()["last_owner"],"processor")
+
+    async def test_v19_thread_hash_attribution(self):
+        from edzbot.archive import sha256_file
+        p=self.setup_profiler()
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/"test.edz"
+            data=b"abc"*100
+            path.write_bytes(data)
+            async def op():
+                return await asyncio.to_thread(sha256_file,path)
+            for name in ("cleanup","scratch_cleanup","processor"):
+                self.assertEqual(await p.run(name,op),hashlib.sha256(data).hexdigest())
+            rows=p.snapshot()["workers"]
+            for name in ("cleanup","scratch_cleanup","processor"):
+                self.assertEqual(rows[name]["archive_hash_bytes"],len(data))
+                self.assertEqual(rows[name]["proof_local_bytes"],0)
+            sha256_file(path)
+            self.assertEqual(p.snapshot()["workers"]["cleanup"]["archive_hash_bytes"],len(data))
