@@ -7,6 +7,7 @@ must be maintained by the supervisor.
 from __future__ import annotations
 import hashlib
 import json
+import logging
 import os
 import stat
 import time
@@ -19,6 +20,9 @@ from .publisher_v2 import _inventory_ready
 from .filename_inventory_v2 import file_key, is_file_key, name_ready, publication_name_key
 from .state_v2 import StateError, StateV2
 from .scratch_cleanup import ScratchCleaner
+
+
+log=logging.getLogger(__name__)
 
 
 class CleanupHeld(StateError):
@@ -194,6 +198,7 @@ class Cleanup:
         path=self._path(path)
         existing=self.db.conn.execute("SELECT * FROM cleanup_journal WHERE path=?",(str(path),)).fetchone()
         checked=None
+        fresh_verified=None
         if existing is None:
             sha,parts=self._evidence(path)
             if not path.exists():
@@ -219,23 +224,41 @@ class Cleanup:
                     raise CleanupHeld("File changed before delete intent")
                 self.db.conn.execute("INSERT INTO cleanup_journal VALUES(?,?,?,?,?,'pending',NULL,?)",
                     (str(path),sha,st.st_size,st.st_dev,st.st_ino,self.clock()))
+                if os.getenv("EDZ_CLEANUP_REUSE_V18","false").lower()=="true":
+                    fresh_verified=checked
+        # Never persist or reuse verification across an interrupted invocation.
+        if fresh_verified is not None:
+            return self._finish_pending(path,verified=fresh_verified)
         return self._finish_pending(path)
 
     @staticmethod
     def _identity(st):
         return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
 
-    def _finish_pending(self,path):
+    def _finish_pending(self,path,*,verified=None):
         # Hash outside the transaction, then fence claims and recheck inode.
+        # Only the same invocation that just committed a fresh intent may
+        # reuse its local verification. Recovery always takes the old path.
+        path=self._path(path)
         sha,parts=self._evidence(path)
-        checked=self._stat_verified(path,sha,parts) if path.exists() else None
+        if verified is not None:
+            if verified[:2]!=(sha,parts) or not path.exists():
+                raise CleanupHeld("Delete evidence changed after fresh intent")
+            checked=verified[2]
+            if self._identity(checked)!=self._identity(path.lstat()):
+                raise CleanupHeld("File changed after fresh intent")
+        else:
+            checked=self._stat_verified(path,sha,parts) if path.exists() else None
+        evidence=(sha,parts)
         with self.db.tx():
             row=self.db.conn.execute("SELECT * FROM cleanup_journal WHERE path=?",(str(path),)).fetchone()
             if row is None or row["state"]!="pending":
                 raise CleanupHeld("No pending delete intent")
             sha,parts=self._evidence(path)
-            if sha!=row["sha256"]:
+            if sha!=row["sha256"] or evidence!=(sha,parts):
                 raise CleanupHeld("Delete intent identity changed")
+            if verified is not None and not path.exists():
+                raise CleanupHeld("File disappeared after fresh intent")
             if path.exists():
                 st=path.lstat()
                 if checked is None or self._identity(st)!=self._identity(checked):
@@ -245,7 +268,9 @@ class Cleanup:
                 path.unlink()
             _fsync_dir(path.parent)
             self.db.conn.execute("UPDATE cleanup_journal SET state='cleaned',reason=NULL,updated_at=? WHERE path=?",(self.clock(),str(path)))
-            return "cleaned"
+        if verified is not None:
+            log.info("CLEANUP_V18_REUSED_LOCAL_PROOF bytes=%d",checked.st_size)
+        return "cleaned"
 
     def recover_pending(self):
         """Retry durable intents; keep unsafe cases pending for review."""
