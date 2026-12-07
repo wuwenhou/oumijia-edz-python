@@ -25,6 +25,9 @@ MAX_TAIL=1024*1024
 # remote proof identity remain mandatory.
 _LOCAL_CONTEXTS=OrderedDict()
 _MAX_LOCAL_CONTEXTS=64
+# Benchmark crossover at 24 MiB with 8 x 1 MiB ranges per turn.
+# Keep a conservative margin before paying for an extra full-file hash.
+_MIN_CONTEXT_BYTES=32*1024**2
 
 def _context_key(path,expected,saved):
     return (os.path.abspath(path),expected,saved[0],saved[1],saved[2])
@@ -57,7 +60,8 @@ async def compare_ranges(fetch,path,size,expected,check,*,tail=None,checkpoint=N
     before=None
     cached_used=False
     context_enabled=(os.getenv("EDZ_HASH_CONTEXT_V18","false").lower()=="true"
-                     and slice_budget is not None)
+                     and slice_budget is not None
+                     and size>=_MIN_CONTEXT_BYTES)
     try:
         with open(path,"rb") as stream:
             before=os.fstat(stream.fileno())
