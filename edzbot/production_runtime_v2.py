@@ -34,6 +34,7 @@ from .bot_api_runtime_v2 import BotAPIPublisher, BotAPI
 from .volume_runtime_v2 import plan_observed
 from .limits_v2 import GIB, RESERVE, PROCESS_HEADROOM
 from .disk_admission_v18 import snapshot as disk_admission_snapshot
+from .performance_v18 import Profiler
 from .filename_inventory_v2 import index_filenames, name_ready, reuse_part_inventory, record_name
 
 def log(**fields):
@@ -302,13 +303,15 @@ async def run(db,data,owner):
         with db.tx():
             db.conn.execute("INSERT OR IGNORE INTO scanner_control VALUES('production_started',1)")
         log(state="started",structural_auto=structural,caption_duplicate_cleanup=caption_duplicates,**stat(db,dest))
+        profiler=Profiler(os.getenv("EDZ_PERFORMANCE_V18","false").lower()=="true")
+        log(stage="performance_v18",enabled=profiler.enabled)
         async def worker(name,operation,idle):
             supervisor.expect(name,86400)
             while True:
                 result=None
                 try:
                     supervisor.heartbeat(name)
-                    result=await operation()
+                    result=await profiler.run(name,operation)
                     supervisor.heartbeat(name,"idle")
                     if result not in (None,False,{},[]):
                         log(worker=name,result=str(result)[:300])
@@ -338,7 +341,7 @@ async def run(db,data,owner):
                         except TimeoutError: pass
                 else:
                     await asyncio.sleep(max(idle,cooldown(db)) if name.startswith(('reader','publisher','verifier','reconciler')) else idle)
-        local_lock=asyncio.Lock()
+        local_lock=profiler.lock("local")
         async def process():
             if not name_ready(db,dest):
                 return None
@@ -488,7 +491,7 @@ async def run(db,data,owner):
         # Serialize the two ordinary remote proof workers; manual updates retain
         # their original conservative synchronous path.
         next_reconcile={slot:time.monotonic()+(slot-1)*75 for slot in range(1,5)}
-        verify_lock=asyncio.Lock()
+        verify_lock=profiler.lock("verify")
         async def verify_pending():
             if cooldown(db) or queue.proof_delay():
                 return None
@@ -572,6 +575,8 @@ async def run(db,data,owner):
             log(worker="caption_fill_status",counts={r[0]:r[1] for r in db.conn.execute("SELECT state,count(*) FROM caption_fill_queue GROUP BY state")})
             if not cooldown(db):
                 await control_ui.show("home")
+        async def performance_report():
+            log(worker="performance_v18",**profiler.snapshot())
         async def backup():
             await asyncio.to_thread(local_backup,data)
         # Source event only wakes the metadata scanner; no cursor updates from events.
@@ -609,6 +614,8 @@ async def run(db,data,owner):
             asyncio.create_task(worker("caption_fill",fill_caption,10)),
             asyncio.create_task(worker("filename_index",filename_index,60)),
             asyncio.create_task(worker("control",control_poll,1))])
+        if profiler.enabled:
+            tasks.append(asyncio.create_task(worker("performance_report",performance_report,60)))
         await asyncio.gather(*tasks)
     finally:
         for task in tasks: task.cancel()
