@@ -57,6 +57,10 @@ class HashContextV18(unittest.IsolatedAsyncioTestCase):
         self.offsets = []
         proof._LOCAL_CONTEXTS.clear()
         self.addCleanup(proof._LOCAL_CONTEXTS.clear)
+        # Exercise cache logic with tiny fixtures; separate test checks the production threshold.
+        minimum=patch.object(proof,'_MIN_CONTEXT_BYTES',0)
+        minimum.start()
+        self.addCleanup(minimum.stop)
         real_open = open
         self.patcher = patch.object(proof, 'open', lambda *a, **kw: Meter(real_open(*a, **kw), self.read), create=True)
         self.patcher.start()
@@ -126,3 +130,11 @@ class HashContextV18(unittest.IsolatedAsyncioTestCase):
             proof._remember_context(i,hashlib.sha256(b'a'))
         self.assertEqual(len(proof._LOCAL_CONTEXTS),64)
         self.assertNotIn(0,proof._LOCAL_CONTEXTS)
+
+    async def test_small_file_uses_legacy_even_when_enabled(self):
+        with patch.dict(os.environ, {'EDZ_HASH_CONTEXT_V18':'true'}), patch.object(proof,'_MIN_CONTEXT_BYTES',32*1024**2):
+            await self.finish()
+        self.assertEqual(self.read[0],108)
+        self.assertEqual(len(proof._LOCAL_CONTEXTS),0)
+        self.assertEqual(self.offsets,list(range(0,24,3)))
+        self.assertIsNone(self.cp.load())
