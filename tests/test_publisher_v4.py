@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from edzbot.publisher_v2 import Publisher, RemoteReceipt, NoSendRetry, publication_in_flight, set_publish_enabled
-from edzbot.publisher_v4 import AckQueue, VerificationWorker
+from edzbot.publisher_v4 import AckQueue, VerificationWorker, PublisherLane
 from edzbot.state_v2 import StateV2
 from edzbot.filename_inventory_v2 import record_name
 from edzbot.telegram_publish_transport_v2 import SendPacer
@@ -254,3 +254,73 @@ class V4(unittest.TestCase):
         self.assertEqual(self.q.stats()["v10_waiting_by_slot"]["1"],0)
         self.assertEqual(self.run_async(self.pubs[1].run_once()),"awaiting_verification")
         self.assertEqual(self.remote.calls,1)
+
+
+    def test_lane_owns_only_its_slot_and_cleans_after_commit(self):
+        self.add(1,"A")
+        self.add(2,"B")
+        cleaned=[]
+        async def clean(slot,path):
+            self.assertEqual(self.db.conn.execute("""SELECT count(*) FROM publish p
+                JOIN publish_attempts a USING(token) JOIN outputs o ON o.id=p.output_id
+                WHERE p.state='posted' AND a.stage='posted' AND a.slot=? AND o.path=?""",
+                (slot,path)).fetchone()[0],1)
+            cleaned.append((slot,Path(path).name))
+        async def scenario():
+            self.assertEqual(await self.pubs[0].run_once(),"awaiting_verification")
+            self.assertEqual(await self.pubs[1].run_once(),"awaiting_verification")
+            lock=asyncio.Lock()
+            lane1=PublisherLane(self.q,self.pubs[0],lock,clean)
+            lane2=PublisherLane(self.q,self.pubs[1],lock,clean)
+            self.assertIsNone(await PublisherLane(self.q,self.pubs[2],lock,clean).run_once())
+            self.assertEqual(await lane2.run_once(),"posted")
+            self.assertEqual(self.q.due()["slot"],1)
+            self.assertEqual(await lane1.run_once(),"posted")
+            self.assertEqual(cleaned,[(2,"2.edz"),(1,"1.edz")])
+            self.assertIsNone(await lane1.run_once())
+        self.run_async(scenario())
+
+    def test_lane_unknown_ack_recovery_never_resends_or_cleans_without_proof(self):
+        self.add(1,"A")
+        self.remote.fail=True
+        cleaned=[]
+        async def clean(slot,path):
+            cleaned.append(slot)
+        async def scenario():
+            self.assertEqual(await self.pubs[0].run_once(),"ambiguous")
+            lock=asyncio.Lock()
+            lane=PublisherLane(self.q,self.pubs[0],lock,clean)
+            self.assertIsNone(await PublisherLane(self.q,self.pubs[1],lock,clean).run_once())
+            self.remote.bad=True
+            self.assertEqual(await lane.run_once(),"ambiguous")
+            self.assertEqual(cleaned,[])
+            self.assertIsNone(await lane.run_once())
+            self.now[0]+=61
+            self.remote.bad=False
+            self.assertEqual(await lane.run_once(),"posted")
+            self.assertEqual(cleaned,[1])
+            self.assertEqual(self.remote.calls,1)
+        self.run_async(scenario())
+
+    def test_lane_cleanup_does_not_hold_shared_reader_lock(self):
+        self.add(1,"A")
+        self.add(2,"B")
+        async def scenario():
+            await self.pubs[0].run_once()
+            await self.pubs[1].run_once()
+            lock=asyncio.Lock()
+            entered,release=asyncio.Event(),asyncio.Event()
+            async def slow_cleanup(slot,path):
+                self.assertFalse(lock.locked())
+                entered.set()
+                await release.wait()
+            async def fast_cleanup(slot,path):
+                self.assertEqual(slot,2)
+            task=asyncio.create_task(PublisherLane(self.q,self.pubs[0],lock,slow_cleanup).run_once())
+            try:
+                await asyncio.wait_for(entered.wait(),2)
+                self.assertEqual(await asyncio.wait_for(PublisherLane(self.q,self.pubs[1],lock,fast_cleanup).run_once(),2),"posted")
+            finally:
+                release.set()
+                await task
+        self.run_async(scenario())

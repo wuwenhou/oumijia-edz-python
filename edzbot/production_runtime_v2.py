@@ -20,7 +20,7 @@ from .telegram_read_v2 import ReadTransport
 from .download_manager import DownloadManager
 from .processor_v2 import Processor
 from .publisher_v2 import Publisher, set_publish_enabled, _inventory_ready, publication_in_flight
-from .publisher_v4 import AckQueue, VerificationWorker, Dispatcher
+from .publisher_v4 import AckQueue, VerificationWorker, Dispatcher, PublisherLane
 from .rate_v4 import RatePolicy, SlotGap
 from .proof_checkpoint_v12 import ProofCheckpoints
 from .update_publisher import UpdatePublisher
@@ -172,6 +172,10 @@ async def run(db,data,owner):
             structural_auto=structural,preserve_archive=True,filename_only=True,ack_queue=queue) for i,(adapter,cap) in enumerate(adapters,1)]
         updates=[UpdatePublisher(p) for p in publishers]
         verifier=VerificationWorker(queue,publishers)
+        independent=os.getenv("EDZ_INDEPENDENT_PIPELINE_V13","true").lower()=="true"
+        log(stage="independent_pipeline_v13",enabled=independent,slots=4,
+            shared_destination_guard=True,shared_reader_proof_lock=True,
+            targeted_cleanup=True,maintenance_cleanup=True)
         dispatcher=Dispatcher(queue,publishers) if dispatch else None
         log(stage="dispatch_v10",enabled=dispatch,depth_per_slot=4)
         supervisor=Supervisor(db,owner)
@@ -310,7 +314,7 @@ async def run(db,data,owner):
                 if name.startswith('publisher') and result=='awaiting_verification' and not cooldown(db):
                     # Yield fairly but do not impose another three-second delay after ACK.
                     await asyncio.sleep(0)
-                elif name=='verifier' and result=='posted' and not cooldown(db):
+                elif name.startswith('verifier') and result=='posted' and not cooldown(db):
                     await asyncio.sleep(0)
                 elif name=='verifier' and result is None and not cooldown(db):
                     queue.wake.clear()
@@ -339,6 +343,29 @@ async def run(db,data,owner):
             async with local_lock:
                 result=await asyncio.to_thread(job)
             return len(result) or None
+        async def clean_owned(slot,path):
+            if not name_ready(db,dest):
+                return
+            def job():
+                own=StateV2(data/"state-v2.sqlite3")
+                try:
+                    # Recheck durable ownership in the connection doing the
+                    # deletion; same path may have multiple references.
+                    row=own.conn.execute("""SELECT 1 FROM publish p
+                        JOIN publish_attempts a USING(token) JOIN outputs o ON o.id=p.output_id
+                        WHERE a.slot=? AND a.stage='posted' AND p.state='posted'
+                        AND p.destination_id=? AND o.path=?""",(slot,dest,path)).fetchone()
+                    if row is None:
+                        return "blocked"
+                    return Cleanup(own,incoming,work,dest,enabled=True,
+                        caption_duplicates=caption_duplicates,filename_only=True).clean(path)
+                except (OSError,ValueError,StateError):
+                    return "deferred"
+                finally:
+                    own.close()
+            async with local_lock:
+                result=await asyncio.to_thread(job)
+            log(worker=f"cleanup{slot}",result=result)
         async def export_held():
             if not name_ready(db,dest):
                 return None
@@ -442,7 +469,7 @@ async def run(db,data,owner):
             async with verify_lock:
                 if cooldown(db) or queue.proof_delay() or queue.due() is not None:
                     return None
-                row=queue.due_unknown()
+                row=None if independent else queue.due_unknown()
                 if row:
                     outcome=await publishers[row["slot"]-1].reconcile(row["token"])
                     if outcome!="posted":
@@ -459,7 +486,7 @@ async def run(db,data,owner):
                         return None
                     row=db.conn.execute("""SELECT a.token FROM publish_attempts a JOIN publish p USING(token)
                         WHERE a.slot=? AND a.stage='ambiguous'
-                        AND NOT EXISTS(SELECT 1 FROM publisher_v4_queue q WHERE q.token=a.token AND q.ack_at IS NOT NULL)
+                        AND NOT EXISTS(SELECT 1 FROM publisher_v4_queue q WHERE q.token=a.token)
                         ORDER BY p.updated_at,a.token LIMIT 1""",(p.slot,)).fetchone()
                     if row:
                         outcome=await p.reconcile(row[0])
@@ -521,9 +548,14 @@ async def run(db,data,owner):
         tasks.append(asyncio.create_task(worker("processor",process,1)))
         for i,(p,u) in enumerate(zip(publishers,updates),1):
             tasks.append(asyncio.create_task(worker(f"publisher{i}",lambda p=p,u=u:send(p,u),1)))
+        if independent:
+            for p in publishers:
+                lane=PublisherLane(queue,p,verify_lock,clean_owned)
+                tasks.append(asyncio.create_task(worker(f"verifier{p.slot}",lane.run_once,1)))
+        else:
+            tasks.append(asyncio.create_task(worker("verifier",verify_pending,1)))
         tasks.extend([asyncio.create_task(worker("dispatcher",dispatch_tick,1)),
             asyncio.create_task(worker("rate",rate_tick,5)),
-            asyncio.create_task(worker("verifier",verify_pending,1)),
             asyncio.create_task(worker("reconciler",reconcile_pending,5)),
             asyncio.create_task(worker("cleanup",clean,10)),
             asyncio.create_task(worker("volumes",volumes,300)),

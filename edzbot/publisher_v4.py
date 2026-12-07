@@ -146,21 +146,23 @@ class AckQueue:
             ON CONFLICT(key) DO UPDATE SET value=0""")
         self.wake.set()
 
-    def due(self):
+    def due(self,slot=None):
         if self.proof_delay():
             return None
         return self.db.conn.execute("""SELECT q.token,a.slot,q.failures FROM publisher_v4_queue q
             JOIN publish_attempts a USING(token) WHERE q.ack_at IS NOT NULL
             AND q.next_verify_at<=? AND a.stage='ambiguous' AND a.candidate_message_id IS NOT NULL
-            ORDER BY q.next_verify_at,q.ack_at,q.token LIMIT 1""",(self.clock(),)).fetchone()
+            AND (? IS NULL OR a.slot=?)
+            ORDER BY q.next_verify_at,q.ack_at,q.token LIMIT 1""",(self.clock(),slot,slot)).fetchone()
 
-    def due_unknown(self):
+    def due_unknown(self,slot=None):
         if self.proof_delay():
             return None
         return self.db.conn.execute("""SELECT q.token,a.slot,q.failures FROM publisher_v4_queue q
             JOIN publish_attempts a USING(token) WHERE q.ack_at IS NULL
             AND q.next_verify_at<=? AND a.stage='ambiguous'
-            ORDER BY q.next_verify_at,a.started_at,q.token LIMIT 1""",(self.clock(),)).fetchone()
+            AND (? IS NULL OR a.slot=?)
+            ORDER BY q.next_verify_at,a.started_at,q.token LIMIT 1""",(self.clock(),slot,slot)).fetchone()
 
     def defer(self,token,failures):
         with self.db.tx():
@@ -208,6 +210,50 @@ class VerificationWorker:
         if result!="posted":
             self.queue.defer(row["token"],row["failures"])
         return result
+
+class PublisherLane:
+    """Own only this slot's ACK/uncertain requests and trigger safe cleanup.
+
+    Upload worker remains independent of this lane's proof worker. All lanes
+    use the existing shared reader proof lock and persisted cooldown. Cleanup
+    happens outside that lock and may be retried by maintenance if blocked.
+    """
+    def __init__(self,queue,publisher,proof_lock,cleanup):
+        self.queue,self.publisher=queue,publisher
+        self.proof_lock,self.cleanup=proof_lock,cleanup
+
+    async def run_once(self):
+        p=self.publisher
+        if p._cooldown() or self.queue.proof_delay():
+            return None
+        async with self.proof_lock:
+            if p._cooldown() or self.queue.proof_delay():
+                return None
+            row=self.queue.due(p.slot)
+            if row is None:
+                # Give the owner's positive ACKs priority; unknown requests
+                # retain their token and their durable retry deadline.
+                row=self.queue.due_unknown(p.slot)
+            if row is None:
+                return None
+            token=row["token"]
+            result=await p.reconcile(token)
+            if result!="posted":
+                self.queue.defer(token,row["failures"])
+                return result
+            # The receipt transaction has committed. Re-read ownership and
+            # stage, not merely the return value, before requesting cleanup.
+            confirmed=p._get(token)
+            if confirmed["stage"]!="posted" or confirmed["state"]!="posted":
+                raise StateError("Lane receipt not committed")
+            path=confirmed["path"]
+        # Never hold the reader lock during a filesystem operation.
+        # Existing Cleanup.clean rechecks ALL aliases, parents, receipts,
+        # hashes and durable delete intent. A crash here is safe: fallback
+        # maintenance discovers the already-confirmed output from SQLite.
+        await self.cleanup(p.slot,path)
+        return result
+
 
 class Dispatcher:
     """Bounded persistent ownership of unsent outputs. No network or copies.
