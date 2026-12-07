@@ -178,6 +178,22 @@ def backup(label):
             os.close(fd)
 
 
+def host_config_differences(expected,actual):
+    """Only normalize Docker's unset/false OOM-killer flag; reject other changes."""
+    different=[]
+    for key in sorted(set(expected)|set(actual)):
+        before,after=expected.get(key),actual.get(key)
+        if key=="OomKillDisable":
+            if (before is None or before is False) and (after is None or after is False):
+                continue
+            if before is True and after is True:
+                continue
+            different.append(key)
+        elif before!=after:
+            different.append(key)
+    return different
+
+
 def validate_candidate(old,new):
     assert_layout(new,NEW_IMAGE,False)
     require(new["Config"]["WorkingDir"]=="/app-rc18","Wrong source directory")
@@ -189,7 +205,9 @@ def validate_candidate(old,new):
     expected=dict(h)
     expected["RestartPolicy"]={"Name":"no","MaximumRetryCount":0}
     actual=new["HostConfig"]
-    different=sorted(k for k in set(expected)|set(actual) if expected.get(k)!=actual.get(k))
+    print("OOM_POLICY old=",json.dumps(expected.get("OomKillDisable")),
+          "candidate=",json.dumps(actual.get("OomKillDisable")),flush=True)
+    different=host_config_differences(expected,actual)
     require(not different,"HostConfig differs: "+",".join(different))
     for key in ("User","Cmd","Entrypoint","Healthcheck","ExposedPorts","Volumes",
                 "StopSignal","StopTimeout","Tty","OpenStdin"):
