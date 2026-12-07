@@ -32,7 +32,8 @@ from .held_export import HeldExporter
 from .telegram_publish_transport_v2 import TelegramPublisherTransport, SendPacer
 from .bot_api_runtime_v2 import BotAPIPublisher, BotAPI
 from .volume_runtime_v2 import plan_observed
-from .limits_v2 import GIB
+from .limits_v2 import GIB, RESERVE, PROCESS_HEADROOM
+from .disk_admission_v18 import snapshot as disk_admission_snapshot
 from .filename_inventory_v2 import index_filenames, name_ready, reuse_part_inventory, record_name
 
 def log(**fields):
@@ -43,6 +44,7 @@ def cooldown(db):
     return max(0,r[0]-time.time()) if r else 0
 
 def stat(db,dest):
+    free=__import__("shutil").disk_usage("/data").free
     return {"queue":{f"{r[0]}:{r[1]}":r[2] for r in db.conn.execute("SELECT stage,state,count(*) FROM jobs GROUP BY stage,state")},
         "parts":db.conn.execute("SELECT count(DISTINCT part_key) FROM receipts WHERE destination_id=? AND part_key NOT LIKE '@edz-file:%'",(dest,)).fetchone()[0],
         "filenames":db.conn.execute("SELECT count(DISTINCT part_key) FROM receipts WHERE destination_id=? AND part_key LIKE '@edz-file:%'",(dest,)).fetchone()[0],
@@ -53,7 +55,8 @@ def stat(db,dest):
             AND NOT EXISTS(SELECT 1 FROM receipts r WHERE r.destination_id=q.destination_id AND r.message_id=q.message_id AND r.part_key LIKE '@edz-file:%')""",(dest,)).fetchone()[0],
         "paused":bool(db.conn.execute("SELECT paused FROM runtime_control").fetchone()[0]),
         "upload":bool(db.conn.execute("SELECT enabled FROM publish_policy").fetchone()[0]),
-        "free_gib":round(__import__("shutil").disk_usage("/data").free/GIB,2)}
+        "free_gib":round(free/GIB,2),
+        "disk_admission_v18":disk_admission_snapshot(db,free)}
 
 def local_backup(data):
     root=data/"backups"
@@ -416,7 +419,7 @@ async def run(db,data,owner):
                     return "held_export_deferred_active_work"
                 def export():
                     own=StateV2(data/"state-v2.sqlite3")
-                    try: return len(HeldExporter(own,incoming,work,held).run_once())
+                    try: return len(HeldExporter(own,incoming,work,held,reserve_bytes=max(20*GIB,RESERVE)).run_once())
                     finally: own.close()
                 async with local_lock:
                     return await asyncio.to_thread(export)
