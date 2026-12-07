@@ -542,3 +542,61 @@ class V4(unittest.TestCase):
         self.assertIsNone(self.pubs[1].claim())
         self.assertEqual(self.run_async(self.v.run_once()),"posted")
         self.assertFalse(self.q.reader_held())
+
+    def test_v17_weighted_global_scheduler_and_large_turn(self):
+        self.q.recovery=True
+        self.q.sliced=True
+        self.q.max_files=8
+        for i,key in enumerate(("A","B","C","D"),1):
+            self.add(i,key)
+        async def scenario():
+            for p in self.pubs:
+                await p.run_once()
+            sizes={1:11*1024**2,2:100,3:2*1024**2,4:200}
+            for slot,size in sizes.items():
+                self.db.conn.execute("""UPDATE publisher_v4_queue SET size_bytes=?
+                    WHERE token IN (SELECT token FROM publish_attempts WHERE slot=?)""",(size,slot))
+            chosen=[]
+            consumed=[]
+            for _ in range(4):
+                row,next_turn=self.q.scheduled_due(consumed)
+                chosen.append(row["slot"])
+                consumed.append(row["token"])
+                self.q.schedule_turn=next_turn
+            self.assertEqual(set(chosen[:2]),{2,4})
+            self.assertEqual(chosen[2:], [3,1])
+            # Fresh small ACKs are not required for the large band to run.
+            self.assertEqual(self.q.stats()["v17_ack_large"],1)
+        self.run_async(scenario())
+
+    def test_v17_partial_proof_keeps_claim_and_does_not_defer_as_failure(self):
+        from edzbot.publisher_v2 import ProofSliceYield
+        from unittest.mock import AsyncMock
+        self.q.recovery=True
+        self.q.sliced=True
+        self.add(1,"A")
+        cleaned=[]
+        async def clean(slot,path): cleaned.append(slot)
+        async def scenario():
+            p=self.pubs[0]
+            await p.run_once()
+            # Exercise reconcile dispatch with the large-file path size.
+            orig=p._local
+            p._local=lambda row:(orig(row)[0],11*1024**2)
+            self.remote.verify_local_slice=AsyncMock(side_effect=ProofSliceYield())
+            token=self.db.conn.execute("SELECT token FROM publish").fetchone()[0]
+            self.db.conn.execute("UPDATE publisher_v4_queue SET size_bytes=? WHERE token=?",(11*1024**2,token))
+            lane=PublisherLane(self.q,p,asyncio.Lock(),clean)
+            self.assertEqual(await lane.run_once(),"proof_yield")
+            row=self.db.conn.execute("SELECT failures,next_verify_at FROM publisher_v4_queue").fetchone()
+            self.assertEqual(row[0],0)
+            self.assertGreater(row[1],self.now[0])
+            self.assertEqual(p._get(token)["stage"],"ambiguous")
+            self.assertEqual(self.q.proof_delay(),0)
+            self.assertEqual(cleaned,[])
+            self.assertEqual(self.remote.calls,1)
+            self.assertIsNone(await lane.run_once())
+            self.now[0]+=1
+            self.assertEqual(await lane.run_once(),"proof_yield")
+            self.assertEqual(self.remote.verify_local_slice.await_count,2)
+        self.run_async(scenario())

@@ -37,6 +37,10 @@ class PublishHeld(StateError):
     pass
 
 
+class ProofSliceYield(Exception):
+    """Positive partial proof durably saved; not an error or receipt."""
+
+
 class NoSendRetry(StateError):
     """Transport proved the channel-post RPC was never invoked."""
     def __init__(self, cause):
@@ -360,7 +364,7 @@ class Publisher:
             self._hold(token,exc,"ambiguous" if sending else "held")
             return "ambiguous" if sending else "held"
 
-    async def reconcile(self,token,*,receipt_sink=None):
+    async def reconcile(self,token,*,receipt_sink=None,slice_proof=False):
         """No send call, no negative-evidence retries, even when search is empty."""
         row=self._get(token)
         if row["stage"]!="ambiguous":
@@ -383,6 +387,8 @@ class Publisher:
                         raise StateError("Conflicting reconciliation candidates")
                     self.db.conn.execute("UPDATE publish_attempts SET candidate_message_id=? WHERE token=?",(mid,token))
             verify_local=getattr(self.adapter,"verify_local",None)
+            if slice_proof and size>10*1024*1024:
+                verify_local=getattr(self.adapter,"verify_local_slice",verify_local)
             operation=(verify_local(self.dest,mid,path,row["sha256"],size,token)
                        if verify_local is not None else self.adapter.verify(self.dest,mid))
             receipt=await asyncio.wait_for(operation,self.timeout)
@@ -391,6 +397,9 @@ class Publisher:
                 return "buffered"
             self._confirm(token,receipt,size)
             return "posted"
+        except ProofSliceYield:
+            # No receipt, no error, no failure counter, no deletion.
+            return "proof_yield"
         except asyncio.CancelledError:
             raise
         except Exception as exc:

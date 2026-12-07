@@ -6,7 +6,7 @@ import os
 import re
 from telethon.tl.functions.upload import GetFileHashesRequest
 from telethon.tl.types import InputDocumentFileLocation
-from .publisher_v2 import PublishHeld
+from .publisher_v2 import PublishHeld, ProofSliceYield
 
 log=logging.getLogger(__name__)
 
@@ -23,9 +23,11 @@ MAX_TAIL=1024*1024
 def fingerprint(s):
     return (s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
 
-async def compare_ranges(fetch,path,size,expected,check,*,tail=None,checkpoint=None):
+async def compare_ranges(fetch,path,size,expected,check,*,tail=None,checkpoint=None,slice_budget=None):
     if type(size) is not int or size<=0:
         raise PublishHeld("Invalid proof size")
+    if slice_budget is not None and (type(slice_budget) is not int or not 1<=slice_budget<=128 or checkpoint is None):
+        raise ValueError("Sliced proof requires a bounded budget and checkpoint")
     offset=0
     full=hashlib.sha256()
     calls=0
@@ -92,6 +94,19 @@ async def compare_ranges(fetch,path,size,expected,check,*,tail=None,checkpoint=N
                             prefix=(offset,full.hexdigest(),fingerprint(before))
                     if offset==start:
                         raise HashUnavailable("Hash response made no progress")
+                    if slice_budget is not None and calls>=slice_budget and offset<size and prefix is not None:
+                        check()
+                        if fingerprint(os.fstat(stream.fileno()))!=prefix[2] or fingerprint(os.stat(path,follow_symlinks=False))!=prefix[2]:
+                            raise PublishHeld("Local artifact changed before proof yield")
+                        checkpoint.save(*prefix)
+                        # A cache failure must not lead to an endless yield
+                        # loop with no durable progress. Finish this turn
+                        # under the existing hard 128-RPC guard instead.
+                        if checkpoint.load()==prefix:
+                            log.warning("HASH_PROOF_YIELD covered=%d size=%d rpc=%d",offset,size,calls)
+                            raise ProofSliceYield()
+                        log.warning("HASH_PROOF_YIELD_CACHE_UNAVAILABLE")
+                        slice_budget=None
                 except HashUnavailable:
                     # A prefix is already positively verified. Only a bounded
                     # missing suffix may use bytes; never accept unchecked data.
@@ -127,6 +142,8 @@ async def compare_ranges(fetch,path,size,expected,check,*,tail=None,checkpoint=N
             if fingerprint(before)!=fingerprint(after) or fingerprint(after)!=fingerprint(current) or full.hexdigest()!=expected:
                 raise PublishHeld("Local artifact changed during hash proof")
             check()
+    except ProofSliceYield:
+        raise
     except BaseException as exc:
         # Store only contiguous positively matched server hash ranges, never
         # partially read tails. No retry, deadline change or fallback on waits.
@@ -152,7 +169,7 @@ async def compare_ranges(fetch,path,size,expected,check,*,tail=None,checkpoint=N
         checkpoint.clear()
     log.warning("HASH_PROOF_COMPLETE covered=%d size=%d rpc=%d",offset,size,calls)
 
-async def verify_document(reader,document,path,size,expected,check,*,tail=None,checkpoint=None):
+async def verify_document(reader,document,path,size,expected,check,*,tail=None,checkpoint=None,slice_budget=None):
     location=InputDocumentFileLocation(id=document.id,access_hash=document.access_hash,
         file_reference=document.file_reference,thumb_size="")
     async def fetch(offset):
@@ -162,4 +179,4 @@ async def verify_document(reader,document,path,size,expected,check,*,tail=None,c
             if type(exc).__name__ in UNSUPPORTED:
                 raise HashUnavailable(type(exc).__name__) from exc
             raise
-    await compare_ranges(fetch,path,size,expected,check,tail=tail,checkpoint=checkpoint)
+    await compare_ranges(fetch,path,size,expected,check,tail=tail,checkpoint=checkpoint,slice_budget=slice_budget)

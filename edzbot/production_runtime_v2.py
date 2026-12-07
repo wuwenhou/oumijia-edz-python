@@ -131,8 +131,11 @@ async def run(db,data,owner):
         dispatch=os.getenv("EDZ_DISPATCH_V10","true").lower()=="true"
         independent=os.getenv("EDZ_INDEPENDENT_PIPELINE_V13","true").lower()=="true"
         recovery=independent and os.getenv("EDZ_RECOVERY_QUEUE_V15","true").lower()=="true"
+        sliced=recovery and proof_checkpoints is not None and os.getenv("EDZ_SLICED_PROOF_V17","true").lower()=="true"
         queue=AckQueue(db,max_files=64 if buffered else 8,
-                       max_bytes=(4 if buffered else 2)*GIB,buffered=buffered,dispatcher=dispatch,recovery=recovery,flow_control=flow_control)
+                       max_bytes=(4 if buffered else 2)*GIB,buffered=buffered,dispatcher=dispatch,recovery=recovery,flow_control=flow_control,sliced=sliced)
+        log(stage="sliced_proof_v17",enabled=sliced,hash_rpc_budget=8,
+            small_mib=1,large_above_mib=10,weights=[2,1,1])
         log(stage="flow_control_v16",enabled=flow_control,high_water=0.75,low_water=0.5,
             hold_new_uploads_during_proof_wait=True,hold_new_shared_reader_downloads=True)
         log(stage="recovery_queue_v15",enabled=recovery,interval=300,
@@ -323,7 +326,7 @@ async def run(db,data,owner):
                 if name.startswith('publisher') and result=='awaiting_verification' and not cooldown(db):
                     # Yield fairly but do not impose another three-second delay after ACK.
                     await asyncio.sleep(0)
-                elif name.startswith('verifier') and result in ('posted','buffered') and not cooldown(db):
+                elif name.startswith('verifier') and result in ('posted','buffered','proof_yield') and not cooldown(db):
                     await asyncio.sleep(0)
                 elif name=='verifier' and result is None and not cooldown(db):
                     queue.wake.clear()

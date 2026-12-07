@@ -288,3 +288,48 @@ class HashProof(unittest.TestCase):
         changed.document=NS(id=999,size=6)
         self.reader.get_messages.side_effect=[self.msg,changed]
         with self.assertRaises(PublishHeld): self.local()
+
+    def test_v17_slice_resume_exact_full_hash_and_no_partial_receipt(self):
+        from edzbot.publisher_v2 import ProofSliceYield
+        class Cache:
+            value=None
+            def load(self): return self.value
+            def save(self,*value): self.value=value
+            def clear(self): self.value=None
+        cache=Cache()
+        first=AsyncMock(return_value=[entry(0,b"abc")])
+        with self.assertRaises(ProofSliceYield):
+            asyncio.run(compare_ranges(first,self.path,6,self.sha,lambda:None,checkpoint=cache,slice_budget=1))
+        self.assertEqual(cache.value[0],3)
+        self.assertEqual(first.await_count,1)
+        second=AsyncMock(return_value=[entry(3,b"def")])
+        asyncio.run(compare_ranges(second,self.path,6,self.sha,lambda:None,checkpoint=cache,slice_budget=1))
+        self.assertEqual(second.call_args.args[0],3)
+        self.assertIsNone(cache.value)
+
+    def test_v17_cache_write_failure_does_not_yield_forever(self):
+        class Cache:
+            def load(self): return None
+            def save(self,*value): pass
+            def clear(self): pass
+        fetch=AsyncMock(side_effect=[[entry(0,b"abc")],[entry(3,b"def")]])
+        asyncio.run(compare_ranges(fetch,self.path,6,self.sha,lambda:None,checkpoint=Cache(),slice_budget=1))
+        self.assertEqual(fetch.await_count,2)
+
+    def test_v17_yield_never_trusts_modified_local_file(self):
+        from edzbot.publisher_v2 import ProofSliceYield
+        class Cache:
+            value=None
+            def load(self): return self.value
+            def save(self,*value): self.value=value
+            def clear(self): self.value=None
+        cache=Cache()
+        with self.assertRaises(ProofSliceYield):
+            asyncio.run(compare_ranges(AsyncMock(return_value=[entry(0,b"abc")]),self.path,6,self.sha,
+                lambda:None,checkpoint=cache,slice_budget=1))
+        self.path.write_bytes(b"xxxdef")
+        fetch=AsyncMock(return_value=[entry(0,b"abc")])
+        with self.assertRaises(PublishHeld):
+            asyncio.run(compare_ranges(fetch,self.path,6,self.sha,lambda:None,checkpoint=cache,slice_budget=1))
+        self.assertEqual(fetch.call_args.args[0],0)
+        self.assertIsNone(cache.value)

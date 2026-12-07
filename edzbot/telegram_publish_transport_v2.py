@@ -205,7 +205,10 @@ class TelegramPublisherTransport:
             raise PublishHeld("Upload acknowledgement mismatch")
         return sent.id
 
-    async def verify_local(self,destination,message_id,path,sha,size,request_token):
+    async def verify_local_slice(self,destination,message_id,path,sha,size,request_token):
+        return await self.verify_local(destination,message_id,path,sha,size,request_token,slice_budget=8)
+
+    async def verify_local(self,destination,message_id,path,sha,size,request_token,*,slice_budget=None):
         """Verify all server hash ranges against the validated local artifact."""
         if not self.hash_proof:
             return await self.verify(destination,message_id)
@@ -234,7 +237,7 @@ class TelegramPublisherTransport:
             msg.raw_text,msg.file.name,sha,size,path) if self.proof_checkpoints is not None else None)
         try:
             await verify_document(self.reader,msg.document,path,size,sha,self.pacer.check_cooldown,
-                tail=tail_reader,checkpoint=checkpoint)
+                tail=tail_reader,checkpoint=checkpoint,slice_budget=slice_budget if checkpoint is not None else None)
         except HashUnavailable:
             # Unsupported or incomplete API response is not proof. Use the
             # existing full remote byte verifier; never on a wait or mismatch.

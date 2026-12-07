@@ -11,7 +11,7 @@ import asyncio
 from .state_v2 import StateError
 
 class AckQueue:
-    def __init__(self,db,*,max_files=8,max_bytes=2*1024**3,clock=time.time,buffered=False,dispatcher=False,recovery=False,flow_control=False):
+    def __init__(self,db,*,max_files=8,max_bytes=2*1024**3,clock=time.time,buffered=False,dispatcher=False,recovery=False,flow_control=False,sliced=False):
         if max_files<1 or max_bytes<1:
             raise ValueError("Positive queue capacity required")
         self.db,self.max_files,self.max_bytes,self.clock=db,max_files,max_bytes,clock
@@ -19,6 +19,8 @@ class AckQueue:
         self.dispatcher=bool(dispatcher)
         self.recovery=bool(recovery)
         self.flow_control=bool(flow_control)
+        self.sliced=bool(sliced)
+        self.schedule_turn=0
         self.pressure_latched=False
         self.preparation=asyncio.Semaphore(2)
         self.wake=asyncio.Event()
@@ -165,17 +167,46 @@ class AckQueue:
             ON CONFLICT(key) DO UPDATE SET value=0""")
         self.wake.set()
 
-    def due(self,slot=None,exclude=(),*,normal=False):
+    def due(self,slot=None,exclude=(),*,normal=False,band=None):
         if self.proof_delay():
             return None
         skip=(" AND q.token NOT IN ("+",".join("?" for _ in exclude)+")") if exclude else ""
         if normal:
             skip+=" AND q.failures=0 AND a.reason='ACK_PENDING_VERIFY'"
+        bands={"small":"q.size_bytes<1048576",
+               "medium":"q.size_bytes>=1048576 AND q.size_bytes<=10485760",
+               "large":"q.size_bytes>10485760"}
+        if band is not None:
+            skip+=" AND "+bands[band]
         return self.db.conn.execute("""SELECT q.token,a.slot,q.failures FROM publisher_v4_queue q
             JOIN publish_attempts a USING(token) WHERE q.ack_at IS NOT NULL
             AND q.next_verify_at<=? AND a.stage='ambiguous' AND a.candidate_message_id IS NOT NULL
             AND (? IS NULL OR a.slot=?)"""+skip+
             " ORDER BY q.next_verify_at,q.ack_at,q.token LIMIT 1",(self.clock(),slot,slot,*exclude)).fetchone()
+
+    def scheduled_due(self,exclude=()):
+        """Weighted round-robin across eligible size bands, globally.
+        Advance only when an owner actually starts the selected turn.
+        Empty bands are skipped; the large band always gets its own turn.
+        """
+        cycle=("small","small","medium","large")
+        for i in range(len(cycle)):
+            index=(self.schedule_turn+i)%len(cycle)
+            row=self.due(exclude=exclude,normal=True,band=cycle[index])
+            if row is not None:
+                return row,(index+1)%len(cycle)
+        return None,self.schedule_turn
+
+    def yield_proof(self,token,*,recovery=False):
+        # Keep all reservation and proof state. Rotate within the band without
+        # shortening any pre-existing retry deadline.
+        with self.db.tx():
+            self.db.conn.execute("""UPDATE publisher_v4_queue SET next_verify_at=MAX(next_verify_at,?)
+                WHERE token=?""",(self.clock()+0.25,token))
+            if recovery:
+                self.db.conn.execute("UPDATE publish SET updated_at=? WHERE token=? AND state='ambiguous'",
+                    (self.clock(),token))
+        self.wake.set()
 
     def due_unknown(self,slot=None,exclude=()):
         if self.proof_delay():
@@ -241,7 +272,14 @@ class AckQueue:
         if self.dispatcher:
             for slot,count in self.db.conn.execute("SELECT slot,count(*) FROM publisher_v10_dispatch GROUP BY slot"):
                 slots[str(slot)]=count
-        return {**self.recovery_stats(),"v16_flow_control":self.flow_control,
+        bands=self.db.conn.execute("""SELECT
+            COALESCE(sum(CASE WHEN size_bytes<1048576 THEN 1 ELSE 0 END),0),
+            COALESCE(sum(CASE WHEN size_bytes>=1048576 AND size_bytes<=10485760 THEN 1 ELSE 0 END),0),
+            COALESCE(sum(CASE WHEN size_bytes>10485760 THEN 1 ELSE 0 END),0)
+            FROM publisher_v4_queue WHERE ack_at IS NOT NULL""").fetchone()
+        return {**self.recovery_stats(),"v17_sliced":self.sliced,
+            "v17_ack_small":int(bands[0]),"v17_ack_medium":int(bands[1]),"v17_ack_large":int(bands[2]),
+            "v16_flow_control":self.flow_control,
             "v16_pressure_hold":self.pressure() if self.flow_control else False,
             "v16_send_held":self.send_held(),"v16_reader_held":self.reader_held(),
             "v10_dispatch":self.dispatcher,"v10_waiting_by_slot":slots,"v4_reserved":n,"v4_reserved_bytes":b,"v4_ack_pending":pending,
@@ -289,7 +327,13 @@ class PublisherLane:
             if p._cooldown() or self.queue.proof_delay():
                 return None
             exclude=self.writer.tokens() if self.writer is not None else ()
-            row=self.queue.due(p.slot,exclude,normal=self.queue.recovery)
+            if self.queue.sliced:
+                row,next_turn=self.queue.scheduled_due(exclude)
+                if row is None or row["slot"]!=p.slot:
+                    return None
+                self.queue.schedule_turn=next_turn
+            else:
+                row=self.queue.due(p.slot,exclude,normal=self.queue.recovery)
             if row is None and not self.queue.recovery:
                 # Give the owner's positive ACKs priority; unknown requests
                 # retain their token and their durable retry deadline.
@@ -297,7 +341,11 @@ class PublisherLane:
             if row is None:
                 return None
             token=row["token"]
-            result=await p.reconcile(token,receipt_sink=self.writer.submit if self.writer is not None else None)
+            result=await p.reconcile(token,receipt_sink=self.writer.submit if self.writer is not None else None,
+                slice_proof=self.queue.sliced)
+            if result=="proof_yield":
+                self.queue.yield_proof(token)
+                return result
             if result=="buffered":
                 return result
             if result!="posted":
@@ -355,7 +403,11 @@ class RecoveryWorker:
                 q._max_value("v15_next_recovery",q.clock()+self.interval)
             # Legacy tokens also go through the durable receipt writer.
             # A negative lookup remains ambiguous and its local bytes stay.
-            result=await p.reconcile(token,receipt_sink=self.writer.submit if self.writer is not None else None)
+            result=await p.reconcile(token,receipt_sink=self.writer.submit if self.writer is not None else None,
+                slice_proof=q.sliced)
+            if result=="proof_yield":
+                q.yield_proof(token,recovery=True)
+                return result
             if result=="buffered":
                 return result
             if result!="posted":
