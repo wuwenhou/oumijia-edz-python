@@ -29,5 +29,5 @@ jobs:
       - name: Compile and test without network or production mounts
         run: |
           docker run --rm --network none edz-rc27-test python -m compileall -q edzbot
-          docker run --rm --network none edz-rc27-test python -m pytest -q -p no:cacheprovider tests/test_independent_publish_v27.py tests/test_ack_commit_v24.py tests/test_upload_transport_v25.py tests/test_control_report_v26.py
+          docker run --rm --network none edz-rc27-test python -m pytest -q -p no:cacheprovider tests/test_independent_publish_v27.py tests/test_cutover_rc27.py tests/test_ack_commit_v24.py tests/test_upload_transport_v25.py tests/test_control_report_v26.py
           docker run --rm --network none edz-rc27-test python -m pytest -q -p no:cacheprovider
