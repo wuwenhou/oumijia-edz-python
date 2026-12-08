@@ -313,3 +313,106 @@ def test_legacy_space_hold_with_other_member_error_remains_held(setup):
     p._release(job,"held")
     assert p.run_once() is None
     assert db.conn.execute("SELECT count(*) FROM process_members WHERE state='held'").fetchone()[0]==2
+
+
+def test_direct_twenty_part_limit_releases_reservation(setup):
+    db,_,b,p=setup
+    keys=[f"P{i:02d}" for i in range(45)]
+    source=add_input(setup,1,"many.edz","edz",",".join(keys).encode())
+    assert p.run_once()=="queued"
+    assert len(outputs(db))==20
+    assert db.conn.execute("SELECT count(*) FROM process_reservation").fetchone()[0]==0
+    assert source.exists()
+    assert p.run_once()=="queued"
+    assert len(outputs(db))==40
+    assert p.run_once()=="done"
+    assert b.splits==keys
+
+
+def test_direct_drain_requires_real_cleanup_and_preserves_source(setup):
+    from edzbot.cleanup_v2 import Cleanup, CleanupHeld
+    db,incoming,b,p=setup
+    dest=-2001
+    db.bind_destination(dest)
+    db.conn.execute("INSERT INTO inventory_progress(chat_id,cursor,snapshot,exhausted) VALUES(?,100,100,1)",(dest,))
+    db.complete_inventory(dest,100,full_scan_verified=True)
+    db.conn.execute("INSERT INTO publisher_accounts VALUES(1,101)")
+    p.direct_drain=True
+    p.destination_id=dest
+    keys=[f"P{i:02d}" for i in range(21)]
+    source=add_input(setup,1,"many.edz","edz",",".join(keys).encode())
+    assert p.run_once()=="queued"
+    assert p.run_once() is None
+    rows=list(outputs(db).values())
+    c=Cleanup(db,incoming,p.work,dest,enabled=True,
+              manifest_reader=lambda path:tuple(path.read_text().split(",")))
+    for i,row in enumerate(rows,1):
+        token=f"token{i}"
+        db.conn.execute("INSERT INTO publish VALUES(?,?,?,'posted',?,0)",
+                        (row["part_key"],dest,row["id"],token))
+        db.conn.execute("INSERT INTO publish_attempts(token,slot,stage,candidate_message_id,started_at) VALUES(?,1,'posted',?,0)",(token,i))
+        db.conn.execute("INSERT INTO receipts VALUES(?,?,?,'upload')",(dest,i,row["part_key"]))
+    # A posted flag/receipt without proof must not unlock cleanup or processing.
+    with pytest.raises(CleanupHeld):
+        c.clean(rows[0]["path"])
+    assert p.run_once() is None
+    for i,row in enumerate(rows,1):
+        path=Path(row["path"])
+        db.conn.execute("INSERT INTO upload_proofs VALUES(?,?,?,?,?)",
+                        (dest,i,row["part_key"],row["sha256"],path.stat().st_size))
+    assert p.run_once() is None
+    for row in rows[:-1]:
+        assert c.clean(row["path"])=="cleaned"
+    assert p.run_once() is None
+    assert c.clean(rows[-1]["path"])=="cleaned"
+    assert source.exists()
+    with pytest.raises(CleanupHeld):
+        c.clean(source)
+    assert p.run_once()=="done"
+    assert b.splits==keys
+    assert source.exists()
+
+
+def test_direct_batch_soft_byte_limit(setup,monkeypatch):
+    import edzbot.processor_v2 as mod
+    db,_,b,p=setup
+    monkeypatch.setattr(mod,"DIRECT_BATCH_BYTES",2)
+    add_input(setup,1,"a.edz","edz",b"P1,P2,P3")
+    assert p.run_once()=="queued"
+    assert b.splits==["P1"]
+    assert p.run_once()=="queued"
+    assert p.run_once()=="done"
+    assert b.splits==["P1","P2","P3"]
+
+
+def test_direct_batch_soft_time_limit(setup,monkeypatch):
+    import edzbot.processor_v2 as mod
+    db,_,b,p=setup
+    monkeypatch.setattr(mod,"DIRECT_BATCH_SECONDS",0)
+    add_input(setup,1,"a.edz","edz",b"P1,P2")
+    assert p.run_once()=="queued"
+    assert p.run_once()=="done"
+    assert b.splits==["P1","P2"]
+
+
+def test_single_direct_recovery_does_not_wait_for_parent_cleanup(setup):
+    db,_,b,p=setup
+    p.direct_drain=True
+    source=add_input(setup,1,"one.edz","edz",b"P1")
+    assert p.run_once()=="done"
+    # Simulate interruption after durable registration but before final member commit.
+    db.conn.execute("UPDATE process_members SET state='queued'")
+    db.conn.execute("UPDATE jobs SET state='queued' WHERE stage='process'")
+    assert p.run_once()=="done"
+    assert source.exists() and not b.splits
+
+
+def test_direct_drain_does_not_change_archive_batch_limit(setup):
+    db,_,b,p=setup
+    p.direct_drain=True
+    add_input(setup,1,"a.7z","7z",b"archive")
+    b.archive_members=[(f"P{i:02d}.edz",3) for i in range(23)]
+    assert p.run_once()=="queued"
+    assert len(b.extracted)==20
+    assert p.run_once()=="done"
+    assert len(b.extracted)==23
