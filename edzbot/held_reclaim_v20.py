@@ -37,7 +37,62 @@ def owner(data):
             os.close(fd)
 
 
-def tracked(db,path,sha,size):
+def verified_held_output(db,path,sha,size):
+    """Exact durable publication of THIS output, not a same-name receipt.
+
+    Only legacy disk-space holds; original still required by the caller.
+    Any unresolved publication or owner update for the identity fences reclaim.
+    No automatic use of this exception; the offline operator must opt in.
+    """
+    rows=db.execute("""SELECT o.id,o.part_key,o.chat_id,o.message_id,j.id
+        FROM outputs o JOIN jobs j ON j.chat_id=o.chat_id
+        AND j.message_id=o.message_id AND j.stage='process'
+        WHERE o.path=? AND o.sha256=? AND j.state='held'""",(path,sha)).fetchall()
+    if len(rows)!=1 or db.execute("SELECT count(*) FROM outputs WHERE path=?",(path,)).fetchone()[0]!=1:
+        return False
+    oid,key,chat,mid,jid=rows[0]
+    if not db.execute("""SELECT 1 FROM member_parts mp
+        JOIN process_members m ON m.job_id=mp.job_id AND m.ordinal=mp.ordinal
+        JOIN output_validation v ON v.output_id=mp.output_id
+        WHERE mp.job_id=? AND mp.output_id=? AND mp.part_key=?
+        AND m.state='held' AND m.reason='ProcessingHeld: Insufficient processing headroom'
+        AND v.sha256=?""",(jid,oid,key,sha)).fetchone():
+        return False
+    if db.execute("""SELECT 1 FROM process_members
+        WHERE job_id=? AND state='held'
+        AND (reason IS NULL OR reason<>'ProcessingHeld: Insufficient processing headroom')""",(jid,)).fetchone():
+        return False
+    dests=db.execute("SELECT chat_id FROM destination").fetchall()
+    if len(dests)!=1:
+        return False
+    dest=dests[0][0]
+    name=db.execute("SELECT name_key FROM publisher_v4_names WHERE output_id=?",(oid,)).fetchone()
+    if name is None:
+        return False
+    if db.execute("""SELECT 1 FROM publish p
+        LEFT JOIN publisher_v4_names n ON n.output_id=p.output_id
+        WHERE p.state<>'posted' AND (p.part_key=? OR n.name_key=? OR n.output_id IS NULL)""",
+        (key,name[0])).fetchone():
+        return False
+    # Conservatively exclude any owner update for this source, Part or name.
+    if db.execute("""SELECT 1 FROM update_requests u
+        LEFT JOIN publisher_v4_names n ON n.output_id=u.output_id
+        WHERE (u.chat_id=? AND u.message_id=?) OR u.part_key=?
+        OR n.name_key=? OR (u.output_id IS NOT NULL AND n.output_id IS NULL)""",
+        (chat,mid,key,name[0])).fetchone():
+        return False
+    return db.execute("""SELECT 1 FROM publish p
+        JOIN publish_attempts a ON a.token=p.token
+        JOIN upload_proofs u ON u.destination_id=p.destination_id
+          AND u.part_key=p.part_key AND u.message_id=a.candidate_message_id
+        JOIN receipts r ON r.destination_id=u.destination_id
+          AND r.message_id=u.message_id AND r.part_key=u.part_key
+        WHERE p.output_id=? AND p.part_key=? AND p.destination_id=?
+          AND p.state='posted' AND a.stage='posted' AND r.origin='upload'
+          AND u.sha256=? AND u.size_bytes=?""",(oid,key,dest,sha,size)).fetchone() is not None
+
+
+def tracked(db,path,sha,size,*,allow_verified_held=False):
     # Container paths are /data/...; caller maps host path to this prefix.
     if db.execute("SELECT 1 FROM cleanup_journal WHERE path=?",(path,)).fetchone():
         return False
@@ -50,9 +105,13 @@ def tracked(db,path,sha,size):
         WHERE j.stage='download' AND j.path=?""",(path,)).fetchall()
     if not outputs and not downloads:
         return False
-    return (all(h==sha and state=='done' for h,state in outputs)
+    ordinary=(all(h==sha and state=='done' for h,state in outputs)
             and all(h==sha and state=='done' and durable==size==expected
                     for h,state,durable,expected in downloads))
+    if ordinary:
+        return True
+    return bool(allow_verified_held and outputs and not downloads
+                and verified_held_output(db,path,sha,size))
 
 
 def idle(db):
@@ -77,7 +136,8 @@ def record(f,row):
     os.fsync(f.fileno())
 
 
-def run(base,case_name,read_budget,*,apply=False,max_files=1000,max_seconds=120):
+def run(base,case_name,read_budget,*,apply=False,max_files=1000,max_seconds=120,
+        allow_verified_held=False):
     base=Path(base).absolute()
     held,data=base/"held",base/"data"
     if not CASE.fullmatch(case_name):
@@ -134,7 +194,7 @@ def run(base,case_name,read_budget,*,apply=False,max_files=1000,max_seconds=120)
                             if a.st_dev!=held.stat().st_dev or a.st_size<=0 or a.st_size!=b.st_size:
                                 raise ValueError("ineligible file")
                             dbname="/data/"+orig.relative_to(data).as_posix()
-                            if not tracked(db,dbname,sha,a.st_size):
+                            if not tracked(db,dbname,sha,a.st_size,allow_verified_held=allow_verified_held):
                                 counts["untracked_or_unstable"]+=1
                                 continue
                             if 2*a.st_size>budget[0]:
@@ -158,7 +218,7 @@ def run(base,case_name,read_budget,*,apply=False,max_files=1000,max_seconds=120)
                             # identities under the same exclusive owner. A failed or
                             # interrupted intent is never automatically replayed.
                             idle(db)
-                            if not tracked(db,dbname,sha,a.st_size):
+                            if not tracked(db,dbname,sha,a.st_size,allow_verified_held=allow_verified_held):
                                 raise RuntimeError("DB evidence changed")
                             entry={"held":str(p),"original":dbname,"sha256":sha,
                                    "size":a.st_size,"held_identity":af,"original_identity":bf}
@@ -195,11 +255,13 @@ def main():
     p.add_argument("--max-files",type=int,default=1000)
     p.add_argument("--max-seconds",type=int,default=120)
     p.add_argument("--apply",action="store_true")
+    p.add_argument("--allow-verified-held",action="store_true",help="Include exact proven uploads in known disk-space holds; original copy still required")
     args=p.parse_args()
     if not 0<args.hash_read_gib<=32 or not 0<args.max_files<=100000 or not 0<args.max_seconds<=3600:
         p.error("invalid bounds")
     print(json.dumps(run(args.base,args.case,int(args.hash_read_gib*GIB),
-          apply=args.apply,max_files=args.max_files,max_seconds=args.max_seconds),indent=2))
+          apply=args.apply,max_files=args.max_files,max_seconds=args.max_seconds,
+          allow_verified_held=args.allow_verified_held),indent=2))
 
 
 if __name__=="__main__":
