@@ -22,6 +22,7 @@ from .processor_v2 import Processor
 from .publisher_v2 import Publisher, set_publish_enabled, _inventory_ready, publication_in_flight
 from .publisher_v4 import AckQueue, VerificationWorker, Dispatcher, PublisherLane, RecoveryWorker
 from .rate_v4 import RatePolicy, SlotGap
+from .adaptive_rate_v23 import AdaptiveRatePolicy
 from .proof_checkpoint_v12 import ProofCheckpoints
 from .receipt_writer_v14 import ReceiptWriter
 from .update_publisher import UpdatePublisher
@@ -125,7 +126,13 @@ async def run(db,data,owner,stop=None):
             raise StateError("Reader identities must differ")
         _,api_id,api_hash=configuration(1)
         slot_gap=SlotGap(float(os.getenv("EDZ_BOT_INTERVAL_SECONDS","0.5")))
-        rate=RatePolicy(db,default=float(os.getenv('EDZ_SEND_INTERVAL_SECONDS','12')),minimum=float(os.getenv('EDZ_MIN_SEND_INTERVAL_SECONDS','12')),slot_gap=slot_gap)
+        adaptive_rate=os.getenv("EDZ_UPLOAD_ADAPTIVE_V23","false").lower()=="true"
+        configured_min=float(os.getenv("EDZ_MIN_SEND_INTERVAL_SECONDS","12"))
+        rate_class=AdaptiveRatePolicy if adaptive_rate else RatePolicy
+        rate=rate_class(db,default=float(os.getenv("EDZ_SEND_INTERVAL_SECONDS","12")),
+            minimum=configured_min,slot_gap=slot_gap)
+        log(stage="adaptive_rate_v23",enabled=adaptive_rate,minimum=rate.minimum,
+            shared_destination_guard=True,interval=rate.interval)
         log(stage="slot_gap_v11",seconds=slot_gap.interval,shared_destination_guard=True)
         buffered=os.getenv('EDZ_BUFFERED_PUBLISH','false').lower()=='true'
         flow_control=os.getenv("EDZ_FLOW_CONTROL_V16","true").lower()=="true"
@@ -609,6 +616,9 @@ async def run(db,data,owner,stop=None):
             if stale: log(worker="watchdog",stale=stale)
             status=stat(db,dest)
             log(worker="status",v11_bot_gap_seconds=slot_gap.interval,**status,**queue.stats())
+            if adaptive_rate:
+                log(worker="adaptive_rate_v23",decision=rate.last_decision,interval=rate.interval,
+                    target=rate._bound(rate._get("v4_target")),**{"sample":rate.last_sample})
             log(worker="caption_fill_status",counts={r[0]:r[1] for r in db.conn.execute("SELECT state,count(*) FROM caption_fill_queue GROUP BY state")})
             if not cooldown(db):
                 await control_ui.show("home")
