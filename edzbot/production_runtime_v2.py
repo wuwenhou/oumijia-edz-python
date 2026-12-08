@@ -30,6 +30,7 @@ from .scratch_cleanup import ScratchCleaner, ScratchCursor
 from .control_v2 import Control
 from .control_dashboard_v2 import Dashboard, ControlUI
 from .held_export import HeldExporter
+from .held_policy_v20 import configuration as held_configuration, describe as describe_held
 from .telegram_publish_transport_v2 import TelegramPublisherTransport, SendPacer
 from .bot_api_runtime_v2 import BotAPIPublisher, BotAPI
 from .volume_runtime_v2 import plan_observed
@@ -431,7 +432,14 @@ async def run(db,data,owner,stop=None):
         log(stage="receipt_writer_v14",enabled=receipt_writer is not None,
             capacity=256,batch_size=20,flush_seconds=0.5,scope="verified_receipts",
             pending=len(receipt_writer.pending) if receipt_writer else 0)
+        held_mode,held_quota=held_configuration()
+        log(stage="held_policy_v20",mode=held_mode,quota_bytes=held_quota)
         async def export_held():
+            if held_mode=="off":
+                return None
+            if held_mode=="metadata":
+                log(stage="held_metadata_v20",**describe_held(db))
+                return None
             if not name_ready(db,dest):
                 return None
             if not db.conn.execute("SELECT 1 FROM jobs WHERE state='held'").fetchone() and not unsettled():
@@ -450,7 +458,7 @@ async def run(db,data,owner,stop=None):
                     return "held_export_deferred_active_work"
                 def export():
                     own=StateV2(data/"state-v2.sqlite3")
-                    try: return len(HeldExporter(own,incoming,work,held,reserve_bytes=max(20*GIB,RESERVE)).run_once())
+                    try: return len(HeldExporter(own,incoming,work,held,reserve_bytes=max(20*GIB,RESERVE),quota_bytes=held_quota).run_once())
                     finally: own.close()
                 async with local_lock:
                     if stop.requested: return None
