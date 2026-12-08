@@ -358,7 +358,7 @@ async def run(db,data,owner,stop=None):
                 return None
             def job():
                 own=StateV2(data/"state-v2.sqlite3")
-                try: return Processor(own,incoming,work,preserve_archive=True,destination_id=dest).run_once()
+                try: return Processor(own,incoming,work,preserve_archive=True,destination_id=dest,direct_drain=True).run_once()
                 finally: own.close()
             async with local_lock:
                 if stop.requested: return None
