@@ -96,6 +96,7 @@ class Tests(unittest.TestCase):
         self.remote.change={"caption":"wrong"}
         self.assertEqual(asyncio.run(self.pubs[0].run_once()),"ambiguous")
         self.assertEqual(self.count("publish_ack_v24"),0)
+        self.assertEqual(self.remote.calls,1)
         self.assertFalse(has_ack_receipt(self.db,DEST,file_key("A.edz")))
         self.assertIsNone(asyncio.run(self.pubs[1].run_once()))
         self.assertTrue(p.exists())
@@ -114,6 +115,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(asyncio.run(self.pubs[0].run_once()),"ambiguous")
         self.assertEqual(self.count("publish_ack_v24"),0)
         self.assertEqual(self.count("receipts"),0)
+        self.assertEqual(self.remote.calls,1)
         self.assertTrue(p.exists())
     def test_gap_zero_and_persistence(self):
         now=[10.0]
