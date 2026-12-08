@@ -11,7 +11,8 @@ class Database:
             CREATE TABLE scanner_control(key TEXT PRIMARY KEY,value REAL);
             CREATE TABLE runtime_control(id INTEGER PRIMARY KEY,paused INTEGER);
             CREATE TABLE publish_policy(id INTEGER PRIMARY KEY,enabled INTEGER);
-            CREATE TABLE publisher_v4_queue(token TEXT PRIMARY KEY,size_bytes INTEGER,ack_at REAL);
+            CREATE TABLE publisher_v4_queue(token TEXT PRIMARY KEY,size_bytes INTEGER,ack_at REAL,failures INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE publish_attempts(token TEXT PRIMARY KEY,stage TEXT,reason TEXT,candidate_message_id INTEGER);
             CREATE TABLE publisher_v4_confirmed(token TEXT PRIMARY KEY,ack_at REAL,verified_at REAL);
             INSERT INTO runtime_control VALUES(1,0);
             INSERT INTO publish_policy VALUES(1,1);
@@ -42,10 +43,16 @@ class AdaptiveRateTests(unittest.TestCase):
                 [(str(i),10010+i*12,10013+i*12) for i in range(30)])
     def tearDown(self):
         self.db.conn.close()
-    def add(self,n,ack=None,size=100):
+    def add(self,n,ack=None,size=100,*,reason=None,failures=0,prefix="q"):
         with self.db.tx():
-            self.db.conn.executemany("INSERT INTO publisher_v4_queue VALUES(?,?,?)",
-                [(str(i),size,ack) for i in range(n)])
+            for i in range(n):
+                token=f"{prefix}-{i}"
+                self.db.conn.execute("INSERT INTO publisher_v4_queue VALUES(?,?,?,?)",
+                    (token,size,ack,failures))
+                stage="ambiguous" if ack is not None or reason is not None else "sending"
+                actual_reason=reason if reason is not None else ("ACK_PENDING_VERIFY" if ack is not None else None)
+                self.db.conn.execute("INSERT INTO publish_attempts VALUES(?,?,?,?)",
+                    (token,stage,actual_reason,i+1 if ack is not None else None))
     def test_four_preparing_do_not_look_like_ack_backlog(self):
         self.add(4)
         deadline=self.p._get("next_send")
@@ -120,6 +127,29 @@ class AdaptiveRateTests(unittest.TestCase):
             self.assertAlmostEqual(self.p.interval,gap)
             self.assertIsNone(self.p.tick(self.q))
         self.assertEqual(self.now-start,2700)
+    def test_historical_recovery_ack_does_not_poison_fresh_latency(self):
+        self.q.max_files=64
+        self.q.max_bytes=4*1024**3
+        self.add(24,reason="PublishHeld: No matching remote request found",failures=2,prefix="unknown")
+        self.add(4,ack=self.now-74000,reason="ScanCooldown",failures=1,prefix="recovery")
+        self.add(4,prefix="sending")
+        self.add(1,ack=self.now-5.4,prefix="fresh")
+        self.assertEqual(self.p.tick(self.q),"rc23_adaptive_step")
+        self.assertEqual(self.p.last_sample["reserved"],33)
+        self.assertEqual(self.p.last_sample["ack_pending"],1)
+        self.assertEqual(self.p.last_sample["recovery_ack_pending"],4)
+        self.assertEqual(self.p.last_sample["oldest_ack_seconds"],5.4)
+    def test_recent_failed_ack_still_counts_in_completion_ratio(self):
+        self.q.max_files=64
+        self.add(2,ack=self.now-5,reason="ScanCooldown",failures=1)
+        self.assertIsNone(self.p.tick(self.q))
+        self.assertEqual(self.p.last_decision,"insufficient_verified_progress")
+        self.assertEqual(self.p.last_sample["unverified"],2)
+    def test_historical_recovery_still_counts_toward_total_pressure(self):
+        self.q.max_files=64
+        self.add(48,reason="PublishHeld: No matching remote request found",failures=1)
+        self.assertIsNone(self.p.tick(self.q))
+        self.assertEqual(self.p.last_decision,"reservation_pressure")
     def test_configured_stricter_floor(self):
         p=AdaptiveRatePolicy(self.db,default=12,minimum=6,clock=lambda:self.now)
         self.assertEqual(p.minimum,6)
