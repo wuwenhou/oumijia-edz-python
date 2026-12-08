@@ -30,6 +30,14 @@ class ProcessingHeld(StateError):
     pass
 
 
+class ProcessingDeferred(ProcessingHeld):
+    """Temporary disk admission failure, never a data corruption hold."""
+
+
+SPACE_REASONS=("ProcessingHeld: Insufficient processing headroom",
+               "ProcessingDeferred: Insufficient processing headroom")
+
+
 class ArchiveBackend:
     def __init__(self, sevenzip="7z", splitter="edzsplit"):
         self.sevenzip, self.splitter = sevenzip, splitter
@@ -145,6 +153,28 @@ class Processor:
             if available<self.budget:
                 note_blocked("process",available,self.budget)
                 return None
+            # Recover only known disk-space holds after the normal admission
+            # gate opens. No generic held-job retry, no output/receipt changes.
+            self.db.conn.execute("""UPDATE jobs SET state='queued'
+                WHERE stage='process' AND state='held'
+                AND EXISTS(SELECT 1 FROM sources s WHERE s.chat_id=jobs.chat_id AND s.enabled=1)
+                AND EXISTS(SELECT 1 FROM process_members m WHERE m.job_id=jobs.id
+                    AND m.state='held' AND m.reason IN (?,?))
+                AND NOT EXISTS(SELECT 1 FROM process_members m WHERE m.job_id=jobs.id
+                    AND m.state='held' AND (m.reason IS NULL OR m.reason NOT IN (?,?)))
+                AND EXISTS(SELECT 1 FROM jobs d JOIN download_state ds ON ds.job_id=d.id
+                    JOIN source_files f USING(chat_id,message_id)
+                    WHERE d.chat_id=jobs.chat_id AND d.message_id=jobs.message_id
+                    AND d.stage='download' AND d.state='done' AND ds.final_sha IS NOT NULL
+                    AND ds.durable_bytes=f.size_bytes)
+                """,(*SPACE_REASONS,*SPACE_REASONS))
+            self.db.conn.execute("""UPDATE process_members SET state='queued'
+                WHERE state='held' AND reason IN (?,?)
+                AND job_id IN (SELECT id FROM jobs WHERE stage='process' AND state='queued')
+                AND NOT EXISTS(SELECT 1 FROM process_members other
+                    WHERE other.job_id=process_members.job_id AND other.state='held'
+                    AND (other.reason IS NULL OR other.reason NOT IN (?,?)))""",
+                (*SPACE_REASONS,*SPACE_REASONS))
             row=self.db.conn.execute("""SELECT j.*,f.kind,f.name FROM jobs j
                 JOIN source_files f USING(chat_id,message_id) JOIN sources s USING(chat_id)
                 WHERE j.stage='process' AND j.state='queued' AND s.enabled=1
@@ -242,7 +272,7 @@ class Processor:
 
     def _space(self,needed=0):
         if self.free_bytes()-self.reserve-self._download_reserved()<needed:
-            raise ProcessingHeld("Insufficient processing headroom")
+            raise ProcessingDeferred("Insufficient processing headroom")
 
     def _durable_output(self,path,root):
         p=self._regular(path,root)
@@ -366,6 +396,16 @@ class Processor:
             for member in batch:
                 try:
                     self._member(job,member,source,folder)
+                except ProcessingDeferred as exc:
+                    reason=(type(exc).__name__+": "+str(exc))[:1200]
+                    LOG.warning("PROCESS_MEMBER_DEFERRED_SPACE job=%s member=%s reason=%r",
+                                job["id"],member["ordinal"],reason)
+                    with self.db.tx():
+                        self._assert_claim(job)
+                        self.db.conn.execute("UPDATE process_members SET state='queued',reason=? WHERE job_id=? AND ordinal=?",
+                                             (reason,job["id"],member["ordinal"]))
+                    self._release(job,"queued")
+                    return "queued"
                 except (ValueError, OSError, StateError, subprocess.SubprocessError) as exc:
                     reason=(type(exc).__name__+": "+str(exc))[:1200]
                     LOG.warning("PROCESS_MEMBER_HELD job=%s source=%s message=%s member=%s reason=%r",
