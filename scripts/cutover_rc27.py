@@ -258,9 +258,6 @@ def preflight():
     legacy25=inspect(LEGACY25)
     assert_layout(legacy25,LEGACY25_IMAGE,False)
     require(legacy25["HostConfig"]["RestartPolicy"]["Name"]=="no","RC25 rollback must remain stopped")
-    legacy25=inspect(LEGACY25)
-    assert_layout(legacy25,LEGACY25_IMAGE,False)
-    require(legacy25["HostConfig"]["RestartPolicy"]["Name"]=="no","RC25 rollback must remain stopped")
     legacy24=inspect(LEGACY24)
     assert_layout(legacy24,LEGACY24_IMAGE,False)
     require(legacy24["HostConfig"]["RestartPolicy"]["Name"]=="no","RC24 rollback must remain stopped")
@@ -294,11 +291,11 @@ def preflight():
     require(inspect(OLD,True) is None,"Rollback name already exists")
     image=json.loads(docker("image","inspect",NEW_IMAGE))[0]
     require(image["Id"]==NEW_IMAGE,"Wrong RC26 image identity")
-    require(image["Config"]["Labels"]["org.opencontainers.image.revision"]==REV,"Wrong RC26 source revision")
+    require(image["Config"]["Labels"]["org.opencontainers.image.revision"]==REV,"Wrong RC27 source revision")
     require(image["Config"]["WorkingDir"]=="/app-rc27","Wrong RC27 image workdir")
     require("EDZ_ACK_COMMIT_V24=true" in old["Config"]["Env"],"RC26 ACK mode must be enabled")
     assert_no_other_owner({old["Id"]})
-    require(shutil.disk_usage(DATA).free>=21*1024**3,"Insufficient free space for RC26 preparation (21 GiB)")
+    require(shutil.disk_usage(DATA).free>=21*1024**3,"Insufficient free space for RC27 preparation (21 GiB)")
     candidate=inspect(NEW,True)
     if candidate is None:
         create_candidate(old)
@@ -319,7 +316,7 @@ def deploy():
     assert_layout(stopped,OLD_IMAGE,False)
     print("RC26_STOPPED exit=",stopped["State"]["ExitCode"],"oom=",stopped["State"]["OOMKilled"],flush=True)
     if stopped["State"]["ExitCode"]!=0:
-        raise RuntimeError("RC25 did not exit cleanly; cutover refused, inspect before restarting")
+        raise RuntimeError("RC26 did not exit cleanly; cutover refused, inspect before restarting")
     assert_no_other_owner(set())
     backup("before-rc27-cutover")
     docker("update","--restart=no",LIVE)
@@ -336,6 +333,9 @@ def rollback():
     old=inspect(OLD)
     assert_layout(old,OLD_IMAGE,False)
     require(old["HostConfig"]["RestartPolicy"]["Name"]=="no","RC26 rollback restart policy changed")
+    legacy25=inspect(LEGACY25)
+    assert_layout(legacy25,LEGACY25_IMAGE,False)
+    require(legacy25["HostConfig"]["RestartPolicy"]["Name"]=="no","RC25 rollback must remain stopped")
     legacy24=inspect(LEGACY24)
     assert_layout(legacy24,LEGACY24_IMAGE,False)
     require(legacy24["HostConfig"]["RestartPolicy"]["Name"]=="no","RC24 rollback must remain stopped")
@@ -391,9 +391,15 @@ def main():
     require(re.fullmatch(r"sha256:[0-9a-f]{64}",args.old_image),"Expected exact RC26 image ID")
     require(args.image==docker("image","inspect","-f","{{.Id}}",ACCEPTED_TAG),"Image differs from locally prepared RC27 tag")
     current=inspect(LIVE)
-    require(current["Image"]==args.old_image,"Live container image changed; refresh preflight")
-    old_meta=json.loads(docker("image","inspect",args.old_image))[0]
-    require(old_meta["Config"]["Labels"].get("org.opencontainers.image.revision")==OLD_REV and old_meta["Config"]["WorkingDir"]=="/app-rc26","Live container is not accepted RC26")
+    if args.action in ("preflight","deploy"):
+        require(current["Image"]==args.old_image,"Live container image changed; refresh preflight")
+        old_meta=json.loads(docker("image","inspect",args.old_image))[0]
+    else:
+        require(current["Image"]==args.image,"Live container is not the accepted RC27 image")
+        old_container=inspect(OLD)
+        require(old_container["Image"]==args.old_image,"RC26 rollback container image changed")
+        old_meta=json.loads(docker("image","inspect",args.old_image))[0]
+    require(old_meta["Config"]["Labels"].get("org.opencontainers.image.revision")==OLD_REV and old_meta["Config"]["WorkingDir"]=="/app-rc26","Rollback image is not accepted RC26")
     OLD_IMAGE=args.old_image
     NEW_IMAGE=args.image
     require(os.geteuid()==0,"Run with sudo")
