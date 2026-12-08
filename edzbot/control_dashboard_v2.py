@@ -17,6 +17,7 @@ from pathlib import Path
 from .filename_inventory_v2 import name_ready
 from .limits_v2 import GIB, MAX_GROUP, RESERVE, PROCESS_HEADROOM
 from .publisher_v2 import PublishHeld
+from .download_lists_v24 import download_page, overview_preview, LABELS
 
 TZ=dt.timezone(dt.timedelta(hours=7))
 STATES={"queued":"Chờ","active":"Đang chạy","done":"Hoàn thành","held":"Giữ kiểm tra",
@@ -236,6 +237,7 @@ class Dashboard:
                 "/confirmupdate ID SHA256: xác nhận đúng bản cập nhật","/pause /resume /pause_upload /resume_upload: điều khiển",
                 "/held /errors /queue /backup /backupstatus: kiểm tra",
                 "/speed /benchmark /limit: hiệu suất và tốc độ chung",
+                "/downloads queued|active|done|held [trang]: danh sách tải",
                 "Chỉ quản trị viên được phép thao tác; không có lệnh shell hoặc xóa từ xa."]
         return "\n".join(lines)[:3500]
 
@@ -246,6 +248,8 @@ class Dashboard:
         elif page in ("actions","backups"):
             keys=list(ACTIONS) if page=="actions" else ["backup"]
             rows=[[btn(ACTIONS[k][0],"ask:"+k) for k in keys[i:i+2]] for i in range(0,len(keys),2)]
+        elif page=="downloads":
+            rows=[[btn(LABELS[a],"dl:"+a+":1"),btn(LABELS[b],"dl:"+b+":1")] for a,b in (("active","queued"),("done","held"))]
         elif page=="sources":
             rows=[[btn(ACTIONS["scan"][0],"ask:scan")]]
         else: rows=[]
@@ -263,6 +267,25 @@ class ControlUI:
 
     async def show(self,page):
         return await self.send(self.dashboard.render(page),self.dashboard.keyboard(page))
+
+    async def show_downloads(self,state,page=1):
+        text,page,pages=download_page(self.dashboard.db,state,page)
+        rows=[]
+        nav=[]
+        if page>1: nav.append(btn("⬅ Trước",f"dl:{state}:{page-1}"))
+        if page<pages: nav.append(btn("Sau ➡",f"dl:{state}:{page+1}"))
+        if nav: rows.append(nav)
+        rows.append([btn("📥 Tải xuống","page:downloads"),btn("🔄 Làm mới",f"dl:{state}:{page}")])
+        return await self.send(text,{"inline_keyboard":rows})
+
+    async def show_overview_report(self):
+        j=self.dashboard.jobs()
+        text="\n".join(["⚙️ OUMIJIA EDZ • BÁO CÁO ĐỊNH KỲ",
+            stamp(self.dashboard.clock()),self.dashboard.jobline(j,"download"),
+            self.dashboard.jobline(j,"process"),*self.dashboard.publication(),
+            self.dashboard.cleanup(),self.dashboard.storage()[1],
+            "Telegram: "+self.dashboard.flood(),"",overview_preview(self.dashboard.db)])
+        return await self.send(text[:3900],self.dashboard.keyboard("downloads"))
 
     async def answer(self,callback,text=""):
         try:
@@ -287,6 +310,9 @@ class ControlUI:
             if not isinstance(data,str) or len(data.encode())>64: return
             if data.startswith("edz:page:") and data[9:] in PAGES:
                 await self.show(data[9:])
+            elif data.startswith("edz:dl:"):
+                match=re.fullmatch(r"edz:dl:(queued|active|done|held):([1-9][0-9]{0,5})",data)
+                if match: await self.show_downloads(match[1],int(match[2]))
             elif data.startswith("edz:ask:") and data[8:] in ACTIONS:
                 key=data[8:]
                 until=int(self.dashboard.clock())+120
@@ -317,6 +343,10 @@ class ControlUI:
         if text.startswith("/"):
             head,*rest=text.split(maxsplit=1)
             text=head.split("@",1)[0]+(" "+rest[0] if rest else "")
+        match=re.fullmatch(r"/downloads (queued|active|done|held)(?: ([1-9][0-9]{0,5}))?",text.lower())
+        if match:
+            await self.show_downloads(match[1],int(match[2] or 1))
+            return
         if text.lower() in COMMANDS:
             await self.show(COMMANDS[text.lower()])
             return
