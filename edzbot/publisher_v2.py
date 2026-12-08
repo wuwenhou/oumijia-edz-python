@@ -331,14 +331,15 @@ class Publisher:
                     return "backpressure"
                 self.db.conn.execute("UPDATE publish_attempts SET stage='sending' WHERE token=?",(token,))
             sending=True
-            sender=self.adapter.send_original if is_file_key(row["part_key"]) else self.adapter.send
             if self.ack_commit:
                 if prepared is None:
                     raise StateError("ACK mode requires prepared artifact")
                 operation=self.adapter.send_ack_prepared(self.dest,prepared,token)
+            elif prepared is not None:
+                operation=self.adapter.send_prepared(self.dest,prepared,token)
             else:
-                operation=(self.adapter.send_prepared(self.dest,prepared,token) if prepared is not None
-                    else sender(self.dest,path,token))
+                sender=self.adapter.send_original if is_file_key(row["part_key"]) else self.adapter.send
+                operation=sender(self.dest,path,token)
             if self.ack_commit:
                 # Construct only the chosen coroutine; legacy send is never invoked.
                 from .ack_commit_v24 import commit_ack
