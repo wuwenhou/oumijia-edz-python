@@ -82,7 +82,10 @@ class BotAPIPublisher(TelegramPublisherTransport):
     def __init__(self,api,reader,destination,pacer):
         super().__init__(None,None,reader,destination,pacer)
         self.api=api
-    async def send_prepared(self,destination,prepared,token):
+    async def send_ack_prepared(self,destination,prepared,token):
+        return await self.send_prepared(destination,prepared,token,return_ack=True)
+
+    async def send_prepared(self,destination,prepared,token,*,return_ack=False):
         if destination!=self.dest:
             raise PublishHeld("Destination mismatch")
         await asyncio.to_thread(prepared.check)
@@ -100,6 +103,11 @@ class BotAPIPublisher(TelegramPublisherTransport):
         sent=await asyncio.to_thread(self.api.document,destination,prepared.path,caption,filename)
         if sent.get("chat",{}).get("id")!=destination or sent.get("document",{}).get("file_size")!=prepared.size:
             raise PublishHeld("Upload acknowledgement mismatch")
+        if return_ack:
+            from .ack_commit_v24 import SendAck
+            return SendAck(sent.get("chat",{}).get("id"),sent.get("message_id"),
+                           sent.get("document",{}).get("file_name"),
+                           sent.get("document",{}).get("file_size"),sent.get("caption"))
         return sent["message_id"]
 
     async def send(self,destination,path,token):
