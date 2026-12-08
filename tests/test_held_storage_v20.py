@@ -150,3 +150,38 @@ class HeldStorageV20(unittest.TestCase):
         d=run(self.base,self.case.name,6,apply=True)
         self.assertEqual(d["counts"].get("removed",0),0)
         self.assertTrue(o.exists())
+
+
+    def test_download_original_requires_durable_final_hash(self):
+        raw=b"abc"
+        sha=hashlib.sha256(raw).hexdigest()
+        p=self.case/"downloads"/"2"/sha/"x.7z"
+        p.parent.mkdir(parents=True)
+        p.write_bytes(raw)
+        o=self.data/"incoming"/"2"/"x.7z"
+        o.parent.mkdir()
+        o.write_bytes(raw)
+        self.db.execute("INSERT INTO jobs VALUES(2,'download','done','/data/incoming/2/x.7z',123,539)")
+        self.db.execute("INSERT INTO source_files VALUES(123,539,3)")
+        self.db.execute("INSERT INTO download_state VALUES(2,?,2)",(sha,))
+        self.db.commit()
+        d=run(self.base,self.case.name,6,apply=True)
+        self.assertEqual(d["counts"].get("removed",0),0)
+        self.db.execute("UPDATE download_state SET durable_bytes=3")
+        self.db.commit()
+        d=run(self.base,self.case.name,6,apply=True)
+        self.assertEqual(d["counts"]["removed"],1)
+        self.assertTrue(o.exists())
+        self.assertFalse(p.exists())
+
+    def test_real_schema_read_only_queries(self):
+        from edzbot.state_v2 import StateV2
+        from edzbot.held_reclaim_v20 import tracked,idle
+        db=StateV2(self.data/"real.sqlite3")
+        try:
+            self.assertFalse(tracked(db.conn,"/data/work/x.edz","0"*64,3))
+            idle(db.conn)
+            self.assertEqual(describe(db),{"held_jobs":0,"held_members":0,
+                "ambiguous_publications":0,"held_or_ambiguous_updates":0})
+        finally:
+            db.close()
