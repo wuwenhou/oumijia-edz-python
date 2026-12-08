@@ -4,6 +4,8 @@ Historical inventory uses caption metadata; this adapter never saves remote file
 from __future__ import annotations
 import asyncio
 import hashlib
+import logging
+import os
 import re
 import time
 from pathlib import Path
@@ -138,23 +140,38 @@ class TelegramPublisherTransport:
             return None
         return msg.media
 
+    async def _upload_ack_media_v25(self,prepared):
+        """Official Telethon sequential upload; configurable standard part size."""
+        value=os.getenv("EDZ_UPLOAD_PART_KIB_V25","auto").strip().lower()
+        if value=="auto":
+            return await self.bot.upload_file(str(prepared.path))
+        if value not in ("128","256","512"):
+            raise ValueError("EDZ_UPLOAD_PART_KIB_V25 must be auto, 128, 256 or 512")
+        return await self.bot.upload_file(str(prepared.path),part_size_kb=int(value))
+
     async def send_ack_prepared(self,destination,prepared,token):
         return await self.send_prepared(destination,prepared,token,return_ack=True)
 
     async def send_prepared(self,destination,prepared,token,*,return_ack=False):
         if destination!=self.dest:
             raise PublishHeld("Destination mismatch")
+        started=time.monotonic()
         await asyncio.to_thread(prepared.check)
+        checked=time.monotonic()
         caption=prepared.caption(token)
         try:
             media=await self._reuse_media(prepared)
             reuse=media is not None
+            lookup_done=time.monotonic()
             if not reuse:
                 self.pacer.check()
-                media=await self.bot.upload_file(str(prepared.path))
+                media=(await self._upload_ack_media_v25(prepared) if return_ack
+                       else await self.bot.upload_file(str(prepared.path)))
+            uploaded=time.monotonic()
             prepared.check_identity()
             await self.pacer.wait(validate=prepared.check)
             prepared.check_identity()
+            admitted=time.monotonic()
         except Exception as exc:
             if type(exc).__name__ in ("FloodWaitError","FloodWait","FloodPremiumWaitError","SlowModeWaitError","SlowModeWait","ScanCooldown"):
                 raise NoSendRetry(exc) from exc
@@ -168,10 +185,16 @@ class TelegramPublisherTransport:
             or sent.document.size!=prepared.size or getattr(sent.file,"name",None)!=prepared.filename):
             raise PublishHeld("Upload acknowledgement mismatch")
         if reuse:
-            import logging
             logging.getLogger(__name__).warning("FAST_PATH_ACK bytes_saved=%s",prepared.size)
         if return_ack:
             from .ack_commit_v24 import SendAck
+            if os.getenv("EDZ_UPLOAD_METRICS_V25","false").lower()=="true":
+                logging.getLogger(__name__).warning(
+                    "UPLOAD_V25 transport=mtproto size_bytes=%d reused=%s part_kib=%s check_ms=%d lookup_ms=%d transfer_ms=%d gate_ms=%d send_rpc_ms=%d",
+                    prepared.size,reuse,os.getenv("EDZ_UPLOAD_PART_KIB_V25","auto"),
+                    (checked-started)*1000,(lookup_done-checked)*1000,
+                    (uploaded-lookup_done)*1000,(admitted-uploaded)*1000,
+                    (time.monotonic()-admitted)*1000)
             return SendAck(sent.chat_id,sent.id,getattr(sent.file,"name",None),
                            sent.document.size,getattr(sent,"raw_text",None))
         return sent.id
