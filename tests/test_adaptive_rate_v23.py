@@ -35,7 +35,7 @@ class AdaptiveRateTests(unittest.TestCase):
         self.p=AdaptiveRatePolicy(self.db,default=12,minimum=1.2,clock=lambda:self.now)
         self.q=Queue(self.db)
         self.p.command(["max"])
-        self.now+=601
+        self.now+=540
         with self.db.tx():
             self.p._set("next_send",self.now+11)
             self.db.conn.executemany("INSERT INTO publisher_v4_confirmed VALUES(?,?,?)",
@@ -50,7 +50,7 @@ class AdaptiveRateTests(unittest.TestCase):
         self.add(4)
         deadline=self.p._get("next_send")
         self.assertEqual(self.p.tick(self.q),"rc23_adaptive_step")
-        self.assertAlmostEqual(self.p.interval,9.6)
+        self.assertAlmostEqual(self.p.interval,9)
         self.assertEqual(self.p._get("next_send"),deadline)
         self.assertEqual(self.p._get("v4_target"),3)
     def test_total_pressure_blocks(self):
@@ -85,7 +85,7 @@ class AdaptiveRateTests(unittest.TestCase):
         self.assertIsNone(self.p.tick(self.q))
         self.assertEqual(self.p.last_decision,"post_flood_guard")
     def test_minimum_clean_window(self):
-        with self.db.tx(): self.p._set("v4_clean_since",self.now-599)
+        with self.db.tx(): self.p._set("v4_clean_since",self.now-539)
         self.assertIsNone(self.p.tick(self.q))
         self.assertEqual(self.p.last_decision,"clean_window")
     def test_no_proofs_no_acceleration(self):
@@ -105,6 +105,21 @@ class AdaptiveRateTests(unittest.TestCase):
         self.assertEqual(self.p.tick(self.q),"rc23_adaptive_step")
         self.assertEqual(self.p.interval,3)
         self.assertIsNone(self.p.tick(self.q))
+    def test_five_steps_in_45_minutes(self):
+        # Initial setUp supplies one full 540-second clean window.
+        start=self.now-540
+        expected=(9,6.75,5.0625,3.796875,3)
+        for step,gap in enumerate(expected):
+            if step:
+                self.now+=540
+                since=self.p._get("v4_clean_since")
+                with self.db.tx():
+                    self.db.conn.executemany("INSERT INTO publisher_v4_confirmed VALUES(?,?,?)",
+                        [(f"step-{step}-{i}",since+2+i*12,since+5+i*12) for i in range(30)])
+            self.assertEqual(self.p.tick(self.q),"rc23_adaptive_step")
+            self.assertAlmostEqual(self.p.interval,gap)
+            self.assertIsNone(self.p.tick(self.q))
+        self.assertEqual(self.now-start,2700)
     def test_configured_stricter_floor(self):
         p=AdaptiveRatePolicy(self.db,default=12,minimum=6,clock=lambda:self.now)
         self.assertEqual(p.minimum,6)
