@@ -11,6 +11,7 @@ import logging
 import os
 import shutil
 import subprocess
+import time
 import uuid
 from pathlib import Path
 
@@ -36,6 +37,11 @@ class ProcessingDeferred(ProcessingHeld):
 
 SPACE_REASONS=("ProcessingHeld: Insufficient processing headroom",
                "ProcessingDeferred: Insufficient processing headroom")
+
+
+DIRECT_BATCH_PARTS=20
+DIRECT_BATCH_BYTES=256*1024**2
+DIRECT_BATCH_SECONDS=30.0
 
 
 class ArchiveBackend:
@@ -89,7 +95,8 @@ class ArchiveBackend:
 
 class Processor:
     def __init__(self, db: StateV2, incoming: Path, work: Path, *, backend=None,
-                 free_bytes=None, reserve_bytes=RESERVE, budget_bytes=PROCESS_HEADROOM, preserve_archive=False, destination_id=None):
+                 free_bytes=None, reserve_bytes=RESERVE, budget_bytes=PROCESS_HEADROOM, preserve_archive=False, destination_id=None,
+                 direct_drain=False):
         self.db=db
         self.incoming=Path(incoming).resolve(strict=True)
         work=Path(work)
@@ -103,6 +110,7 @@ class Processor:
         self.free_bytes=free_bytes or (lambda:shutil.disk_usage(self.work).free)
         self.reserve,self.budget=reserve_bytes,budget_bytes
         self.preserve_archive,self.destination_id=preserve_archive,destination_id
+        self.direct_drain=direct_drain
 
     def _download_reserved(self):
         active=self.db.conn.execute("""SELECT COALESCE(SUM(d.reserved_bytes),0)
@@ -182,7 +190,17 @@ class Processor:
                     SELECT 1 FROM member_parts mp
                     WHERE mp.job_id=j.id AND mp.part_key LIKE '@edz-file:%'
                     AND NOT EXISTS(SELECT 1 FROM receipts r WHERE r.destination_id=? AND r.part_key=mp.part_key)
-                )) ORDER BY j.id LIMIT 1""",(int(self.preserve_archive),self.destination_id)).fetchone()
+                ))
+                AND (?=0 OR f.kind<>'edz' OR NOT EXISTS(
+                    SELECT 1 FROM member_parts mp JOIN outputs o ON o.id=mp.output_id
+                    WHERE mp.job_id=j.id
+                    AND NOT EXISTS(SELECT 1 FROM jobs d WHERE d.stage='download'
+                        AND d.chat_id=j.chat_id AND d.message_id=j.message_id AND d.path=o.path)
+                    AND NOT EXISTS(SELECT 1 FROM cleanup_journal c
+                        WHERE c.path=o.path AND c.sha256=o.sha256 AND c.state='cleaned')
+                ))
+                ORDER BY j.id LIMIT 1""",(int(self.preserve_archive),self.destination_id,
+                                          int(self.direct_drain))).fetchone()
             if row is None:
                 return None
             token=uuid.uuid4().hex
@@ -359,9 +377,20 @@ class Processor:
         completed={r[0] for r in self.db.conn.execute("SELECT part_key FROM member_parts WHERE job_id=? AND ordinal=?",(job["id"],member["ordinal"]))}
         if not completed.issubset(keys):
             raise ProcessingHeld("Manifest changed during recovery")
+        batch_parts=0
+        batch_bytes=0
+        started=time.monotonic()
         for i,key in enumerate(keys):
             if key in completed:
                 continue
+            # A direct EDZ is one member but potentially thousands of Parts.
+            # Yield only between durable registrations, never interrupt a splitter.
+            if direct and batch_parts and (batch_parts>=DIRECT_BATCH_PARTS
+                    or batch_bytes>=DIRECT_BATCH_BYTES
+                    or time.monotonic()-started>=DIRECT_BATCH_SECONDS):
+                LOG.warning("PROCESS_DIRECT_BATCH_YIELD job=%s parts=%s bytes=%s remaining=%s",
+                            job["id"],batch_parts,batch_bytes,len(keys)-len(completed)-batch_parts)
+                return False
             self._space()
             output=edz if len(packages)==1 else self.backend.split_one(edz,key,attempt/("split-"+str(i)))
             root=self.incoming if direct and len(packages)==1 else self.work
@@ -371,6 +400,8 @@ class Processor:
                 raise ProcessingHeld("Split output Part mismatch")
             path,sha=self._durable_output(output,root)
             self._register(job,member,key,path,sha,len(packages)>1)
+            batch_parts+=1
+            batch_bytes+=path.stat().st_size
         with self.db.tx():
             self._assert_claim(job)
             self.db.conn.execute("UPDATE process_members SET state='done',reason=NULL WHERE job_id=? AND ordinal=?",(job["id"],member["ordinal"]))
@@ -395,7 +426,8 @@ class Processor:
                 ORDER BY ordinal LIMIT 20""",(job["id"],)).fetchall()
             for member in batch:
                 try:
-                    self._member(job,member,source,folder)
+                    if self._member(job,member,source,folder) is False:
+                        break
                 except ProcessingDeferred as exc:
                     reason=(type(exc).__name__+": "+str(exc))[:1200]
                     LOG.warning("PROCESS_MEMBER_DEFERRED_SPACE job=%s member=%s reason=%r",
