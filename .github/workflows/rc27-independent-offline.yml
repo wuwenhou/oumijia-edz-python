@@ -26,6 +26,10 @@ jobs:
           RUN useradd -u 10001 -m auditor && chown -R auditor:auditor /app
           USER 10001:10001
           DOCKER
+      - name: Validate host prepare and cutover helpers
+        run: |
+          bash -n scripts/prepare_rc27.sh
+          python -m py_compile scripts/cutover_rc27.py
       - name: Compile and test without network or production mounts
         run: |
           docker run --rm --network none edz-rc27-test python -m compileall -q edzbot
