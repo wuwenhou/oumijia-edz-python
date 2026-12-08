@@ -15,12 +15,15 @@ image=oumijia/edz-production-v2:${commit:0:12}
 [[ "$(docker container inspect -f '{{.State.Running}}' "$live")" == true ]] || {
     echo "RC26 Production is not running; do not prepare against another image"; exit 2;
 }
-base_image="$(docker container inspect -f '{{.Image}}' "$live")"
-base_revision="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$base_image")"
-base_workdir="$(docker image inspect -f '{{.Config.WorkingDir}}' "$base_image")"
-[[ "$base_revision" == "$expected_base_revision" && "$base_workdir" == "/app-rc26" ]] || {
-    echo "Live container is not the accepted RC26 image"; exit 2;
+base_tag=oumijia/edz-production-v2:929f309589da
+base_image_id="$(docker container inspect -f '{{.Image}}' "$live")"
+base_tag_id="$(docker image inspect -f '{{.Id}}' "$base_tag")"
+base_revision="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$base_tag")"
+base_workdir="$(docker image inspect -f '{{.Config.WorkingDir}}' "$base_tag")"
+[[ "$base_tag_id" == "$base_image_id" && "$base_revision" == "$expected_base_revision" && "$base_workdir" == "/app-rc26" ]] || {
+    echo "Live container is not the accepted, locally tagged RC26 image"; exit 2;
 }
+base_image="$base_tag"
 docker container inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$live"     | grep -Fxq 'EDZ_ACK_COMMIT_V24=true' || {
     echo "RC26 ACK commit mode is not enabled"; exit 2;
 }
@@ -84,7 +87,7 @@ docker run --rm --network none --memory 1g --cpus 1 \
   '
 
 docker image inspect -f 'Image={{.Id}} Source={{index .Config.Labels "org.opencontainers.image.revision"}} User={{.Config.User}} Workdir={{.Config.WorkingDir}}' "$image"
-[[ "$(docker container inspect -f '{{.Image}} {{.State.Running}}' "$live")" == "$base_image true" ]] || {
+[[ "$(docker container inspect -f '{{.Image}} {{.State.Running}}' "$live")" == "$base_image_id true" ]] || {
     echo "Production changed during preparation"; exit 2;
 }
 docker image inspect -f '{{.Id}}' "$image" > /root/rc27-image-id
