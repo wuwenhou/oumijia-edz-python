@@ -156,6 +156,11 @@ class Control:
         cmd=args[0].lower()
         if cmd=="/limit" and self.rate_policy is not None:
             return self.rate_policy.command(args[1:])
+        if cmd=="/botdelay" and self.rate_policy is not None:
+            gap=getattr(self.rate_policy,"slot_gap",None)
+            if not callable(getattr(gap,"command",None)):
+                raise ValueError("Bot delay runtime configuration requires RC24 ACK mode")
+            return gap.command(args[1:])
         if cmd in ("/speed","/benchmark") and len(args)==1 and self.performance is not None:
             metrics=self.performance()
             return (self.rate_policy.status()+"\n" if self.rate_policy else "")+"\n".join(f"{k}: {v}" for k,v in metrics.items())
