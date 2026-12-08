@@ -56,10 +56,20 @@ class AdaptiveRatePolicy(RatePolicy):
                 self._decision("operator_gate")
                 return None
             n, b = queue._usage()
-            pending, oldest = self.db.conn.execute("""SELECT count(*),min(ack_at)
-                FROM publisher_v4_queue WHERE ack_at IS NOT NULL""").fetchone()
+            # Match the existing RecoveryWorker/normal-lane distinction.
+            # Historic failed ACKs are recovery work, not fresh proof latency.
+            # Still count every reservation in the hard pressure gate, and
+            # every ACK in this observation window in the completion ratio.
+            pending, oldest = self.db.conn.execute("""SELECT count(*),min(q.ack_at)
+                FROM publisher_v4_queue q JOIN publish_attempts a USING(token)
+                WHERE a.stage='ambiguous' AND q.ack_at IS NOT NULL
+                AND a.candidate_message_id IS NOT NULL AND q.failures=0
+                AND a.reason='ACK_PENDING_VERIFY'""").fetchone()
+            all_pending = self.db.conn.execute("""SELECT count(*)
+                FROM publisher_v4_queue WHERE ack_at IS NOT NULL""").fetchone()[0]
             age = max(0, now-oldest) if oldest is not None else 0
             sample = dict(reserved=n, reserved_bytes=b, ack_pending=pending,
+                          recovery_ack_pending=all_pending-pending,
                           oldest_ack_seconds=round(age,3))
             # Retain conservative total file/byte headroom, but do not mistake
             # reservations without ACK for a saturated proof pipeline.
