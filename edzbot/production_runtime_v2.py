@@ -23,6 +23,8 @@ from .publisher_v2 import Publisher, set_publish_enabled, _inventory_ready, publ
 from .publisher_v4 import AckQueue, VerificationWorker, Dispatcher, PublisherLane, RecoveryWorker
 from .rate_v4 import RatePolicy, SlotGap
 from .adaptive_rate_v23 import AdaptiveRatePolicy
+from .upload_timing_v24 import PersonalGap, AckRatePolicy
+from .ack_commit_v24 import initialize as initialize_ack, stats as ack_stats
 from .proof_checkpoint_v12 import ProofCheckpoints
 from .receipt_writer_v14 import ReceiptWriter
 from .update_publisher import UpdatePublisher
@@ -125,10 +127,14 @@ async def run(db,data,owner,stop=None):
         if int(os.environ["READER_USER_ID_1"])==int(os.environ["READER_USER_ID_2"]):
             raise StateError("Reader identities must differ")
         _,api_id,api_hash=configuration(1)
-        slot_gap=SlotGap(float(os.getenv("EDZ_BOT_INTERVAL_SECONDS","0.5")))
-        adaptive_rate=os.getenv("EDZ_UPLOAD_ADAPTIVE_V23","false").lower()=="true"
+        ack_mode=os.getenv("EDZ_ACK_COMMIT_V24","false").lower()=="true"
+        if ack_mode:
+            initialize_ack(db)
+        slot_gap=(PersonalGap(db,os.getenv("EDZ_BOT_INTERVAL_SECONDS","0.5")) if ack_mode
+                  else SlotGap(float(os.getenv("EDZ_BOT_INTERVAL_SECONDS","0.5"))))
+        adaptive_rate=not ack_mode and os.getenv("EDZ_UPLOAD_ADAPTIVE_V23","false").lower()=="true"
         configured_min=float(os.getenv("EDZ_MIN_SEND_INTERVAL_SECONDS","12"))
-        rate_class=AdaptiveRatePolicy if adaptive_rate else RatePolicy
+        rate_class=AckRatePolicy if ack_mode else (AdaptiveRatePolicy if adaptive_rate else RatePolicy)
         rate=rate_class(db,default=float(os.getenv("EDZ_SEND_INTERVAL_SECONDS","12")),
             minimum=configured_min,slot_gap=slot_gap)
         log(stage="adaptive_rate_v23",enabled=adaptive_rate,minimum=rate.minimum,
@@ -197,7 +203,8 @@ async def run(db,data,owner,stop=None):
         publishers=[Publisher(db,adapter,
             slot=i,account_id=ids[i-1],destination_id=dest,roots=(incoming,work),
             max_upload_bytes=min(cap,int(float(os.getenv("MAX_UPLOAD_GB","2"))*GIB)),
-            structural_auto=structural,preserve_archive=True,filename_only=True,ack_queue=queue) for i,(adapter,cap) in enumerate(adapters,1)]
+            structural_auto=structural,preserve_archive=True,filename_only=True,ack_queue=queue,ack_commit=ack_mode) for i,(adapter,cap) in enumerate(adapters,1)]
+        log(stage='ack_commit_v24',enabled=ack_mode,shared_destination_guard=True,personal_gap=slot_gap.interval)
         updates=[UpdatePublisher(p) for p in publishers]
         verifier=VerificationWorker(queue,publishers)
         log(stage="independent_pipeline_v13",enabled=independent,slots=4,
@@ -342,7 +349,7 @@ async def run(db,data,owner,stop=None):
                         log(worker=name,error="FLOOD_STATE_WRITE_FAILED",sqlite_error=getattr(write_error,"sqlite_errorname","UNKNOWN"))
                     await stop.sleep(15)
                 if stop.requested: break
-                if name.startswith('publisher') and result=='awaiting_verification' and not cooldown(db):
+                if name.startswith('publisher') and result in ('awaiting_verification','posted_ack') and not cooldown(db):
                     # Yield fairly but do not impose another three-second delay after ACK.
                     await asyncio.sleep(0)
                 elif name.startswith('verifier') and result in ('posted','buffered','proof_yield') and not cooldown(db):
@@ -428,6 +435,9 @@ async def run(db,data,owner,stop=None):
                 cleanup_queues[slot].put_nowait(path)
             except asyncio.QueueFull:
                 log(worker=f"cleanup{slot}",result="maintenance_fallback")
+        if ack_mode:
+            for p in publishers:
+                p.on_ack=notify_cleanup
         async def clean_committed(slot):
             try:
                 path=await asyncio.wait_for(cleanup_queues[slot].get(),1)
@@ -616,6 +626,9 @@ async def run(db,data,owner,stop=None):
             if stale: log(worker="watchdog",stale=stale)
             status=stat(db,dest)
             log(worker="status",v11_bot_gap_seconds=slot_gap.interval,**status,**queue.stats())
+            if ack_mode:
+                n,b=ack_stats(db,time.time())
+                log(worker="ack_commit_v24",ack_posted_1h=n,ack_bytes_1h=b,personal_gap=slot_gap.interval)
             if adaptive_rate:
                 log(worker="adaptive_rate_v23",decision=rate.last_decision,interval=rate.interval,
                     target=rate._bound(rate._get("v4_target")),**{"sample":rate.last_sample})
@@ -642,7 +655,7 @@ async def run(db,data,owner,stop=None):
             for p in publishers:
                 lane=PublisherLane(queue,p,verify_lock,clean_owned,writer=receipt_writer)
                 tasks.append(asyncio.create_task(worker(f"verifier{p.slot}",lane.run_once,1)))
-                if receipt_writer is not None:
+                if receipt_writer is not None or ack_mode:
                     tasks.append(asyncio.create_task(worker(f"cleanup_lane{p.slot}",lambda slot=p.slot:clean_committed(slot),0)))
             if receipt_writer is not None:
                 tasks.append(asyncio.create_task(worker("receipt_writer",receipt_writer.run_once,0)))
