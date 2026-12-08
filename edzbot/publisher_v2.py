@@ -138,7 +138,7 @@ def set_publish_enabled(db: StateV2, dest: int, enabled: bool):
 class Publisher:
     def __init__(self, db: StateV2, adapter, *, slot: int, account_id: int,
                  destination_id: int, roots, max_upload_bytes: int,
-                 manifest_reader=verified_manifest_keys, clock=time.time, timeout=3600, structural_auto=False, preserve_archive=False, filename_only=False, ack_queue=None):
+                 manifest_reader=verified_manifest_keys, clock=time.time, timeout=3600, structural_auto=False, preserve_archive=False, filename_only=False, ack_queue=None, ack_commit=False):
         if max_upload_bytes<=0 or timeout<=0:
             raise ValueError("Explicit positive upload size limit and timeout required")
         self.db,self.adapter=db,adapter
@@ -151,6 +151,10 @@ class Publisher:
         self.preserve_archive=bool(preserve_archive)
         self.filename_only=bool(filename_only)
         self.ack_queue=ack_queue
+        self.ack_commit=bool(ack_commit)
+        self.on_ack=None
+        if self.ack_commit and (not self.filename_only or ack_queue is None or not callable(getattr(adapter,'send_ack_prepared',None))):
+            raise ValueError('RC24 ACK requires prepared transport and filename-only reservation queue')
         bind_publisher(db,slot,account_id)
 
     def _ready(self, *, original=False):
@@ -328,8 +332,23 @@ class Publisher:
                 self.db.conn.execute("UPDATE publish_attempts SET stage='sending' WHERE token=?",(token,))
             sending=True
             sender=self.adapter.send_original if is_file_key(row["part_key"]) else self.adapter.send
-            operation=(self.adapter.send_prepared(self.dest,prepared,token) if prepared is not None
-                else sender(self.dest,path,token))
+            if self.ack_commit:
+                if prepared is None:
+                    raise StateError("ACK mode requires prepared artifact")
+                operation=self.adapter.send_ack_prepared(self.dest,prepared,token)
+            else:
+                operation=(self.adapter.send_prepared(self.dest,prepared,token) if prepared is not None
+                    else sender(self.dest,path,token))
+            if self.ack_commit:
+                # Construct only the chosen coroutine; legacy send is never invoked.
+                from .ack_commit_v24 import commit_ack
+                ack=await asyncio.wait_for(operation,self.timeout)
+                with self.db.tx():
+                    commit_ack(self,token,prepared,ack)
+                self.ack_queue.wake.set()
+                if self.on_ack is not None:
+                    self.on_ack(self.slot,str(prepared.path))
+                return "posted_ack"
             mid=await asyncio.wait_for(operation,self.timeout)
             if not isinstance(mid,int) or mid<=0:
                 raise PublishHeld("No positive upload acknowledgement")
