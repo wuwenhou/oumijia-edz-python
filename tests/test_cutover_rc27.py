@@ -111,7 +111,7 @@ class CutoverRC27Tests(unittest.TestCase):
         with patch.object(cutover,"assert_layout"), \
              patch.object(cutover,"candidate_env",return_value=["PYTHONPATH=/app-rc27"]), \
              patch.object(cutover,"equivalent_env",return_value=True):
-            with self.assertRaisesRegex(RuntimeError,"Wrong RC27 source revision"):
+            with self.assertRaisesRegex(RuntimeError,"Wrong candidate source revision"):
                 cutover.validate_candidate(
                     {"Config":{"Env":["PYTHONPATH=/app-rc26"]}},
                     candidate,
