@@ -24,7 +24,7 @@ def field(text,name):
     return values[0].strip()
 
 class SendPacer:
-    def __init__(self,db,interval=12,*,destination=None,policy=None,buffered=False):
+    def __init__(self,db,interval=12,*,destination=None,policy=None,buffered=False,independent_slots=False):
         import math
         self.db,self.interval=db,float(interval)
         if not math.isfinite(self.interval) or not 1.2<=self.interval<=3600:
@@ -32,7 +32,10 @@ class SendPacer:
         self.destination=destination
         self.policy=policy
         self.buffered=bool(buffered)
-        self.lock=asyncio.Lock()
+        # RC27 ACK mode: each publisher has its own PersonalGap worker.
+        # Do not add another shared lock or a cross-bot next_send deadline.
+        self.independent_slots=bool(independent_slots)
+        self.lock=None if self.independent_slots else asyncio.Lock()
     def check_cooldown(self):
         row=self.db.conn.execute("SELECT value FROM scanner_control WHERE key='flood_until'").fetchone()
         if row and row[0]>time.time():
@@ -52,6 +55,14 @@ class SendPacer:
                 or not name_ready(self.db,self.destination)):
                 raise ScanCooldown("Publication admission closed")
     async def wait(self,validate=None):
+        if self.independent_slots:
+            # Keep non-timing admission checks, but do not serialize publisher
+            # slots or read/write the legacy shared next_send timestamp.
+            self.check()
+            if validate is not None:
+                await asyncio.to_thread(validate)
+            self.check()
+            return
         async with self.lock:
             self.check()
             while True:
@@ -62,11 +73,8 @@ class SendPacer:
                 await asyncio.sleep(min(delay,1))
                 self.check()
             if validate is not None:
-                # Validate content before assigning the send deadline, under the
-                # shared gate. Keep hashing off the asyncio event loop.
                 await asyncio.to_thread(validate)
             self.check()
-            # A control command may have extended next_send during validation.
             while True:
                 row=self.db.conn.execute("SELECT value FROM scanner_control WHERE key='next_send'").fetchone()
                 delay=max(0,(row[0] if row else 0)-time.time())
