@@ -138,7 +138,10 @@ class TelegramPublisherTransport:
             return None
         return msg.media
 
-    async def send_prepared(self,destination,prepared,token):
+    async def send_ack_prepared(self,destination,prepared,token):
+        return await self.send_prepared(destination,prepared,token,return_ack=True)
+
+    async def send_prepared(self,destination,prepared,token,*,return_ack=False):
         if destination!=self.dest:
             raise PublishHeld("Destination mismatch")
         await asyncio.to_thread(prepared.check)
@@ -167,6 +170,10 @@ class TelegramPublisherTransport:
         if reuse:
             import logging
             logging.getLogger(__name__).warning("FAST_PATH_ACK bytes_saved=%s",prepared.size)
+        if return_ack:
+            from .ack_commit_v24 import SendAck
+            return SendAck(sent.chat_id,sent.id,getattr(sent.file,"name",None),
+                           sent.document.size,getattr(sent,"raw_text",None))
         return sent.id
 
     async def send(self,destination,path,token):
