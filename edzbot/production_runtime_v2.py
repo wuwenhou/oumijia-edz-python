@@ -32,6 +32,7 @@ from .cleanup_v2 import Cleanup, CleanupCursor
 from .scratch_cleanup import ScratchCleaner, ScratchCursor
 from .control_v2 import Control
 from .control_dashboard_v2 import Dashboard, ControlUI
+from .control_report_v26 import PeriodicControlReport
 from .held_export import HeldExporter
 from .held_policy_v20 import configuration as held_configuration, describe as describe_held
 from .telegram_publish_transport_v2 import TelegramPublisherTransport, SendPacer
@@ -300,6 +301,7 @@ async def run(db,data,owner,stop=None):
         control_api=BotAPI(tokens[3])
         dashboard=Dashboard(control,data,started_at=time.time(),send_interval=pacer.interval,structural_auto=structural,rate_policy=rate)
         control_ui=ControlUI(control,dashboard,control_api)
+        control_report=PeriodicControlReport(db,control_ui.show,lambda:cooldown(db))
         log(stage="control",transport="bot_api",interface="control_center_v1")
         async def control_poll():
             if cooldown(db):
@@ -633,8 +635,6 @@ async def run(db,data,owner,stop=None):
                 log(worker="adaptive_rate_v23",decision=rate.last_decision,interval=rate.interval,
                     target=rate._bound(rate._get("v4_target")),**{"sample":rate.last_sample})
             log(worker="caption_fill_status",counts={r[0]:r[1] for r in db.conn.execute("SELECT state,count(*) FROM caption_fill_queue GROUP BY state")})
-            if not cooldown(db):
-                await control_ui.show("home")
         async def performance_report():
             log(worker="performance_v18",**profiler.snapshot())
         async def backup():
@@ -670,6 +670,7 @@ async def run(db,data,owner,stop=None):
             asyncio.create_task(worker("cleanup",clean,1 if sliced_cleanup else 10)),
             asyncio.create_task(worker("volumes",volumes,300)),
             asyncio.create_task(worker("status",report,900)),
+            asyncio.create_task(worker("control_report",control_report.run_once,60)),
             asyncio.create_task(worker("backup",backup,3600)),
             asyncio.create_task(worker("held_export",export_held,3600)),
             asyncio.create_task(worker("caption_fill",fill_caption,10)),
