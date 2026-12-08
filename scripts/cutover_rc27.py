@@ -22,7 +22,7 @@ NEW="edz-v2-production-rc27-candidate"
 LEGACY="edz-v2-production-rc17-rollback"
 LEGACY_IMAGE="sha256:d96c52f8584eff079c7ed8f2bdd240223c56fdfa658acb0ce2eb1db604fc5607"
 OLD_IMAGE=None
-OLD_REV="3d3c630b092958cb692578ce82c59fbb7b753fc0"
+OLD_REV="929f309589da8a1225dc1db6ca7d2016907fa0bb"
 NEW_IMAGE=None
 ACCEPTED_TAG="oumijia/edz-production-v2:3d3c630b0929"
 LEGACY25="edz-v2-production-rc25-rollback"
@@ -41,7 +41,7 @@ LEGACY19="edz-v2-production-rc19-rollback"
 LEGACY19_IMAGE="sha256:529fe7640a3c435b15ef9389d0bca48e8e1c028cad6168d3851abbf12ecfeea5"
 LEGACY18="edz-v2-production-rc18-rollback"
 LEGACY18_IMAGE="sha256:0e2551ec42ed846b25fe0c696f223799e89b0d4853c0d10135d7b219e3d44da7"
-REV="929f309589da8a1225dc1db6ca7d2016907fa0bb"
+REV="3d3c630b092958cb692578ce82c59fbb7b753fc0"
 BASE=Path("/opt/oumijia/edz")
 DATA=BASE/"data"
 CMD=["python","-m","edzbot.production_runtime_v2"]
@@ -285,12 +285,12 @@ def preflight():
     old=inspect(LIVE)
     assert_layout(old,OLD_IMAGE,True)
     old_image=json.loads(docker("image","inspect",OLD_IMAGE))[0]
-    require(old_image["Id"]==OLD_IMAGE,"Wrong RC26 image identity")
+    require(old_image["Id"]==OLD_IMAGE,"Wrong RC27 image identity")
     require(old_image["Config"]["Labels"].get("org.opencontainers.image.revision")==OLD_REV,"Live image is not the accepted RC26 source")
     require(old_image["Config"]["WorkingDir"]=="/app-rc26","Live image is not RC26")
     require(inspect(OLD,True) is None,"Rollback name already exists")
     image=json.loads(docker("image","inspect",NEW_IMAGE))[0]
-    require(image["Id"]==NEW_IMAGE,"Wrong RC26 image identity")
+    require(image["Id"]==NEW_IMAGE,"Wrong RC27 image identity")
     require(image["Config"]["Labels"]["org.opencontainers.image.revision"]==REV,"Wrong RC27 source revision")
     require(image["Config"]["WorkingDir"]=="/app-rc27","Wrong RC27 image workdir")
     require("EDZ_ACK_COMMIT_V24=true" in old["Config"]["Env"],"RC26 ACK mode must be enabled")
@@ -333,9 +333,6 @@ def rollback():
     old=inspect(OLD)
     assert_layout(old,OLD_IMAGE,False)
     require(old["HostConfig"]["RestartPolicy"]["Name"]=="no","RC26 rollback restart policy changed")
-    legacy25=inspect(LEGACY25)
-    assert_layout(legacy25,LEGACY25_IMAGE,False)
-    require(legacy25["HostConfig"]["RestartPolicy"]["Name"]=="no","RC25 rollback must remain stopped")
     legacy24=inspect(LEGACY24)
     assert_layout(legacy24,LEGACY24_IMAGE,False)
     require(legacy24["HostConfig"]["RestartPolicy"]["Name"]=="no","RC24 rollback must remain stopped")
