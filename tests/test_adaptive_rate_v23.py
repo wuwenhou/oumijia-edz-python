@@ -150,6 +150,23 @@ class AdaptiveRateTests(unittest.TestCase):
         self.add(48,reason="PublishHeld: No matching remote request found",failures=1)
         self.assertIsNone(self.p.tick(self.q))
         self.assertEqual(self.p.last_decision,"reservation_pressure")
+    def test_first_activation_resets_evidence_but_not_server_deadline(self):
+        from edzbot.rate_v4 import RatePolicy
+        db=Database()
+        try:
+            legacy=RatePolicy(db,default=12,minimum=1.2,clock=lambda:1000)
+            legacy.command(["max"])
+            with db.tx():
+                legacy._set("flood_until",12000)
+                legacy._set("next_send",12010)
+            p=AdaptiveRatePolicy(db,default=12,minimum=1.2,clock=lambda:11000)
+            self.assertEqual(p._get("v4_clean_since"),12000)
+            self.assertEqual(p._get("next_send"),12010)
+            self.assertEqual(p._get("flood_until"),12000)
+            restarted=AdaptiveRatePolicy(db,default=12,minimum=1.2,clock=lambda:13000)
+            self.assertEqual(restarted._get("v4_clean_since"),12000)
+        finally:
+            db.conn.close()
     def test_configured_stricter_floor(self):
         p=AdaptiveRatePolicy(self.db,default=12,minimum=6,clock=lambda:self.now)
         self.assertEqual(p.minimum,6)
