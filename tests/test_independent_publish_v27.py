@@ -46,6 +46,10 @@ class IndependentPublisherTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_four_slots_pass_admission_concurrently_without_global_lock(self):
         pacer=SendPacer(self.db,3,destination=None,buffered=True,independent_slots=True)
+        # A stale RC26 global deadline may remain in the live SQLite database;
+        # ACK mode must ignore it and must not rewrite it.
+        legacy_deadline=time.time()+3600
+        self.db.conn.execute("INSERT INTO scanner_control VALUES('next_send',?)",(legacy_deadline,))
         barrier=threading.Barrier(4)
 
         def validate():
@@ -56,9 +60,10 @@ class IndependentPublisherTests(unittest.IsolatedAsyncioTestCase):
             timeout=5,
         )
         self.assertIsNone(pacer.lock)
-        self.assertIsNone(self.db.conn.execute(
+        retained=self.db.conn.execute(
             "SELECT value FROM scanner_control WHERE key='next_send'"
-        ).fetchone())
+        ).fetchone()[0]
+        self.assertEqual(retained,legacy_deadline)
 
     async def test_per_slot_gap_does_not_delay_another_bot(self):
         clock=FakeClock()
