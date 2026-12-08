@@ -139,12 +139,14 @@ async def run(db,data,owner,stop=None):
         rate=rate_class(db,default=float(os.getenv("EDZ_SEND_INTERVAL_SECONDS","12")),
             minimum=configured_min,slot_gap=slot_gap)
         log(stage="adaptive_rate_v23",enabled=adaptive_rate,minimum=rate.minimum,
-            shared_destination_guard=True,interval=rate.interval)
-        log(stage="slot_gap_v11",seconds=slot_gap.interval,shared_destination_guard=True)
+            shared_destination_guard=not ack_mode,
+            interval=rate.interval if not ack_mode else None)
+        log(stage="slot_gap_v11",seconds=slot_gap.interval,shared_destination_guard=not ack_mode)
         buffered=os.getenv('EDZ_BUFFERED_PUBLISH','false').lower()=='true'
         flow_control=os.getenv("EDZ_FLOW_CONTROL_V16","true").lower()=="true"
         # At the actual post admission gate also honor local proof hold.
-        pacer=SendPacer(db,rate.interval,destination=dest,policy=rate,buffered=buffered and not flow_control)
+        pacer=SendPacer(db,rate.interval,destination=dest,policy=rate,
+            buffered=buffered and not flow_control,independent_slots=ack_mode)
         fast_path=os.getenv('EDZ_FAST_PATH','false').lower()=='true'
         hash_proof=os.getenv('EDZ_HASH_PROOF','false').lower()=='true'
         log(stage="hash_proof_v6",enabled=hash_proof)
@@ -163,7 +165,9 @@ async def run(db,data,owner,stop=None):
         log(stage="recovery_queue_v15",enabled=recovery,interval=300,
             shared_capacity=True,shared_rate_guard=True,**queue.recovery_stats())
         log(stage="buffered_publish_v7",enabled=buffered,max_files=queue.max_files,max_bytes=queue.max_bytes)
-        log(stage='publisher_v4',interval=pacer.interval,verify_max_files=queue.max_files,verify_max_bytes=queue.max_bytes)
+        log(stage='publisher_v4',shared_interval_enabled=not ack_mode,
+            interval=pacer.interval if not ack_mode else None,
+            verify_max_files=queue.max_files,verify_max_bytes=queue.max_bytes)
         adapters=[]
         for slot,token in enumerate(tokens,1):
             log(stage="publisher_connect",slot=slot)
@@ -205,11 +209,11 @@ async def run(db,data,owner,stop=None):
             slot=i,account_id=ids[i-1],destination_id=dest,roots=(incoming,work),
             max_upload_bytes=min(cap,int(float(os.getenv("MAX_UPLOAD_GB","2"))*GIB)),
             structural_auto=structural,preserve_archive=True,filename_only=True,ack_queue=queue,ack_commit=ack_mode) for i,(adapter,cap) in enumerate(adapters,1)]
-        log(stage='ack_commit_v24',enabled=ack_mode,shared_destination_guard=True,personal_gap=slot_gap.interval)
+        log(stage='ack_commit_v24',enabled=ack_mode,shared_destination_guard=not ack_mode,personal_gap=slot_gap.interval)
         updates=[UpdatePublisher(p) for p in publishers]
         verifier=VerificationWorker(queue,publishers)
         log(stage="independent_pipeline_v13",enabled=independent,slots=4,
-            shared_destination_guard=True,shared_reader_proof_lock=True,
+            shared_destination_guard=not ack_mode,shared_reader_proof_lock=True,
             targeted_cleanup=True,maintenance_cleanup=True)
         dispatcher=Dispatcher(queue,publishers) if dispatch else None
         log(stage="dispatch_v10",enabled=dispatch,depth_per_slot=4)
