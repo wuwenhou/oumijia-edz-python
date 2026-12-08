@@ -249,3 +249,67 @@ def test_archive_original_never_reads_manifest_and_skips_existing_name(setup,mon
     c=Cleanup(db,incoming,p.work,-2001,enabled=True,manifest_reader=forbidden)
     c.run_once()
     assert db.conn.execute("SELECT count(*) FROM cleanup_journal WHERE state='cleaned'").fetchone()[0]==2
+
+
+def test_space_deferred_resumes_without_resplitting(setup,monkeypatch):
+    db,_,b,p=setup
+    add_input(setup,1,"a.edz","edz",b"P1,P2")
+    real=b.split_one
+    free=[100*GIB]
+    p.free_bytes=lambda:free[0]
+    def consume(path,key,target):
+        out=real(path,key,target)
+        if key=="P1":
+            free[0]=p.reserve-1
+        return out
+    monkeypatch.setattr(b,"split_one",consume)
+    assert p.run_once()=="queued"
+    assert set(outputs(db))=={"P1"}
+    assert db.conn.execute("SELECT state FROM process_members").fetchone()[0]=="queued"
+    assert db.conn.execute("SELECT count(*) FROM process_reservation").fetchone()[0]==0
+    assert p.run_once() is None
+    free[0]=100*GIB
+    assert p.run_once()=="done"
+    assert b.splits==["P1","P2"]
+
+
+def test_recover_exact_legacy_space_hold_only_after_admission(setup):
+    db,_,b,p=setup
+    add_input(setup,1,"a.edz","edz",b"P1,P2")
+    b.bad="P2"
+    assert p.run_once()=="held"
+    db.conn.execute("UPDATE process_members SET reason='ProcessingHeld: Insufficient processing headroom'")
+    b.bad=None
+    p.free_bytes=lambda:p.reserve+p.budget-1
+    assert p.run_once() is None
+    assert db.conn.execute("SELECT state FROM jobs WHERE stage='process'").fetchone()[0]=="held"
+    p.free_bytes=lambda:100*GIB
+    assert p.run_once()=="done"
+    assert b.splits.count("P1")==1
+    assert set(outputs(db))=={"P1","P2"}
+
+
+def test_real_error_hold_not_requeued(setup):
+    db,_,b,p=setup
+    add_input(setup,1,"a.edz","edz",b"P1")
+    b.bad="P1"
+    assert p.run_once()=="held"
+    b.bad=None
+    assert p.run_once() is None
+    assert db.conn.execute("SELECT state FROM process_members").fetchone()[0]=="held"
+
+
+def test_legacy_space_hold_with_other_member_error_remains_held(setup):
+    db,_,b,p=setup
+    add_input(setup,1,"a.7z","7z",b"archive")
+    b.archive_members=[("P1.edz",2),("P2.edz",2)]
+    job=p.claim()
+    folder=p.work/str(job["id"])
+    folder.mkdir()
+    source,identity=p._input(job,folder)
+    p._plan(job,source,identity)
+    db.conn.execute("UPDATE process_members SET state='held',reason='ProcessingHeld: Insufficient processing headroom' WHERE ordinal=0")
+    db.conn.execute("UPDATE process_members SET state='held',reason='ProcessingHeld: Invalid output' WHERE ordinal=1")
+    p._release(job,"held")
+    assert p.run_once() is None
+    assert db.conn.execute("SELECT count(*) FROM process_members WHERE state='held'").fetchone()[0]==2
