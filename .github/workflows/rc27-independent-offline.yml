@@ -1,0 +1,33 @@
+name: RC27 independent publisher offline acceptance
+on:
+  push:
+    branches: [chatgpt/rc27-independent-publish-20261208]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build isolated test image
+        run: |
+          docker build -t edz-rc27-test -f - . <<'DOCKER'
+          FROM python:3.12-slim-bookworm
+          RUN apt-get update && apt-get install -y --no-install-recommends p7zip-full && rm -rf /var/lib/apt/lists/*
+          WORKDIR /app
+          COPY requirements.txt .
+          RUN pip install --no-cache-dir -r requirements.txt pytest
+          COPY edzbot edzbot
+          COPY tests tests
+          COPY scripts scripts
+          RUN useradd -u 10001 -m auditor && chown -R auditor:auditor /app
+          USER 10001:10001
+          DOCKER
+      - name: Compile and test without network or production mounts
+        run: |
+          docker run --rm --network none edz-rc27-test python -m compileall -q edzbot
+          docker run --rm --network none edz-rc27-test python -m pytest -q -p no:cacheprovider tests/test_independent_publish_v27.py tests/test_ack_commit_v24.py tests/test_upload_transport_v25.py tests/test_control_report_v26.py
+          docker run --rm --network none edz-rc27-test python -m pytest -q -p no:cacheprovider
