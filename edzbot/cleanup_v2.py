@@ -112,6 +112,9 @@ class Cleanup:
                 WHERE u.state IN ('requested','authorized','preparing','sending','ambiguous','held')
                 AND edz_name_key(o.part_key,o.path)=?""",(key,)).fetchone():
                 return False
+        from .ack_commit_v24 import has_ack_receipt
+        if has_ack_receipt(self.db,self.dest,key):
+            return True
         return self.db.conn.execute("""SELECT 1 FROM receipts r
             WHERE r.destination_id=? AND r.part_key=? AND
             ((r.origin='inventory' AND (?=1 OR NOT EXISTS(SELECT 1 FROM inventory_caption_evidence e WHERE e.destination_id=r.destination_id AND e.message_id=r.message_id AND e.part_key=r.part_key))) OR EXISTS(
