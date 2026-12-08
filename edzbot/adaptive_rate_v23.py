@@ -22,6 +22,13 @@ class AdaptiveRatePolicy(RatePolicy):
     """
     def __init__(self, db, *, default=12, minimum=3, **kwargs):
         super().__init__(db, default=default, minimum=max(3, float(minimum)), **kwargs)
+        # Do not spend pre-RC23 evidence to accelerate immediately at cutover.
+        # Subsequent restarts retain the persistent observation window.
+        with db.tx():
+            if not self._get("v23_adaptive_initialized"):
+                self._set("v4_clean_since",max(self.clock(),self._get("v4_clean_since"),
+                                              self._get("flood_until"),self._get("v5_proof_until")))
+                self._set("v23_adaptive_initialized",1)
         self.last_decision = "startup"
         self.last_sample = {}
 
