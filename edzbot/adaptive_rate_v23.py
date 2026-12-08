@@ -8,11 +8,15 @@ from __future__ import annotations
 
 from .rate_v4 import RatePolicy
 
+# Five successful 9-minute observation windows from 12s to 3s.
+STEP_WINDOW_SECONDS = 9 * 60
+STEP_FACTOR = 0.75
+
 
 class AdaptiveRatePolicy(RatePolicy):
     """Separate ACK lag from reservations that are still preparing/sending.
 
-    Retain the legacy safety window, manual commands and flood backoff.
+    Retain the legacy post-flood safety window, manual commands and flood backoff.
     A three-second minimum is a conservative configured trial ceiling,
     not a Telegram entitlement or a throughput guarantee.
     """
@@ -41,7 +45,7 @@ class AdaptiveRatePolicy(RatePolicy):
 
         with self.db.tx():
             since = self._get("v4_clean_since")
-            if now - since < 600:
+            if now - since < STEP_WINDOW_SECONDS:
                 self._decision("clean_window")
                 return None
             if now - self._get("v8_last_flood_at") < 3600:
@@ -79,7 +83,7 @@ class AdaptiveRatePolicy(RatePolicy):
                 self._decision("target_reached", **sample)
                 return None
             previous = self.interval
-            self._set("v4_interval",max(target,previous*0.8))
+            self._set("v4_interval",max(target,previous*STEP_FACTOR))
             self._set("v4_clean_since",now)
             # next_send is deliberately unchanged. No new grant before the
             # existing persisted deadline, even after a rate increase.
