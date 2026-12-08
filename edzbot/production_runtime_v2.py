@@ -23,6 +23,7 @@ from .publisher_v2 import Publisher, set_publish_enabled, _inventory_ready, publ
 from .publisher_v4 import AckQueue, VerificationWorker, Dispatcher, PublisherLane, RecoveryWorker
 from .rate_v4 import RatePolicy, SlotGap
 from .adaptive_rate_v23 import AdaptiveRatePolicy
+from .control_report_v24 import ReportCadence, report_interval
 from .proof_checkpoint_v12 import ProofCheckpoints
 from .receipt_writer_v14 import ReceiptWriter
 from .update_publisher import UpdatePublisher
@@ -293,6 +294,8 @@ async def run(db,data,owner,stop=None):
         control_api=BotAPI(tokens[3])
         dashboard=Dashboard(control,data,started_at=time.time(),send_interval=pacer.interval,structural_auto=structural,rate_policy=rate)
         control_ui=ControlUI(control,dashboard,control_api)
+        report_cadence=ReportCadence(db,interval=report_interval())
+        log(stage="control_report_v24",interval_seconds=report_cadence.interval)
         log(stage="control",transport="bot_api",interface="control_center_v1")
         async def control_poll():
             if cooldown(db):
@@ -620,8 +623,9 @@ async def run(db,data,owner,stop=None):
                 log(worker="adaptive_rate_v23",decision=rate.last_decision,interval=rate.interval,
                     target=rate._bound(rate._get("v4_target")),**{"sample":rate.last_sample})
             log(worker="caption_fill_status",counts={r[0]:r[1] for r in db.conn.execute("SELECT state,count(*) FROM caption_fill_queue GROUP BY state")})
-            if not cooldown(db):
-                await control_ui.show("home")
+        async def control_report():
+            if not cooldown(db) and report_cadence.reserve():
+                await control_ui.show_overview_report()
         async def performance_report():
             log(worker="performance_v18",**profiler.snapshot())
         async def backup():
@@ -657,6 +661,7 @@ async def run(db,data,owner,stop=None):
             asyncio.create_task(worker("cleanup",clean,1 if sliced_cleanup else 10)),
             asyncio.create_task(worker("volumes",volumes,300)),
             asyncio.create_task(worker("status",report,900)),
+            asyncio.create_task(worker("control_report",control_report,60)),
             asyncio.create_task(worker("backup",backup,3600)),
             asyncio.create_task(worker("held_export",export_held,3600)),
             asyncio.create_task(worker("caption_fill",fill_caption,10)),
