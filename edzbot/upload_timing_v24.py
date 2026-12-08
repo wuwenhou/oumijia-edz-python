@@ -48,14 +48,24 @@ class PersonalGap:
         return result
 
 class AckRatePolicy(RatePolicy):
-    """No adaptive ramp in ACK mode; retain existing service-protection pacing.
-    Do not lower the persisted shared interval automatically.
+    """RC27: no artificial cross-bot rate interval in ACK mode.
+
+    Telegram FloodWait/SlowMode deadlines remain enforced by the publisher
+    admission checks. Per-bot PersonalGap is the only configured local delay.
     """
-    def tick(self,queue):
-        if self._get("flood_until")>self._get("v4_seen_flood"):
-            return super().tick(queue)
-        return None
+    def status(self):
+        cooldown=max(0,int(self._get("flood_until")-self.clock()))
+        proof=max(0,int(self._get("v5_proof_until")-self.clock()))
+        gap=self.slot_gap.interval if self.slot_gap is not None else 0.5
+        return (f"Khoảng gửi chung: TẮT; cooldown={cooldown}s; "
+                f"chờ thử xác minh={proof}s; nghỉ riêng mỗi bot: {gap:g}s")
+
     def command(self,args):
-        if args and args[0].lower() in ("auto","max"):
-            raise ValueError("ACK mode: adaptive ramp disabled; use /limit for approved shared pacing")
-        return super().command(args)
+        if not args:
+            return self.status()
+        raise ValueError("Khoảng gửi chung đã tắt; dùng /botdelay [giây] để chỉnh riêng từng bot")
+
+    def tick(self,queue):
+        # The persisted v4_interval is legacy metadata only in ACK mode.
+        # Actual Telegram wait deadlines are persisted independently.
+        return None
