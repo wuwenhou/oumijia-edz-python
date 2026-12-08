@@ -85,3 +85,43 @@ class HeldInventoryV20(unittest.TestCase):
         p,_=self.pair("gone.edz")
         p.unlink()
         self.assertEqual(audit(self.base)["total"]["manifest_entries_missing"],1)
+
+
+    def test_only_case_excludes_other_case_metadata(self):
+        self.pair("a.edz")
+        other=self.base/"held"/"source_123_msg_12"
+        other.mkdir()
+        (other/"unrelated.bin").write_bytes(b"abc")
+        d=audit(self.base,6,539,only_case=True)
+        self.assertEqual(len(d["cases"]),1)
+        self.assertEqual(d["scope"],"selected_case")
+        self.assertEqual(d["total"]["verified_duplicate_files"],1)
+
+    def test_file_limit_returns_partial_without_missing_claims(self):
+        self.pair("a.edz")
+        self.pair("b.edz")
+        d=audit(self.base,0,539,only_case=True,max_files=1)
+        self.assertFalse(d["scan_complete"])
+        self.assertEqual(d["stop_reason"],"file_limit")
+        self.assertEqual(d["files_visited"],1)
+        self.assertNotIn("manifest_entries_missing",d["cases"][0])
+
+    def test_time_limit_during_hash_is_not_verification(self):
+        from unittest.mock import patch
+        from edzbot import held_inventory_v20 as mod
+        self.pair("a.edz")
+        with patch.object(mod,"digest",side_effect=mod.ScanLimit("time_limit")):
+            d=audit(self.base,6,539,only_case=True,max_seconds=30)
+        self.assertFalse(d["scan_complete"])
+        self.assertEqual(d["stop_reason"],"time_limit")
+        self.assertEqual(d["total"].get("verified_duplicate_files",0),0)
+
+    def test_interrupt_returns_partial(self):
+        from unittest.mock import patch
+        from edzbot import held_inventory_v20 as mod
+        self.pair("a.edz")
+        with patch.object(mod,"digest",side_effect=KeyboardInterrupt):
+            d=audit(self.base,6,539,only_case=True)
+        self.assertFalse(d["scan_complete"])
+        self.assertEqual(d["stop_reason"],"interrupted")
+        self.assertEqual(d["total"].get("verified_duplicate_files",0),0)
