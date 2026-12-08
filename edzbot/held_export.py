@@ -53,7 +53,7 @@ def _mkdir(path,root):
 
 class HeldExporter:
     def __init__(self,db:StateV2,incoming,work,held,*,reserve_bytes=20*GIB,
-                 free_bytes=None,clock=time.time):
+                 free_bytes=None,clock=time.time,quota_bytes=None):
         self.db=db
         roots=[]
         for raw in (incoming,work,held):
@@ -69,6 +69,10 @@ class HeldExporter:
         self.reserve=reserve_bytes
         self.free_bytes=free_bytes or (lambda:shutil.disk_usage(self.held).free)
         self.clock=clock
+        self.quota=quota_bytes
+        if self.quota is not None and self.quota<0:
+            raise ValueError("Invalid Held quota")
+        self.allocated=None
 
     def _quiescent(self):
         if not self.db.conn.execute("SELECT paused FROM runtime_control WHERE id=1").fetchone()[0]:
@@ -118,6 +122,14 @@ class HeldExporter:
             if existing!=sha:
                 raise ExportDeferred("Existing diagnostic copy mismatch")
             return str(dest.relative_to(case)),sha,st.st_size
+        if self.quota is not None:
+            # Conservative reservation, including filesystem rounding and metadata.
+            from .held_policy_v20 import allocated_bytes
+            if self.allocated is None:
+                self.allocated=allocated_bytes(self.held)
+            charge=((st.st_size+4095)//4096)*4096+65536
+            if self.allocated+charge>self.quota:
+                raise ExportDeferred("Held quota: copy deferred")
         group_reserved=self._group_reserve()
         if self.free_bytes()-self.reserve-group_reserved<st.st_size:
             raise ExportDeferred("Disk reserve: copy deferred")
@@ -141,6 +153,8 @@ class HeldExporter:
                 raise ExportDeferred("Export path conflict")
             os.replace(temp,dest)
             _fsync_dir(dest.parent)
+            if self.quota is not None:
+                self.allocated+=charge
         finally:
             if temp.exists():
                 temp.unlink()
@@ -200,6 +214,11 @@ class HeldExporter:
         # The runtime pauses admission and holds its local maintenance lock.
         # Never hold a SQLite write transaction while hashing/copying large files.
         self._quiescent()
+        if self.quota is not None:
+            from .held_policy_v20 import allocated_bytes
+            self.allocated=allocated_bytes(self.held)
+            if self.allocated>=self.quota:
+                raise ExportDeferred("Held quota already reached; no export")
         rows=self._cases()
         result=[]
         for r in rows:
