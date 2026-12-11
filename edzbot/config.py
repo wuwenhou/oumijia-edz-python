@@ -67,6 +67,11 @@ class Config:
     send_delay: float
     source_scan_enabled: bool
     log_level: str
+    library_api_token: str
+    library_api_host: str
+    library_api_port: int
+    library_api_max_downloads: int
+    library_api_max_download_bytes: int
 
     @classmethod
     def load(cls, *, require_telegram: bool = True) -> 'Config':
@@ -129,6 +134,11 @@ class Config:
             send_delay=float(os.getenv('SEND_DELAY_SECONDS', '3')), 
             log_level=os.getenv('LOG_LEVEL', 'INFO').upper(),
             source_scan_enabled=_boolean('EDZ_SOURCE_SCAN_ENABLED', False),
+            library_api_token=os.getenv('EDZ_LIBRARY_API_TOKEN', '').strip(),
+            library_api_host=os.getenv('EDZ_LIBRARY_API_HOST', '127.0.0.1').strip(),
+            library_api_port=int(os.getenv('EDZ_LIBRARY_API_PORT', '19475')),
+            library_api_max_downloads=int(os.getenv('EDZ_LIBRARY_API_MAX_DOWNLOADS', '2')),
+            library_api_max_download_bytes=int(float(os.getenv('EDZ_LIBRARY_API_MAX_DOWNLOAD_GIB', '60')) * 1024**3),
         )
         if (cfg.max_archive_files < 1 or cfg.max_unpack_bytes < 1 or cfg.poll_seconds < 1
                 or cfg.max_group_bytes <= 0 or cfg.plan_max_pending_artifacts < 1
@@ -140,6 +150,14 @@ class Config:
                 or not 1 <= cfg.pipeline_max_ready_artifacts <= 100000
                 or not 1 <= cfg.pipeline_max_ready_gib <= 1024):
             raise ValueError('Invalid EDZ pipeline limits')
+        if cfg.library_api_token and len(cfg.library_api_token) < 32:
+            raise ValueError('EDZ_LIBRARY_API_TOKEN must contain at least 32 characters')
+        if not (1 <= cfg.library_api_port <= 65535) or not (1 <= cfg.library_api_max_downloads <= 4):
+            raise ValueError('Invalid EDZ Library API port or concurrent download limit')
+        if cfg.library_api_max_download_bytes < 1024:
+            raise ValueError('EDZ_LIBRARY_API_MAX_DOWNLOAD_GIB is too small')
+        if cfg.library_api_host not in ('127.0.0.1', '::1', 'localhost'):
+            raise ValueError('EDZ Library API can only bind to loopback; use Tailscale Serve')
         if cfg.continuous_pipeline and not cfg.auto_mode:
             raise ValueError('EDZ_CONTINUOUS_PIPELINE=true requires AUTO_MODE=true')
         # Single private control group. The BotFather bot replies in that same room.

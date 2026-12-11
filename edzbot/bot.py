@@ -97,6 +97,7 @@ class Service:
         self.target = None
         self.inbox = None
         self.inbox_allowed = cfg.inbox_user_ids
+        self.library_api = None
 
     def enqueue(self, msg):
         if getattr(msg, 'noforwards', False):
@@ -1031,6 +1032,10 @@ class Service:
                 self.client.add_event_handler(manual_handler, events.NewMessage(chats=self.inbox))
             if self.source.id == self.target.id:
                 raise ValueError('Source and destination resolve to same Telegram channel')
+            if self.cfg.library_api_token:
+                from .library_api import EdzLibraryApi
+                self.library_api = EdzLibraryApi(self.cfg, self.db, self.client, self.target)
+                await self.library_api.start()
             async def handle(event):
                 # During daily maintenance we intentionally do not consume live
                 # source events; the incremental 02:00 scan owns new intake.
@@ -1084,5 +1089,7 @@ class Service:
             else:
                 await self.worker()
         finally:
+            if self.library_api is not None:
+                await self.library_api.stop()
             self.db.close()
             await self.client.disconnect()
