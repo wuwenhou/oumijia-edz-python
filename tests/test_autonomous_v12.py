@@ -98,6 +98,9 @@ class AutoIntakeTests(AutoBase):
         self.assertEqual('new',self.db.message(301)['state'])
         self.db.close()
         self.db = DB(self.data/'state.sqlite3')
+        # Register cleanup for the replacement connection as well; the
+        # setUp cleanup captured the original connection object.
+        self.addCleanup(self.db.close)
         self.assertIsNone(select_next_auto(self.db,self.cfg)[0])
 
     def test_missing_multipart_segment_skipped(self):
