@@ -136,7 +136,8 @@ class EdzLibraryApi:
         ]
         args: list[Any] = []
         if query:
-            like = "%" + query.replace("%", "\\%").replace("_", "\\_") + "%"
+            escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            like = "%" + escaped + "%"
             where.append(
                 "(part_number LIKE ? ESCAPE '\\' COLLATE NOCASE "
                 "OR file_name LIKE ? ESCAPE '\\' COLLATE NOCASE "
@@ -182,14 +183,27 @@ class EdzLibraryApi:
     def _create_job(self, artifact):
         sha = artifact["sha256"]
         active = self.db.execute(
-            """SELECT job_id,status,file_name,size_bytes
+            """SELECT job_id,status,file_name,size_bytes,file_path
                FROM library_download_jobs
                WHERE sha256=? AND status IN ('queued','downloading','ready')
                ORDER BY created_at DESC LIMIT 1""",
             (sha,),
         ).fetchone()
         if active is not None:
-            return dict(active), False
+            if active["status"] != "ready":
+                active_dict = dict(active)
+                active_dict.pop("file_path", None)
+                return active_dict, False
+            cached = Path(active["file_path"] or "")
+            if (cached.is_file() and cached.stat().st_size == int(active["size_bytes"])):
+                active_dict = dict(active)
+                active_dict.pop("file_path", None)
+                return active_dict, False
+            # A stale cache must never return a permanently broken ready job.
+            self.db.execute(
+                "UPDATE library_download_jobs SET status='failed',error='Verified cache missing or size mismatch',updated_at=? WHERE job_id=?",
+                (time.time(), active["job_id"]),
+            )
 
         job_id = uuid.uuid4().hex
         now = time.time()
@@ -452,6 +466,9 @@ class EdzLibraryApi:
 
         if method == "DELETE" and path.startswith("/api/v1/downloads/"):
             job_id = path[len("/api/v1/downloads/"):]
+            if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+                await self._send_json(writer, 400, {"error": "invalid_job_id"})
+                return
             task = self._tasks.get(job_id)
             row = self.db.execute(
                 "SELECT job_id,status FROM library_download_jobs WHERE job_id=?", (job_id,)
@@ -497,6 +514,9 @@ class EdzLibraryApi:
             await self._send_json(writer, 404, {"error": "verified_file_missing"})
             return
         total = int(row["size_bytes"])
+        if total <= 0 or path.stat().st_size != total:
+            await self._send_json(writer, 409, {"error": "verified_file_size_changed"})
+            return
         start, end, status = 0, total - 1, 200
         range_header = headers.get("range", "")
         if range_header:
