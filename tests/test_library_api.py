@@ -146,6 +146,13 @@ class LibraryApiTests(unittest.TestCase):
             "SELECT file_path FROM library_download_jobs WHERE job_id=?", (job_id,)
         ).fetchone()
         self.assertEqual(hashlib.sha256(Path(row["file_path"]).read_bytes()).hexdigest(), self.sha)
+        status, headers, content = self.request(
+            "GET", "/edz-library/api/v1/downloads/" + job_id + "/content",
+            extra_headers={"Range": "bytes=0-3"},
+        )
+        self.assertEqual(status, 206)
+        self.assertIn("Content-Range: bytes 0-3/", headers)
+        self.assertEqual(content, self.payload[:4])
 
     def test_held_artifact_cannot_be_downloaded(self):
         status, _, payload = self.request(

@@ -374,6 +374,11 @@ class EdzLibraryApi:
     async def _route(self, method, raw_target, headers, body, writer):
         parsed = urllib.parse.urlsplit(raw_target)
         path = parsed.path.rstrip("/") or "/"
+        if path.startswith("/edz-library/"):
+            path = path[len("/edz-library"):]
+        elif path == "/edz-library":
+            path = "/"
+        await self._cleanup_expired()
         query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
 
         if method == "GET" and path == "/api/v1/health":
@@ -448,14 +453,15 @@ class EdzLibraryApi:
         if method == "DELETE" and path.startswith("/api/v1/downloads/"):
             job_id = path[len("/api/v1/downloads/"):]
             task = self._tasks.get(job_id)
-            if task is not None and not task.done():
-                task.cancel()
             row = self.db.execute(
                 "SELECT job_id,status FROM library_download_jobs WHERE job_id=?", (job_id,)
             ).fetchone()
             if row is None:
                 await self._send_json(writer, 404, {"error": "job_not_found"})
                 return
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
             folder = self.root / job_id
             if folder.exists():
                 shutil.rmtree(folder, ignore_errors=True)
