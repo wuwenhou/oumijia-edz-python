@@ -33,7 +33,7 @@ class FakeClient:
 
 
 class Config:
-    def __init__(self, root: Path, port: int):
+    def __init__(self, root: Path, port: int = 0):
         self.data = root
         self.library_api_host = "127.0.0.1"
         self.library_api_port = port
@@ -43,8 +43,8 @@ class Config:
         self.reserve_bytes = 0
 
 
-class LibraryApiTests(unittest.TestCase):
-    def setUp(self):
+class LibraryApiTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.db = DB(self.root / "state.sqlite3")
@@ -70,83 +70,80 @@ class LibraryApiTests(unittest.TestCase):
              "Siemens", "HELD-1", "source_original", "held", 988, now, now),
         )
         self.client = FakeClient(self.payload)
-        self.cfg = Config(self.root, 0)
+        self.cfg = Config(self.root)
         self.api = EdzLibraryApi(self.cfg, self.db, self.client, target=object())
+        self.api.server = await asyncio.start_server(
+            self.api._handle_connection, "127.0.0.1", 0
+        )
+        self.port = self.api.server.sockets[0].getsockname()[1]
 
-    def tearDown(self):
-        async def stop():
-            await self.api.stop()
-        asyncio.run(stop())
+    async def asyncTearDown(self):
+        await self.api.stop()
         self.db.close()
         self.temp.cleanup()
 
-    def request(self, method, path, body=None, token=None, extra_headers=None):
-        async def run():
-            self.api.server = await asyncio.start_server(
-                self.api._handle_connection, "127.0.0.1", 0
-            )
-            port = self.api.server.sockets[0].getsockname()[1]
-            reader, writer = await asyncio.open_connection("127.0.0.1", port)
-            headers = {
-                "Host": "127.0.0.1",
-                "Authorization": "Bearer " + (token or self.cfg.library_api_token),
-                "Connection": "close",
-            }
-            if extra_headers:
-                headers.update(extra_headers)
-            data = json.dumps(body).encode() if body is not None else b""
-            if body is not None:
-                headers["Content-Type"] = "application/json"
-                headers["Content-Length"] = str(len(data))
-            request = f"{method} {path} HTTP/1.1\r\n"
-            request += "".join(f"{k}: {v}\r\n" for k, v in headers.items())
-            writer.write((request + "\r\n").encode() + data)
-            await writer.drain()
-            response = await reader.read()
-            writer.close()
-            await writer.wait_closed()
-            self.api.server.close()
-            await self.api.server.wait_closed()
-            self.api.server = None
-            header, payload = response.split(b"\r\n\r\n", 1)
-            status = int(header.split(b" ")[1])
-            return status, header.decode("iso-8859-1"), payload
-        return asyncio.run(run())
+    async def request(self, method, path, body=None, token=None, extra_headers=None):
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        headers = {
+            "Host": "127.0.0.1",
+            "Authorization": "Bearer " + (token or self.cfg.library_api_token),
+            "Connection": "close",
+        }
+        if extra_headers:
+            headers.update(extra_headers)
+        data = json.dumps(body).encode() if body is not None else b""
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            headers["Content-Length"] = str(len(data))
+        request = f"{method} {path} HTTP/1.1\r\n"
+        request += "".join(f"{key}: {value}\r\n" for key, value in headers.items())
+        writer.write((request + "\r\n").encode() + data)
+        await writer.drain()
+        response = await reader.read()
+        writer.close()
+        await writer.wait_closed()
+        header, payload = response.split(b"\r\n\r\n", 1)
+        status = int(header.split(b" ")[1])
+        return status, header.decode("iso-8859-1"), payload
 
-    def test_auth_is_required(self):
-        status, _, payload = self.request("GET", "/api/v1/health", token="wrong")
+    async def test_auth_is_required(self):
+        status, _, payload = await self.request("GET", "/api/v1/health", token="wrong")
         self.assertEqual(status, 401)
         self.assertIn(b"unauthorized", payload)
 
-    def test_search_only_returns_posted_records(self):
-        status, _, payload = self.request("GET", "/api/v1/edz?q=TEST&brand=Siemens")
+    async def test_search_only_returns_posted_records(self):
+        status, _, payload = await self.request("GET", "/api/v1/edz?q=TEST&brand=Siemens")
         self.assertEqual(status, 200)
         data = json.loads(payload)
         self.assertEqual(data["total"], 1)
         self.assertEqual(data["items"][0]["part_number"], "TEST-123")
 
-    def test_download_job_is_verified_before_content(self):
-        status, _, payload = self.request("POST", "/api/v1/downloads", {"sha256": self.sha})
+    async def test_download_job_is_verified_before_content(self):
+        status, _, payload = await self.request(
+            "POST", "/api/v1/downloads", {"sha256": self.sha}
+        )
         self.assertEqual(status, 202)
         job = json.loads(payload)
         job_id = job["job_id"]
 
-        async def wait_ready():
-            for _ in range(100):
-                row = self.db.execute(
-                    "SELECT status FROM library_download_jobs WHERE job_id=?", (job_id,)
-                ).fetchone()
-                if row and row["status"] in ("ready", "failed"):
-                    return row["status"]
-                await asyncio.sleep(0.01)
-            return "timeout"
-        state = asyncio.run(wait_ready())
+        state = "timeout"
+        for _ in range(100):
+            row = self.db.execute(
+                "SELECT status FROM library_download_jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if row and row["status"] in ("ready", "failed"):
+                state = row["status"]
+                break
+            await asyncio.sleep(0.01)
         self.assertEqual(state, "ready")
+
         row = self.db.execute(
             "SELECT file_path FROM library_download_jobs WHERE job_id=?", (job_id,)
         ).fetchone()
-        self.assertEqual(hashlib.sha256(Path(row["file_path"]).read_bytes()).hexdigest(), self.sha)
-        status, headers, content = self.request(
+        local = Path(row["file_path"])
+        self.assertEqual(hashlib.sha256(local.read_bytes()).hexdigest(), self.sha)
+
+        status, headers, content = await self.request(
             "GET", "/edz-library/api/v1/downloads/" + job_id + "/content",
             extra_headers={"Range": "bytes=0-3"},
         )
@@ -154,12 +151,19 @@ class LibraryApiTests(unittest.TestCase):
         self.assertIn("Content-Range: bytes 0-3/", headers)
         self.assertEqual(content, self.payload[:4])
 
-    def test_held_artifact_cannot_be_downloaded(self):
-        status, _, payload = self.request(
+    async def test_held_artifact_cannot_be_downloaded(self):
+        status, _, payload = await self.request(
             "POST", "/api/v1/downloads", {"sha256": self.other_sha}
         )
         self.assertEqual(status, 404)
         self.assertIn(b"not_downloadable", payload)
+
+    async def test_delete_rejects_path_like_job_id(self):
+        status, _, payload = await self.request(
+            "DELETE", "/api/v1/downloads/../../outside"
+        )
+        self.assertEqual(status, 400)
+        self.assertIn(b"invalid_job_id", payload)
 
 
 if __name__ == "__main__":
