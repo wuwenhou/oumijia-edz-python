@@ -94,8 +94,16 @@ class EdzLibraryApi:
         if not self.token:
             log.info("EDZ Library API disabled: EDZ_LIBRARY_API_TOKEN is not configured")
             return False
+        if len(self.token) < 32:
+            raise ValueError("EDZ_LIBRARY_API_TOKEN must contain at least 32 characters")
         if self.host not in ("127.0.0.1", "::1", "localhost"):
             raise ValueError("EDZ Library API must bind to loopback; use Tailscale Serve as proxy")
+        if not (1 <= self.port <= 65535):
+            raise ValueError("EDZ Library API port is outside the valid range")
+        if not (1 <= self.max_downloads <= 4):
+            raise ValueError("EDZ Library API concurrent download limit must be between 1 and 4")
+        if self.max_download_bytes < 1024:
+            raise ValueError("EDZ_LIBRARY_API_MAX_DOWNLOAD_GIB is too small")
         self.server = await asyncio.start_server(
             self._handle_connection, self.host, self.port, limit=32768
         )

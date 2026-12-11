@@ -1033,9 +1033,16 @@ class Service:
             if self.source.id == self.target.id:
                 raise ValueError('Source and destination resolve to same Telegram channel')
             if self.cfg.library_api_token:
-                from .library_api import EdzLibraryApi
-                self.library_api = EdzLibraryApi(self.cfg, self.db, self.client, self.target)
-                await self.library_api.start()
+                try:
+                    from .library_api import EdzLibraryApi
+                    library_api = EdzLibraryApi(self.cfg, self.db, self.client, self.target)
+                    if await library_api.start():
+                        self.library_api = library_api
+                except Exception:
+                    # The Library API is optional; a bind/configuration failure must
+                    # never take the existing EDZ Telegram pipeline offline.
+                    self.library_api = None
+                    log.exception('EDZ Library API failed to start; continuing without catalog API')
             async def handle(event):
                 # During daily maintenance we intentionally do not consume live
                 # source events; the incremental 02:00 scan owns new intake.

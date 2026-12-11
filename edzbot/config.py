@@ -150,14 +150,6 @@ class Config:
                 or not 1 <= cfg.pipeline_max_ready_artifacts <= 100000
                 or not 1 <= cfg.pipeline_max_ready_gib <= 1024):
             raise ValueError('Invalid EDZ pipeline limits')
-        if cfg.library_api_token and len(cfg.library_api_token) < 32:
-            raise ValueError('EDZ_LIBRARY_API_TOKEN must contain at least 32 characters')
-        if not (1 <= cfg.library_api_port <= 65535) or not (1 <= cfg.library_api_max_downloads <= 4):
-            raise ValueError('Invalid EDZ Library API port or concurrent download limit')
-        if cfg.library_api_max_download_bytes < 1024:
-            raise ValueError('EDZ_LIBRARY_API_MAX_DOWNLOAD_GIB is too small')
-        if cfg.library_api_host not in ('127.0.0.1', '::1', 'localhost'):
-            raise ValueError('EDZ Library API can only bind to loopback; use Tailscale Serve')
         if cfg.continuous_pipeline and not cfg.auto_mode:
             raise ValueError('EDZ_CONTINUOUS_PIPELINE=true requires AUTO_MODE=true')
         # Single private control group. The BotFather bot replies in that same room.
