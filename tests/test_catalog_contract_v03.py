@@ -69,21 +69,26 @@ class Base(unittest.TestCase):
             verified_size_bytes,source_ref,verified_at,created_at)
             VALUES(?, 'v1','pub1','ACK_V24',?,-100,?,?,?,?,'publish_ack_v24:t1','2026-01-01','2026-01-01')""",
             (evidence, state, msg, part, sha, size))
-        self.db.execute("""INSERT INTO evidence_ack_v24 VALUES(?,?,?,?,?,?,?,?,?,?,'2026-01-01',?,?,?,?,?)""",
+        self.db.execute("""INSERT INTO evidence_ack_v24 VALUES(?,?,?,?,?,?,?,?,?,?,'2026-01-01',?,?,?,?,?,'rc27.ack-publish-attempt-receipt-output.v1')""",
             (evidence, "t" + evidence, -100, am, "o1", ack_part if ack_part is not None else part,
              "@edz-file:x.edz", ack_sha if ack_sha is not None else sha,
              ack_size if ack_size is not None else size, "x.edz",
              src_state, src_stage, am, src_origin, src_output if src_output is not None else "o1"))
 
     def add_legacy(self, evidence="e2", *, sha=SHA, size=1000, msg=500, part="SIE.1", state="VERIFIED",
-                   ev_sha=None, ev_size=None):
+                   ev_sha=None, ev_size=None, src_state="posted", src_stage="posted", src_origin="upload",
+                   src_candidate=None, src_output="o1", src_publish_output="o1", src_part=None,
+                   src_sha=None, src_size=None):
         self.db.execute("""INSERT INTO publication_evidence(evidence_id,version_id,publication_id,evidence_kind,
             evidence_state,observed_destination_id,observed_message_id,observed_part_key,verified_sha256,
             verified_size_bytes,source_ref,verified_at,created_at)
             VALUES(?, 'v1','pub1','LEGACY_UPLOAD_PROOF',?,-100,?,?,?,?,'upload_proofs:-100:500:SIE.1','2026-01-01','2026-01-01')""",
             (evidence, state, msg, part, ev_sha if ev_sha is not None else sha, ev_size if ev_size is not None else size))
-        self.db.execute("""INSERT INTO evidence_legacy_upload VALUES(?,-100,?,?,?,?,'2026-01-01','posted','posted',?,'upload')""",
-                        (evidence, msg, part, sha, size, msg))
+        self.db.execute("""INSERT INTO evidence_legacy_upload VALUES(?,-100,?,?,?,?,'2026-01-01',?,?,?,?,?,?,?,?,?,'rc27.receipt-publish-attempt-output-proof.v1')""",
+                        (evidence, msg, part, sha, size,
+                         src_state, src_stage, src_candidate if src_candidate is not None else msg, src_origin,
+                         src_output, src_publish_output, src_part if src_part is not None else part,
+                         src_sha if src_sha is not None else sha, src_size if src_size is not None else size))
 
     def add_origin(self, evidence="s1", *, version="v1", sha=SHA, generated=0, kind="PROVEN_V2_EQUIVALENT",
                    ov_sha=None, result="PASS", at="2026-01-01"):
@@ -113,7 +118,7 @@ class Base(unittest.TestCase):
             verified_size_bytes,source_ref,verified_at,created_at)
             VALUES('e3','v2','pub2','ACK_V24','VERIFIED',-100,501,'SIE.1',?,2000,'publish_ack_v24:t3','2026-01-01','2026-01-01')""", (SHA2,))
         db.execute("""INSERT INTO evidence_ack_v24 VALUES('e3','t3',-100,501,'o3','SIE.1','@edz-file:y.edz',?,2000,'y.edz',
-            '2026-01-01','posted','posted',501,'upload','o3')""", (SHA2,))
+            '2026-01-01','posted','posted',501,'upload','o3','rc27.ack-publish-attempt-receipt-output.v1')""", (SHA2,))
         db.execute("""INSERT INTO source_origin_evidence VALUES('s2','v2',?,0,'PROVEN_V2_EQUIVALENT',NULL,'FAIL','ref','performer','2026-01-01')""", (SHA2,))
 
 
@@ -156,7 +161,7 @@ class Evidence(Base):
     def test_T19_wrong_kind_mirror_rejected(self):
         self.base()
         with self.assertRaises(sqlite3.IntegrityError):
-            self.db.execute("""INSERT INTO evidence_legacy_upload VALUES('e1',-100,500,'SIE.1',?,1000,'2026-01-01','posted','posted',500,'upload')""", (SHA,))
+            self.db.execute("""INSERT INTO evidence_legacy_upload VALUES('e1',-100,500,'SIE.1',?,1000,'2026-01-01','posted','posted',500,'upload','o1','o1','SIE.1',?,1000,'rc27.receipt-publish-attempt-output-proof.v1')""", (SHA, SHA))
 
     def test_T20_missing_mirror_invalid(self):
         self.base()
@@ -171,14 +176,29 @@ class Evidence(Base):
         self.add_legacy()
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("""INSERT INTO evidence_ack_v24 VALUES('e2','t2',-100,500,'o2','SIE.1','@edz-file:x.edz',?,1000,'x.edz',
-                '2026-01-01','posted','posted',500,'upload','o2')""", (SHA,))
+                '2026-01-01','posted','posted',500,'upload','o2','rc27.ack-publish-attempt-receipt-output.v1')""", (SHA,))
 
     def test_T22_rc27_source_predicates(self):
         self.base()
-        for kwargs in ({"src_state": "claimed"}, {"src_stage": "sending"},
-                       {"src_origin": "inventory"}, {"src_output": "o9"}):
-            with self.subTest(**kwargs), self.assertRaises(sqlite3.IntegrityError):
-                self.add_ack(evidence="e5" + str(list(kwargs.values())[0])[:4], **kwargs)
+        for i, kwargs in enumerate(({"src_state": "claimed"}, {"src_stage": "sending"},
+                                    {"src_origin": "inventory"}, {"src_output": "o9"})):
+            with self.subTest(branch="ack", **kwargs), self.assertRaises(sqlite3.IntegrityError):
+                self.add_ack(evidence=f"e5{i}", **kwargs)
+        legacy = ({"src_state": "claimed"}, {"src_stage": "sending"}, {"src_origin": "inventory"},
+                  {"src_candidate": 999}, {"src_output": "o9"}, {"src_publish_output": "o9"},
+                  {"src_part": "SIE.9"}, {"src_sha": SHA2}, {"src_size": 999}, {"src_output": None})
+        for i, kwargs in enumerate(legacy):
+            with self.subTest(branch="legacy", **kwargs), self.assertRaises(sqlite3.IntegrityError):
+                self.add_legacy(evidence=f"e6{i}", **kwargs)
+
+    def test_T28_legacy_output_linkage(self):
+        self.base()
+        # A matching legacy branch remains fully valid after the added join fields.
+        self.add_legacy(evidence="legacy-ok")
+        self.assertEqual(len(self.searchable()), 1)
+        row = self.q("""SELECT source_output_id, source_publish_output_id, source_output_part_key,
+            source_output_sha256, source_output_size FROM evidence_legacy_upload WHERE evidence_id='legacy-ok'""")[0]
+        self.assertEqual(tuple(row), ("o1", "o1", "SIE.1", SHA, 1000))
 
 
 class SourceOriginal(Base):
@@ -312,22 +332,56 @@ class Sync(Base):
             self.db.execute("INSERT INTO catalog_delta_batches VALUES('bat4','s1',?,?,3,'0.8.0.8',0,0,?,'2026-01-01')", (seqs[1], seqs[1] + 10, "0" * 64))
 
     def test_T25_watermark_monotonic_and_no_reuse(self):
-        self.db.execute("""INSERT INTO catalog_sync_events(event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
-            VALUES('ev1','catalog_artifact','a1',1,'UPSERT','{}',3,'2026-01-01')""")
+        ins = """INSERT INTO catalog_sync_events(event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
+                 VALUES(?, 'catalog_artifact','a1',?,'UPSERT','{}',3,'2026-01-01')"""
+        self.db.execute(ins, ("ev1", 1))
         seq1 = self.q("SELECT event_seq FROM catalog_sync_events")[0][0]
         self.assertEqual(self.q("SELECT high_watermark_seq FROM catalog_sync_state")[0][0], seq1)
-        self.db.execute("""INSERT INTO catalog_sync_events(event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
-            VALUES('ev2','catalog_artifact','a1',2,'UPSERT','{}',3,'2026-01-01')""")
+        self.db.execute(ins, ("ev2", 2))
         seq2 = self.q("SELECT MAX(event_seq) FROM catalog_sync_events")[0][0]
         self.assertGreater(seq2, seq1)
         self.assertEqual(self.q("SELECT high_watermark_seq FROM catalog_sync_state")[0][0], seq2)
+        # Newest event cannot be deleted, so its sequence cannot be reused implicitly.
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("DELETE FROM catalog_sync_events WHERE event_seq=?", (seq2,))
+        # Explicit reuse of the high watermark is rejected.
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("""INSERT INTO catalog_sync_events(event_seq,event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
+                VALUES(?, 'ev-reuse','catalog_artifact','a1',3,'UPSERT','{}',3,'2026-01-01')""", (seq2,))
+        # Zero/negative sequences are rejected.
+        for bad in (0, -1):
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.db.execute("""INSERT INTO catalog_sync_events(event_seq,event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
+                    VALUES(?, ?, 'catalog_artifact','a1',4,'UPSERT','{}',3,'2026-01-01')""", (bad, f"ev-bad{bad}"))
+        # An existing event sequence cannot be changed.
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE catalog_sync_events SET event_seq=99 WHERE event_seq=?", (seq2,))
+        # Low-end prune, then reuse below the prune watermark is rejected.
         self.db.execute("DELETE FROM catalog_sync_events WHERE event_seq=?", (seq1,))
         self.db.execute("UPDATE catalog_sync_state SET pruned_through_seq=?", (seq1,))
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("""INSERT INTO catalog_sync_events(event_seq,event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
-                VALUES(?,'ev-old','catalog_artifact','a1',3,'UPSERT','{}',3,'2026-01-01')""", (seq1,))
+                VALUES(?, 'ev-old','catalog_artifact','a1',5,'UPSERT','{}',3,'2026-01-01')""", (seq1,))
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("UPDATE catalog_sync_state SET high_watermark_seq=?", (seq1,))
+
+    def test_T33_delta_batch_immutable(self):
+        ins = """INSERT INTO catalog_sync_events(event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
+                 VALUES(?, 'catalog_artifact','a1',?,'UPSERT','{}',3,'2026-01-01')"""
+        self.db.execute(ins, ("ev1", 1))
+        self.db.execute(ins, ("ev2", 2))
+        seqs = [r[0] for r in self.q("SELECT event_seq FROM catalog_sync_events ORDER BY event_seq")]
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('s1',3,'now',2,NULL,?,0,?,'0.8.0.8','READY')", (seqs[1] + 1, "0" * 64))
+        self.db.execute("INSERT INTO catalog_delta_batches VALUES('bat1','s1',?,?,3,'0.8.0.8',1,0,?,'2026-01-01')", (seqs[0], seqs[1] + 1, "0" * 64))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE catalog_delta_batches SET event_count=2 WHERE batch_id='bat1'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("DELETE FROM catalog_delta_batches WHERE batch_id='bat1'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("DELETE FROM catalog_sync_events WHERE event_seq=?", (seqs[1],))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("""INSERT INTO catalog_sync_events(event_seq,event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
+                VALUES(?, 'ev-gap','catalog_artifact','a1',3,'UPSERT','{}',3,'2026-01-01')""", (seqs[1] + 1,))
 
     def test_T26_concurrent_event_allocation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -378,9 +432,19 @@ class Guards(Base):
         self.add_validation("valx", result="INCONCLUSIVE", ref=None)
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("DELETE FROM validation_evidence WHERE evidence_id='valx'")
-        # The documented state transition remains allowed.
-        self.db.execute("UPDATE publication_evidence SET evidence_state='INCOMPLETE' WHERE evidence_id='e1'")
-        self.assertEqual(self.q("SELECT evidence_state FROM publication_evidence WHERE evidence_id='e1'")[0][0], "INCOMPLETE")
+        # Terminal publication evidence cannot regress or change verified fields.
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE publication_evidence SET evidence_state='INCOMPLETE' WHERE evidence_id='e1'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE publication_evidence SET evidence_state='UNVERIFIED' WHERE evidence_id='e1'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE publication_evidence SET verified_sha256=? WHERE evidence_id='e1'", (SHA2,))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("DELETE FROM publication_evidence WHERE evidence_id='e1'")
+        # The one allowed transition: UNVERIFIED -> VERIFIED.
+        self.add_ack(evidence="e10", state="UNVERIFIED")
+        self.db.execute("UPDATE publication_evidence SET evidence_state='VERIFIED' WHERE evidence_id='e10'")
+        self.assertEqual(self.q("SELECT evidence_state FROM publication_evidence WHERE evidence_id='e10'")[0][0], "VERIFIED")
 
 
 class DownloadPrecedence(Base):
@@ -408,10 +472,15 @@ class Docs(unittest.TestCase):
     def test_T17_download_sequence_precedence(self):
         text = DTO_PATH.read_text(encoding="utf-8")
         section = text.split("### 6.1 Create")[1].split("### 6.2")[0]
-        for step in ("1. Reject unknown/invalid key", "2. Authenticate", "3. Unknown version",
-                     "4. Eligibility check", "5. License Server reserve", "6. Availability check",
-                     "7. Otherwise reserve quota"):
+        steps = ["1. Authenticate and authorize", "2. Version exists", "3. Catalog eligibility/searchability",
+                 "4. Availability", "5. If `PENDING_CACHE`", "6. If `UNAVAILABLE`",
+                 "7. If `AVAILABLE` and SHA/size verified", "8. After a successful reserve"]
+        for step in steps:
             self.assertIn(step, section)
+        positions = [section.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        # Availability is evaluated before the License Server reservation.
+        self.assertLess(section.index("4. Availability"), section.index("7. If `AVAILABLE` and SHA/size verified"))
 
 
 if __name__ == "__main__":

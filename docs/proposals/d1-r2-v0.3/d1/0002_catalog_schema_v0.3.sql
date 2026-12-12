@@ -179,7 +179,8 @@ CREATE TABLE evidence_ack_v24 (
   source_attempt_stage TEXT NOT NULL CHECK(source_attempt_stage='posted'),
   source_candidate_message_id INTEGER NOT NULL CHECK(source_candidate_message_id=ack_message_id),
   source_receipt_origin TEXT NOT NULL CHECK(source_receipt_origin='upload'),
-  source_publish_output_id INTEGER NOT NULL CHECK(source_publish_output_id=ack_output_id)
+  source_publish_output_id INTEGER NOT NULL CHECK(source_publish_output_id=ack_output_id),
+  verifier_contract TEXT NOT NULL CHECK(verifier_contract='rc27.ack-publish-attempt-receipt-output.v1')
 );
 
 -- LEGACY_UPLOAD_PROOF branch: exact mirror of receipts + upload_proofs.
@@ -194,7 +195,13 @@ CREATE TABLE evidence_legacy_upload (
   source_publish_state TEXT NOT NULL CHECK(source_publish_state='posted'),
   source_attempt_stage TEXT NOT NULL CHECK(source_attempt_stage='posted'),
   source_candidate_message_id INTEGER NOT NULL CHECK(source_candidate_message_id=receipt_message_id),
-  source_receipt_origin TEXT NOT NULL CHECK(source_receipt_origin='upload')
+  source_receipt_origin TEXT NOT NULL CHECK(source_receipt_origin='upload'),
+  source_output_id INTEGER NOT NULL,
+  source_publish_output_id INTEGER NOT NULL CHECK(source_publish_output_id=source_output_id),
+  source_output_part_key TEXT NOT NULL CHECK(source_output_part_key=receipt_part_key),
+  source_output_sha256 TEXT NOT NULL CHECK(source_output_sha256=proof_sha256),
+  source_output_size INTEGER NOT NULL CHECK(source_output_size=proof_size_bytes),
+  verifier_contract TEXT NOT NULL CHECK(verifier_contract='rc27.receipt-publish-attempt-output-proof.v1')
 );
 
 -- SOURCE_ORIGINAL provenance. A generic PASS validation row cannot grant it.
@@ -386,7 +393,7 @@ CREATE INDEX idx_blob_leases_expiry ON blob_leases(blob_id, expires_at);
 
 -- ---------------------------------------------------------------- sync
 CREATE TABLE catalog_sync_events (
-  event_seq INTEGER PRIMARY KEY,                -- rowid alias; no AUTOINCREMENT
+  event_seq INTEGER PRIMARY KEY CHECK(event_seq>0),  -- rowid alias; no AUTOINCREMENT
   event_id TEXT NOT NULL UNIQUE,
   entity_type TEXT NOT NULL,
   entity_id TEXT NOT NULL,
@@ -635,15 +642,37 @@ BEGIN
     THEN RAISE(ABORT,'dual evidence mirror not allowed') END;
 END;
 
--- F5: watermark advances atomically with event insert; no regression or reuse.
+-- F5: one atomic AFTER trigger rejects any reuse (implicit or explicit) and
+-- advances the watermark in the same statement/transaction.
 CREATE TRIGGER trg_sync_event_watermark AFTER INSERT ON catalog_sync_events
 BEGIN
-  UPDATE catalog_sync_state SET high_watermark_seq=MAX(high_watermark_seq,NEW.event_seq) WHERE id=1;
+  SELECT CASE WHEN NEW.event_seq<=(SELECT high_watermark_seq FROM catalog_sync_state WHERE id=1)
+    THEN RAISE(ABORT,'event sequence at or below high watermark') END;
+  UPDATE catalog_sync_state SET high_watermark_seq=NEW.event_seq WHERE id=1;
 END;
 CREATE TRIGGER trg_sync_event_no_reuse BEFORE INSERT ON catalog_sync_events
 WHEN NEW.event_seq>0 AND NEW.event_seq<=(SELECT pruned_through_seq FROM catalog_sync_state WHERE id=1)
 BEGIN
   SELECT RAISE(ABORT,'event_seq at or below pruned watermark');
+END;
+CREATE TRIGGER trg_sync_event_immutable BEFORE UPDATE ON catalog_sync_events
+BEGIN
+  SELECT RAISE(ABORT,'sync events are immutable');
+END;
+CREATE TRIGGER trg_sync_event_no_delete_head BEFORE DELETE ON catalog_sync_events
+WHEN OLD.event_seq>=(SELECT high_watermark_seq FROM catalog_sync_state WHERE id=1)
+BEGIN
+  SELECT RAISE(ABORT,'cannot delete the newest event; prune from the low end only');
+END;
+CREATE TRIGGER trg_sync_event_no_delete_sealed BEFORE DELETE ON catalog_sync_events
+WHEN EXISTS(SELECT 1 FROM catalog_delta_batches b WHERE OLD.event_seq>b.from_seq AND OLD.event_seq<=b.to_seq)
+BEGIN
+  SELECT RAISE(ABORT,'event belongs to a published delta batch');
+END;
+CREATE TRIGGER trg_sync_event_sealed_range BEFORE INSERT ON catalog_sync_events
+WHEN NEW.event_seq>0 AND EXISTS(SELECT 1 FROM catalog_delta_batches b WHERE NEW.event_seq>b.from_seq AND NEW.event_seq<=b.to_seq)
+BEGIN
+  SELECT RAISE(ABORT,'sequence range sealed by a published delta batch');
 END;
 CREATE TRIGGER trg_sync_state_monotonic BEFORE UPDATE ON catalog_sync_state
 WHEN NEW.high_watermark_seq<OLD.high_watermark_seq OR NEW.pruned_through_seq<OLD.pruned_through_seq
@@ -662,6 +691,10 @@ BEGIN
   SELECT CASE WHEN NEW.event_count<>(SELECT count(*) FROM catalog_sync_events WHERE event_seq>NEW.from_seq AND event_seq<=NEW.to_seq)
     THEN RAISE(ABORT,'event_count mismatch') END;
 END;
+CREATE TRIGGER trg_delta_batch_immutable_update BEFORE UPDATE ON catalog_delta_batches
+BEGIN SELECT RAISE(ABORT,'published delta batch is immutable'); END;
+CREATE TRIGGER trg_delta_batch_immutable_delete BEFORE DELETE ON catalog_delta_batches
+BEGIN SELECT RAISE(ABORT,'published delta batch is immutable'); END;
 
 -- F8: evidence is append-only. Publication evidence identity is immutable and
 -- only its evidence_state / verified fields may transition; mirrors,
@@ -675,6 +708,12 @@ WHEN NEW.evidence_id<>OLD.evidence_id OR NEW.version_id<>OLD.version_id OR NEW.p
   OR NEW.observed_message_id IS NOT OLD.observed_message_id
   OR NEW.observed_part_key IS NOT OLD.observed_part_key
 BEGIN SELECT RAISE(ABORT,'publication evidence identity is immutable'); END;
+CREATE TRIGGER trg_publication_evidence_oneway BEFORE UPDATE ON publication_evidence
+WHEN OLD.evidence_state<>'UNVERIFIED' OR NEW.evidence_state NOT IN ('VERIFIED','INCOMPLETE','CONFLICT')
+BEGIN SELECT RAISE(ABORT,'evidence transition must be UNVERIFIED -> VERIFIED|INCOMPLETE|CONFLICT'); END;
+CREATE TRIGGER trg_publication_evidence_terminal BEFORE UPDATE ON publication_evidence
+WHEN OLD.evidence_state<>'UNVERIFIED'
+BEGIN SELECT RAISE(ABORT,'terminal evidence is immutable; create a new evidence row'); END;
 CREATE TRIGGER trg_ack_mirror_no_update BEFORE UPDATE ON evidence_ack_v24
 BEGIN SELECT RAISE(ABORT,'append-only evidence'); END;
 CREATE TRIGGER trg_ack_mirror_no_delete BEFORE DELETE ON evidence_ack_v24

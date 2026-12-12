@@ -106,15 +106,16 @@ request:  { "version_id": "<opaque>" }
 response: { "download_id": "<opaque>", "state": "RESERVED|DOWNLOADING", "expires_at": "...", "url": null }
 ```
 Deterministic sequence:
-1. Reject unknown/invalid key → `400 INVALID_REQUEST`.
-2. Authenticate → `401`, authorize customer key → `403 FORBIDDEN`.
-3. Unknown version → `404 NOT_FOUND`.
-4. Eligibility check (`v_catalog_searchable`: identity, publication proof, validation visibility, not withdrawn/quarantined) → `409 NOT_DOWNLOADABLE`.
-5. License Server reserve → `403 LICENSE_REQUIRED` on denial.
-6. Availability check (blob state / `v_catalog_downloadable`): if `PENDING_CACHE` → `503 CACHE_PENDING`; if `UNAVAILABLE` → `409 NOT_DOWNLOADABLE`.
-7. Otherwise reserve quota (idempotent), sign a short-lived URL and return `201` with `state=DOWNLOADING` and the URL. If signing must be deferred, return `202` with `state=RESERVED` and no URL.
+1. Authenticate and authorize → `401`, `403 FORBIDDEN`.
+2. Version exists → `404 NOT_FOUND`.
+3. Catalog eligibility/searchability (`v_catalog_searchable`: identity, publication proof, validation visibility, not withdrawn/quarantined) → `409 NOT_DOWNLOADABLE`.
+4. Availability (blob state).
+5. If `PENDING_CACHE` → `503 CACHE_PENDING`; do not reserve quota.
+6. If `UNAVAILABLE` → `409 NOT_DOWNLOADABLE`; do not reserve quota.
+7. If `AVAILABLE` and SHA/size verified → reserve quota through the License Server (idempotent).
+8. After a successful reserve → issue the short-lived signed URL (`201`, `state=DOWNLOADING`), or `202 RESERVED` if signing is deferred.
 
-Step 4 must not use `v_catalog_downloadable`: a `PENDING_CACHE` blob is searchable but not downloadable, so checking downloadability first would make step 6 unreachable. Searchability is the eligibility gate; availability is evaluated separately after it.
+Step 3 must not use `v_catalog_downloadable`: a `PENDING_CACHE` blob is searchable but not downloadable, so checking downloadability first would make step 5 unreachable. Availability is evaluated before the License Server reservation, so a cache-pending or unavailable request never holds quota, and a license denial never takes precedence over `CACHE_PENDING`.
 
 Error precedence is exactly the numbered order above: a request that fails an earlier step never reports a later error. Retrying the same `Idempotency-Key` returns the stored outcome (same `download_id`, no second reservation); it never re-charges.
 

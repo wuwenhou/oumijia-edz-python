@@ -6,6 +6,7 @@
 - **Supersedes:** `D1_TECHNICAL_DESIGN_v0.3.md` (kept unchanged)
 - **Companions:** `API_DTO_CONTRACT_v0.3.md`, `d1/0002_catalog_schema_v0.3.sql` (proposal only)
 - **Revision 2 (Phase 1.9C):** reconciled against `PHASE1_8_BACKEND_COORDINATOR_REVIEW.md`. Every coordinator finding is mapped in §16.
+- **Revision 3 (Phase 1.11):** reconciled against `PHASE1_10_BACKEND_COORDINATOR_REVIEW.md` (F1, F5-F9). PASS in §16 means only the exact assertions listed; D1-specific behavior stays BLOCKED.
 - **Deployment status:** No D1 database, Worker, R2 bucket, paid Cloudflare resource, production service or live data created or changed.
 
 This revision resolves the ten Coordinator review items C1-C10 and re-checks every GAP from the v0.2 schema audit and the Phase 1.7 review. Items that require disposable D1 testing remain **BLOCKED** and are not claimed as resolved.
@@ -304,16 +305,19 @@ Status legend: PASS = addressed with source/SQL/test evidence at the SQLite-prot
 | License Server existence/interface | §12 | n/a | §7 | NOT RUN | BLOCKED |
 | Image-to-source provenance | header | n/a | n/a | NOT RUN | BLOCKED |
 
-### 16.1 Phase 1.10 hardening rows (F1-F9)
+### 16.1 Phase 1.10/1.11 hardening rows
+
+PASS = the exact assertions listed were exercised in the SQLite prototype. It never means D1 verified.
 
 | Finding | Design | SQL object | API DTO | Test | Status |
 |---|---|---|---|---|---|
-| F1 Evidence kind ↔ exactly one typed mirror + rc27 predicates | §5.5 | `trg_ack_mirror_kind`, `trg_legacy_mirror_kind`, `source_*` CHECKs | §4 | T19, T20, T21, T22 | PASS (SQLite) |
+| F1 Evidence kind ↔ exactly one typed mirror; ACK source predicates | §5.5 | `trg_ack_mirror_kind`, `trg_legacy_mirror_kind`, ACK `source_*` CHECKs | §4 | T19, T20, T21, T22(ack) | PASS (SQLite) |
+| F1b Legacy proof → exact source output linkage and all legacy predicates | §5.5 | `evidence_legacy_upload` `source_output_*` CHECKs + `verifier_contract` | §4 | T22(legacy), T28 | PASS (SQLite) |
 | F2 Quarantine on publication/validation/source-origin evidence | §9 | `v_catalog_searchable` evidence union | §5 | T23 | PASS (SQLite) |
 | F3 PASS evidence_ref + exact EPLAN target tuple | §6.0, §7 | `validation_evidence` CHECK + composite FK | §3.1 | T16, T27 | PASS (SQLite) |
 | F4 Strict four-part client version | §11 | version CHECK expression | §8-9 | T11 | PASS (SQLite) |
-| F5 Event watermark allocation/pruning/non-reuse | §11 | `trg_sync_event_watermark`, `trg_sync_event_no_reuse`, `trg_sync_state_monotonic` | §10 | T25, T26 | PASS (SQLite); D1 batch semantics BLOCKED |
-| F6 Delta event_count/range/watermark | §11 | `trg_delta_batch_valid` | §9 | T12/T14 | PASS (SQLite) |
-| F7 Download precedence | §9 | `v_catalog_searchable` vs `v_catalog_downloadable` | §6.1 | T18 | PASS (view logic only) |
-| F8 Append-only evidence guards | §5.4 | evidence triggers | n/a | T24 | PASS (SQLite triggers); D1 trigger support BLOCKED |
+| F5 Event sequence allocation, pruning, non-reuse | §11 | `trg_sync_event_watermark`, `trg_sync_event_no_reuse`, `trg_sync_event_immutable`, `trg_sync_event_no_delete_head`, `trg_sync_event_no_delete_sealed`, `trg_sync_state_monotonic` | §10 | T25, T26 | PASS (SQLite); D1 batch/trigger semantics BLOCKED |
+| F6 Delta batch invariants after publication | §11 | `trg_delta_batch_valid`, `trg_delta_batch_immutable_update/delete` | §9 | T12/T14, T33 | PASS (SQLite) |
+| F7 Download precedence eligibility → availability → license → URL | §9 | `v_catalog_searchable` vs blob state | §6.1 | T17, T18 | PASS (DTO order + view logic); GAP: reservation side effects unprovable without License Server |
+| F8 One-way evidence transitions, terminal immutability | §5.4 | `trg_publication_evidence_oneway`, `trg_publication_evidence_terminal` | n/a | T24 | PASS (SQLite); D1 trigger support BLOCKED |
 | F9 Traceability honesty | §16 | n/a | n/a | n/a | PASS (this revision) |
