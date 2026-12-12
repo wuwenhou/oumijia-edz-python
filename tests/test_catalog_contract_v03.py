@@ -752,6 +752,7 @@ class Sync(Base):
     def test_T46_delta_retirement_coverage(self):
         for v in ("0.9.0.0", "1.0.0.0"):
             self.register_version(v)
+        self.db.execute("INSERT INTO catalog_schema_cohorts VALUES(4,'cohort-4','0.8.0.8','2.0.0.0',1,1,'2026-01-01')")
         ins = """INSERT INTO catalog_sync_events(event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
                  VALUES(?, 'catalog_artifact','a1',?,'UPSERT','{}',3,'2026-01-01')"""
         self.db.execute(ins, ("ev1", 1))
@@ -783,6 +784,12 @@ class Sync(Base):
             self.db.execute("INSERT INTO catalog_schema_cohorts VALUES(3,'cohort-3b','0.8.0.8','2.0.0.0',2,1,'2026-01-01')")
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("INSERT INTO catalog_snapshots VALUES('sx',99,'t',0,NULL,0,0,?,?,'BUILDING')", ("0" * 64, VER))
+        # Numeric [min, max) ordering: increasing accepted, equal and reversed rejected.
+        self.db.execute("INSERT INTO catalog_schema_cohorts VALUES(5,'cohort-5','0.8.0.8','2.0.0.0',1,1,'2026-01-01')")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO catalog_schema_cohorts VALUES(6,'cohort-6','0.8.0.8','0.8.0.8',1,1,'2026-01-01')")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO catalog_schema_cohorts VALUES(7,'cohort-7','2.0.0.0','0.8.0.8',1,1,'2026-01-01')")
 
     def test_T48_delta_retirement_schema_bypass(self):
         self.register_version("0.9.0.0")
@@ -793,6 +800,9 @@ class Sync(Base):
         self.db.execute(ins, ("ev2", 2))
         self.snapshot("s-base", watermark=2, minver="0.9.0.0", generated_at="t1")
         self.db.execute("INSERT INTO catalog_delta_batches VALUES('b4','s-base',1,2,4,'0.9.0.0',1,0,?,'2026-01-01')", ("0" * 64,))
+        # A delta schema must reference a registered immutable cohort.
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO catalog_delta_batches VALUES('b5','s-base',1,2,5,'0.9.0.0',1,0,?,'2026-01-03')", ("0" * 64,))
         self.snapshot("s-rep3", watermark=2, minver=VER, generated_at="t2")
         self.db.execute("UPDATE catalog_snapshots SET snapshot_state='RETIRED' WHERE snapshot_id='s-base'")
         # A RETIRED base snapshot does not authorize retiring the schema-4 delta.

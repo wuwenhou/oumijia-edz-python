@@ -28,6 +28,8 @@ File: `docs/proposals/d1-r2-v0.3/version_policy/SUPPORTED_CLIENT_MATRIX_v1.json`
 - **Authorization requires the matrix top-level status to be `APPROVED`.** A DRAFT matrix never authorizes a client, even if it contains an ACTIVE entry.
 - Each entry associates an explicit `[min_version, max_version)` range with a `catalog_schema_version` and a status; only `ACTIVE` entries inside an APPROVED matrix can authorize.
 - The compatibility cohort for a catalog schema version is immutable (`catalog_schema_cohorts`): changing the supported-client range requires a new schema version.
+- Cohort ranges use `[supported_client_min, supported_client_max)` with numeric ordering enforced at insert; equal or reversed endpoints are rejected.
+- Delta batches carry a `schema_version` that must reference an existing cohort.
 - Synthetic entries exist only inside tests, never in the active list.
 - Changes require a reviewed GitHub change and explicit owner approval.
 - Numeric ordering alone never authorizes cross-major or cross-schema compatibility.

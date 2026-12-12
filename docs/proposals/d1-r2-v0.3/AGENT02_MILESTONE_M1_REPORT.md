@@ -40,6 +40,8 @@ Full suite result and per-test IDs are reported in the Issue #3 comment. SQLite 
 | M1-R4 Cohort identity | Option A: one immutable `catalog_schema_cohorts` row per schema version; snapshots reference it by `schema_version` | T47 |
 | M1-R5 Large components | Length/lexical Int32 check before `int()`; oversized values raise `COMPONENT_OVERFLOW` | FixtureTests |
 | M1-R6 Stale comments | Trigger comments updated to describe numeric coverage and cohort rules | static |
+| M1-R7 Delta schema cohort FK | `catalog_delta_batches.schema_version` references the immutable cohort registry | T48 |
+| M1-R8 Cohort range numeric ordering | Insert trigger rejects equal/reversed `[min,max)` ranges using numeric order | T47 |
 
 ## Remaining GAP / BLOCKED
 

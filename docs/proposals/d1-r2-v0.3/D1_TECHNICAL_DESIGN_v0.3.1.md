@@ -16,6 +16,7 @@
 - **Revision 10 (Phase 1.18):** canonical manifest SHA-256 for snapshots and delta batches; see §17.10.
 - **Revision 11 (M1):** cross-platform client version policy, parser, registry and coverage rules; see §17.11.
 - **Revision 12 (M1 consolidated review fixes):** see §17.12.
+- **Revision 13 (M1 final cohort registry correction):** see §17.13.
 - **Deployment status:** No D1 database, Worker, R2 bucket, paid Cloudflare resource, production service or live data created or changed.
 
 This revision resolves the ten Coordinator review items C1-C10 and re-checks every GAP from the v0.2 schema audit and the Phase 1.7 review. Items that require disposable D1 testing remain **BLOCKED** and are not claimed as resolved.
@@ -479,3 +480,15 @@ Rules enforced by SQL:
 | M1-R4 Cohort identity immutable | §17.12 | `catalog_schema_cohorts` + immutable triggers + snapshot FK | n/a | T47 | PASS (SQLite prototype) |
 | M1-R5 Oversized component | §17.12 | n/a | n/a | FixtureTests overflow | PASS |
 | M1-R6 Stale comments | §17.12 | trigger comments | n/a | static | PASS |
+
+### 17.13 M1 final cohort registry correction
+
+- **Delta cohort FK:** `catalog_delta_batches.schema_version` references `catalog_schema_cohorts(catalog_schema_version)`, so every delta is bound to an existing immutable compatibility cohort. A delta with an unregistered schema version is rejected.
+- **Cohort range ordering:** the supported range is `[supported_client_min, supported_client_max)` and must be numerically increasing, enforced at INSERT by a trigger over `v_client_version_order` (never lexical text order). Equal or reversed endpoints are rejected; the immutable UPDATE/DELETE guards remain.
+- T48 keeps its bypass regression (schema-3 base, schema-4 delta, schema-3 replacement cannot cover, schema-4 READY replacement can) and adds the missing-cohort negative case. T47 adds the range-ordering cases.
+- SQLite prototype evidence only; Cloudflare D1 semantics (trigger behaviour, typeof, FK enforcement) remain unverified.
+
+| Finding | Design | SQL object | API DTO | Test | Status |
+|---|---|---|---|---|---|
+| M1-R7 Delta schema cohort FK | §17.13 | `catalog_delta_batches.schema_version` FK | §9 | T48 | PASS (SQLite prototype) |
+| M1-R8 Cohort range numeric ordering | §17.13 | `trg_schema_cohort_range` | n/a | T47 | PASS (SQLite prototype) |

@@ -47,6 +47,12 @@ CREATE TRIGGER trg_schema_cohort_immutable_update BEFORE UPDATE ON catalog_schem
 BEGIN SELECT RAISE(ABORT,'compatibility cohort is immutable'); END;
 CREATE TRIGGER trg_schema_cohort_immutable_delete BEFORE DELETE ON catalog_schema_cohorts
 BEGIN SELECT RAISE(ABORT,'compatibility cohort is immutable'); END;
+-- The supported range is [min, max): numeric order, never lexical text order.
+CREATE TRIGGER trg_schema_cohort_range BEFORE INSERT ON catalog_schema_cohorts
+WHEN NOT EXISTS(SELECT 1 FROM v_client_version_order o
+                WHERE o.lower_version=NEW.supported_client_min
+                  AND o.higher_version=NEW.supported_client_max)
+BEGIN SELECT RAISE(ABORT,'cohort range must be numerically increasing [min,max)'); END;
 
 -- ---------------------------------------------------------------- reference
 CREATE TABLE manufacturers (
@@ -487,7 +493,7 @@ CREATE TABLE catalog_delta_batches (
   base_snapshot_id TEXT NOT NULL REFERENCES catalog_snapshots(snapshot_id),
   from_seq INTEGER NOT NULL,
   to_seq INTEGER NOT NULL,
-  schema_version INTEGER NOT NULL,
+  schema_version INTEGER NOT NULL REFERENCES catalog_schema_cohorts(catalog_schema_version),
   minimum_client_version TEXT NOT NULL REFERENCES client_versions(version)
     CHECK(minimum_client_version NOT GLOB '*[^0-9.]*' AND minimum_client_version GLOB '[0-9]*'
       AND minimum_client_version GLOB '*[0-9]' AND minimum_client_version NOT GLOB '*..*'
