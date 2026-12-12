@@ -5,12 +5,18 @@ import {
   verifySnapshotManifest,
   type SnapshotManifest,
 } from "./manifest";
+import {
+  assertSnapshotBuildLock,
+  releaseSnapshotBuildLock,
+  type SnapshotBuildLease,
+  type SnapshotLockDatabase,
+} from "./lock";
 
 export interface SnapshotD1Statement extends D1Statement {
   bind(...values: Array<string | number | null>): SnapshotD1Statement;
   all<T>(): Promise<D1Result<T>>;
 }
-export interface SnapshotD1Database {
+export interface SnapshotD1Database extends SnapshotLockDatabase {
   prepare(sql: string): SnapshotD1Statement;
   batch<T = unknown>(statements: SnapshotD1Statement[]): Promise<Array<D1Result<T>>>;
 }
@@ -175,13 +181,27 @@ async function registerShardRows(
 async function markReady(
   db: SnapshotD1Database,
   manifest: SnapshotManifest,
-  dataWatermarkSequence: number,
+  lease: SnapshotBuildLease,
+  now: Date,
 ): Promise<void> {
+  const nowIso = now.toISOString();
   const update = await db.prepare(
     "UPDATE catalog_snapshots SET snapshot_state = 'READY' " +
     "WHERE snapshot_id = ? AND snapshot_state = 'BUILDING' " +
-    "AND data_watermark_seq = ? RETURNING snapshot_id",
-  ).bind(manifest.snapshot_id, dataWatermarkSequence).all<{ snapshot_id: string }>();
+    "AND data_watermark_seq = ? " +
+    "AND EXISTS (SELECT 1 FROM catalog_snapshot_build_lock l " +
+      "WHERE l.id = 1 AND l.build_id = ? AND l.lease_owner = ? " +
+      "AND l.fence_token = ? AND l.snapshot_watermark_seq = ? AND l.expires_at > ?) " +
+    "RETURNING snapshot_id",
+  ).bind(
+    manifest.snapshot_id,
+    lease.snapshot_watermark_seq,
+    lease.build_id,
+    lease.lease_owner,
+    lease.fence_token,
+    lease.snapshot_watermark_seq,
+    nowIso,
+  ).all<{ snapshot_id: string }>();
 
   if (update.success && update.results.length === 1) return;
 
@@ -200,15 +220,15 @@ async function markReady(
     current.results.length === 1 &&
     current.results[0].snapshot_state === "READY" &&
     current.results[0].schema_version === manifest.catalog_schema_version &&
-    current.results[0].data_watermark_seq === dataWatermarkSequence &&
+    current.results[0].data_watermark_seq === lease.snapshot_watermark_seq &&
     current.results[0].manifest_sha256 === manifest.manifest_sha256
   ) {
-    return; // Idempotent retry after a successful READY transition.
+    return;
   }
 
   throw new SnapshotRegistryError(
     "SNAPSHOT_READY_REJECTED",
-    "D1 refused to publish the snapshot. Check watermark and shard aggregate guards.",
+    "D1 refused to publish the snapshot. The build lease may have expired or been superseded.",
   );
 }
 
@@ -225,18 +245,22 @@ async function markReady(
 export async function publishSnapshot(
   input: {
     manifest: unknown;
-    dataWatermarkSequence: number;
+    buildLease: SnapshotBuildLease;
     db: SnapshotD1Database;
     bucket: R2BucketReader;
+    now?: Date;
   },
 ): Promise<{ snapshot_id: string; state: "READY"; manifest_sha256: string }> {
-  assertWatermark(input.dataWatermarkSequence);
   const manifest = await verifySnapshotManifest(input.manifest);
+  const now = input.now ?? new Date();
+  const dataWatermarkSequence = input.buildLease.snapshot_watermark_seq;
+  assertWatermark(dataWatermarkSequence);
+  await assertSnapshotBuildLock(input.buildLease, { db: input.db, now });
 
   const existing = await createOrResumeBuilding(
     input.db,
     manifest,
-    input.dataWatermarkSequence,
+    dataWatermarkSequence,
   );
 
   if (existing.snapshot_state !== "READY") {
@@ -246,16 +270,16 @@ export async function publishSnapshot(
         shard.shard_number,
         manifest.compression,
       );
-      await verifyStoredObject(
-        input.bucket,
-        key,
-        shard.sha256,
-        shard.size_bytes,
-      );
+      await verifyStoredObject(input.bucket, key, shard.sha256, shard.size_bytes);
     }
     await registerShardRows(input.db, manifest);
-    await markReady(input.db, manifest, input.dataWatermarkSequence);
+    await assertSnapshotBuildLock(input.buildLease, { db: input.db, now: input.now ?? new Date() });
+    await markReady(input.db, manifest, input.buildLease, input.now ?? new Date());
   }
+
+  // Release separately after READY. A crash here leaves a READY snapshot and
+  // a lease that expires naturally; a stale builder can never remove a newer lease.
+  await releaseSnapshotBuildLock(input.buildLease, { db: input.db });
 
   return {
     snapshot_id: manifest.snapshot_id,

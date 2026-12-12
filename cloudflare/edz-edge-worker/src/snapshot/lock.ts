@@ -28,7 +28,7 @@ export class SnapshotBuildLockError extends Error {
 }
 
 function validateIdentifier(value: string, field: string): void {
-  if (!value || value.length > 128 || /[\\x00-\\x1f\\x7f]/.test(value)) {
+  if (!value || value.length > 128 || /[\x00-\x1f\x7f]/.test(value)) {
     throw new SnapshotBuildLockError("INVALID_REQUEST", field + " is invalid.");
   }
 }
