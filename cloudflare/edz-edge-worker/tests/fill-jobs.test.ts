@@ -6,6 +6,7 @@ import {
   markR2FillVerifying,
   renewR2FillJobLease,
   type FillJobD1Database,
+  type FillJobD1Statement,
 } from "../src/storage/fill-jobs";
 import type { D1Result, D1Statement } from "../src/catalog/repository";
 
@@ -43,7 +44,7 @@ describe("R2 fill job lease state machine", () => {
         }
         return new FakeStatement(sql, [{ blob_id: "blob-12345678" }]) as never;
       },
-      async batch<T>(statements) {
+      async batch<T = unknown>(statements: FillJobD1Statement[]): Promise<Array<D1Result<T>>> {
         return Promise.all(statements.map((statement) => statement.all<T>()));
       },
     };
@@ -64,7 +65,7 @@ describe("R2 fill job lease state machine", () => {
         seen.push(sql);
         return new FakeStatement(sql, [{ blob_id: "blob-12345678" }]) as never;
       },
-      async batch<T>(statements) {
+      async batch<T = unknown>(statements: FillJobD1Statement[]): Promise<Array<D1Result<T>>> {
         return Promise.all(statements.map((statement) => statement.all<T>()));
       },
     };
@@ -78,7 +79,7 @@ describe("R2 fill job lease state machine", () => {
   it("does not mark a blob AVAILABLE without a provider checksum", async () => {
     const db: FillJobD1Database = {
       prepare: (sql) => new FakeStatement(sql, [{ blob_id: "blob-12345678" }]) as never,
-      async batch<T>(statements) {
+      async batch<T = unknown>(statements: FillJobD1Statement[]): Promise<Array<D1Result<T>>> {
         return Promise.all(statements.map((statement) => statement.all<T>()));
       },
     };
