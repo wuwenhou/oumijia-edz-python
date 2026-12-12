@@ -1,0 +1,21 @@
+# LOCAL DEVELOPMENT CONFIGURATION ONLY.
+# Do not use `wrangler deploy` with this file. No account_id, routes or production
+# bindings are configured. The identifiers below are local placeholders only.
+
+name = "oumijia-edz-edge-local"
+main = "src/index.ts"
+compatibility_date = "2026-12-12"
+workers_dev = false
+
+[vars]
+APP_ENV = "local"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "oumijia-edz-local"
+database_id = "00000000-0000-4000-8000-000000000001"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "EDZ_BUCKET"
+bucket_name = "oumijia-edz-local"
