@@ -1,0 +1,156 @@
+import { AwsClient } from "aws4fetch";
+import { assertCanonicalBlobObjectKey, blobObjectKey } from "./object-key";
+
+export type R2SignedMethod = "GET" | "PUT";
+
+export interface R2SigningEnv {
+  R2_ACCOUNT_ID?: string;
+  R2_BUCKET_NAME?: string;
+  R2_ACCESS_KEY_ID?: string;
+  R2_SECRET_ACCESS_KEY?: string;
+}
+
+export interface SignedR2Url {
+  url: string;
+  method: R2SignedMethod;
+  expires_at: string;
+  required_headers: Record<string, string>;
+}
+
+export interface R2ObjectMetadata {
+  size: number;
+  checksums?: { sha256?: ArrayBuffer | Uint8Array };
+  customMetadata?: Record<string, string>;
+}
+
+export interface R2BucketReader {
+  head(key: string): Promise<R2ObjectMetadata | null>;
+}
+
+export class R2ConfigurationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "R2ConfigurationError";
+  }
+}
+export class R2IntegrityError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "R2IntegrityError";
+    this.code = code;
+  }
+}
+
+function hexToBase64(hex: string): string {
+  const bytes = new Uint8Array(hex.match(/.{2}/g)!.map((part) => parseInt(part, 16)));
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+function bytesToHex(value: ArrayBuffer | Uint8Array): string {
+  const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+  return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+function getR2Config(env: R2SigningEnv) {
+  const accountId = env.R2_ACCOUNT_ID;
+  const bucketName = env.R2_BUCKET_NAME;
+  const accessKeyId = env.R2_ACCESS_KEY_ID;
+  const secretAccessKey = env.R2_SECRET_ACCESS_KEY;
+  if (!accountId || !/^[0-9a-f]{32}$/.test(accountId)) {
+    throw new R2ConfigurationError("R2_ACCOUNT_ID is not configured.");
+  }
+  if (!bucketName || !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucketName)) {
+    throw new R2ConfigurationError("R2_BUCKET_NAME is not configured.");
+  }
+  if (!accessKeyId || !secretAccessKey) {
+    throw new R2ConfigurationError("R2 S3 credentials are not configured.");
+  }
+  return { accountId, bucketName, accessKeyId, secretAccessKey };
+}
+
+/**
+ * Creates an S3 SigV4 URL without making an R2 request.
+ * The returned URL is a bearer credential: never persist or log it.
+ */
+export async function createBlobPresignedUrl(
+  env: R2SigningEnv,
+  sha256: string,
+  method: R2SignedMethod,
+  expiresInSeconds = 300,
+): Promise<SignedR2Url> {
+  const key = blobObjectKey(sha256);
+  const { accountId, bucketName, accessKeyId, secretAccessKey } = getR2Config(env);
+  if (!Number.isInteger(expiresInSeconds) || expiresInSeconds < 30 || expiresInSeconds > 300) {
+    throw new R2ConfigurationError("Presigned URL lifetime must be between 30 and 300 seconds.");
+  }
+
+  const path = key.split("/").map(encodeURIComponent).join("/");
+  const endpoint = `https://${accountId}.r2.cloudflarestorage.com/${encodeURIComponent(bucketName)}/${path}`;
+  const headers = new Headers();
+  const requiredHeaders: Record<string, string> = {};
+
+  if (method === "PUT") {
+    const checksum = hexToBase64(sha256);
+    headers.set("content-type", "application/octet-stream");
+    headers.set("x-amz-checksum-sha256", checksum);
+    requiredHeaders["content-type"] = "application/octet-stream";
+    requiredHeaders["x-amz-checksum-sha256"] = checksum;
+  }
+
+  const signer = new AwsClient({
+    accessKeyId,
+    secretAccessKey,
+    service: "s3",
+    region: "auto",
+    retries: 0,
+  });
+  const request = new Request(`${endpoint}?X-Amz-Expires=${expiresInSeconds}`, {
+    method,
+    headers,
+  });
+  const signed = await signer.sign(request, {
+    aws: { signQuery: true, allHeaders: method === "PUT" },
+  });
+
+  if (signed.url.protocol !== "https:" ||
+      signed.url.hostname !== `${accountId}.r2.cloudflarestorage.com`) {
+    throw new R2ConfigurationError("Generated URL did not match the expected HTTPS R2 endpoint.");
+  }
+  return {
+    url: signed.url.toString(),
+    method,
+    expires_at: new Date(Date.now() + expiresInSeconds * 1000).toISOString(),
+    required_headers: requiredHeaders,
+  };
+}
+
+/**
+ * D1 may mark a blob AVAILABLE only after the object metadata returns both
+ * the expected size and a provider-validated SHA-256. ETag/customMetadata alone
+ * are deliberately not accepted as proof of content integrity.
+ */
+export async function verifyStoredBlob(
+  bucket: R2BucketReader,
+  sha256: string,
+  expectedSize: number,
+): Promise<{ key: string; size: number; sha256: string }> {
+  const key = blobObjectKey(sha256);
+  const object = await bucket.head(key);
+  if (!object) throw new R2IntegrityError("OBJECT_MISSING", "The expected R2 object does not exist.");
+  if (!Number.isSafeInteger(expectedSize) || expectedSize <= 0 || object.size !== expectedSize) {
+    throw new R2IntegrityError("SIZE_MISMATCH", "The stored object size does not match the catalogue.");
+  }
+  const actualSha = object.checksums?.sha256 ? bytesToHex(object.checksums.sha256) : null;
+  if (!actualSha) {
+    throw new R2IntegrityError(
+      "CHECKSUM_NOT_VERIFIED",
+      "R2 did not return a stored SHA-256 checksum; the object must remain non-downloadable.",
+    );
+  }
+  if (actualSha !== sha256) {
+    throw new R2IntegrityError("SHA256_MISMATCH", "The stored object SHA-256 does not match the catalogue.");
+  }
+  assertCanonicalBlobObjectKey(key, actualSha);
+  return { key, size: object.size, sha256: actualSha };
+}
