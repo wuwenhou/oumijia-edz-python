@@ -35,12 +35,15 @@ Proposed behavior:
 1. Worker validates request size, syntax and canonical client version.
 2. Worker forwards the license key over HTTPS to the License Server's private activation endpoint using service-to-service authentication.
 3. License Server validates the key, expiry/revocation, one-license/one-device binding and the owner-approved quota/tier policy.
-4. License Server returns a short-lived session credential bound to an opaque license reference, device ID, audience and expiry. Prefer a signed, verifiable token so normal catalogue requests do not need a synchronous License Server round trip; AGENT-02 must recommend the signing format/key rotation strategy.
-5. Worker returns the session credential to Windows. Windows stores it in the OS-protected credential store and refreshes/re-activates using the original License Key only when necessary.
+4. License Server returns an opaque license reference and a signed session token bound to the license reference, device, audience and expiry.
+5. AGENT-02's current proposal is token format `oumj1.<base64url(payload)>.<base64url(HMAC-SHA256(secret[kid], "oumj1."+payload))>`, 1-hour TTL, a key identifier (`kid`) and overlapping signing keys during rotation. This is a review proposal, not yet a frozen wire contract.
+6. Worker returns the session token to Windows. Windows stores it in the OS-protected credential store and refreshes by re-activating with the original License Key only when necessary.
 
 The raw key is transient input only: never persist it in D1, snapshots or R2; never log request bodies, headers or activation errors containing it. Worker must not echo the raw key in any response.
 
-**Open for AGENT-02:** token issuer/format, activation endpoint path, device ID semantics, token lifetime/refresh/revocation, and exact license policy. Do not implement a second customer API key.
+The current AGENT-02 proposal uses the License Server activation endpoint `POST /internal/v1/licenses/activate`; the customer-facing Worker endpoint remains `POST /api/v1/session/activate`. License Key normalization/hashing uses a server-side HMAC pepper; raw keys are transient and never stored or logged.
+
+**Open for owner review:** License Key issuance/format, device ID semantics (stable installation ID versus hardware-derived identity), lost-device re-binding, token revocation policy and the exact commercial tier/quota window. Do not ship the prototype's quota defaults as approved commercial rules.
 
 ### Authenticated customer API
 
@@ -53,7 +56,13 @@ All calls are server-to-server over HTTPS. The preferred proposal is HMAC-SHA256
 - `X-OUMIJIA-Nonce`
 - `X-OUMIJIA-Signature`
 
-Signature input must canonically bind method, path, timestamp, nonce and SHA-256 of the exact request body. Enforce a short timestamp window and one-time nonce/replay detection. mTLS is an alternative if AGENT-02 has a feasible certificate lifecycle. Do not put secrets in GitHub or source code.
+Use the canonical signing input proposed by AGENT-02:
+
+```text
+METHOD + "\\n" + path + "\\n" + timestamp + "\\n" + nonce + "\\n" + hex(SHA-256(exact_request_body))
+```
+
+The current proposal uses a ±300-second timestamp window, an 8..64-character single-use nonce and key-rotation overlap. Reject stale timestamps and nonce replay with stable error codes. mTLS remains an alternative only if a certificate lifecycle is feasible. Do not put secrets in GitHub or source code.
 
 ### Reservation
 
@@ -63,14 +72,15 @@ Request fields (draft):
 - `license_ref` — opaque reference from the validated session, never the raw License Key;
 - `device_id`;
 - `version_id`;
-- `idempotency_key`.
+- `idempotency_key`;
+- `expected_sha256` and `expected_size_bytes`, obtained from the Worker's verified D1 catalogue/blob record (never supplied by the customer).
 
 Response fields (draft):
 - `reservation_id`;
 - `state` (`RESERVED`);
 - `expires_at`.
 
-Worker MUST NOT issue a signed R2 URL before a successful reservation. Same idempotency key + same payload returns the original reservation; same key + different payload returns an idempotency conflict.
+Worker MUST NOT issue a signed R2 URL before a successful reservation. Same `(license_ref, idempotency_key)` + same payload returns the original reservation; same key + different payload returns `IDEMPOTENCY_CONFLICT`. Quota admission counts committed charges in the configured plan window plus live RESERVED rows; this must be concurrency-safe. The exact plan limits and rolling window remain an owner decision.
 
 ### Commit and release
 
@@ -86,12 +96,14 @@ The License Server commits quota only for a live reservation and an exact expect
 AGENT-02 owns the Sync Agent; ChatGPT owns the Worker/D1 side. The Agent must not connect directly to a production D1 database.
 
 Proposed internal interface groups:
-- `POST /internal/v1/catalog/events`: idempotent, versioned metadata/publication/evidence events. Event identity and entity revision must match the D1 sync invariants. Private provenance is accepted only on this authenticated internal endpoint and is never copied into customer DTOs.
-- `POST /internal/v1/cache-jobs/claim`: claim one eligible R2 fill job under a lease.
-- `POST /internal/v1/cache-jobs/{job_id}/complete`: report verified object SHA-256, size and transfer/read-back verification evidence.
-- `POST /internal/v1/cache-jobs/{job_id}/fail`: report retryable/permanent failure and safe reason code.
+- `POST /internal/v1/catalog/events`: versioned event batches with two deduplication constraints: exact `event_id`, and `(entity_type, entity_id, entity_revision)`. An identical replay returns an explicit duplicate result; reuse of the same identity with a different canonical payload returns a conflict and never silently overwrites. Private provenance is accepted only on this authenticated internal endpoint and is never copied into customer DTOs.
+- Proposed request limits for review: at most 100 events per batch, each canonical event payload at most 64 KiB (matching the D1 column guard), and total HTTP body at most 1 MiB. The Worker must reject over-limit requests before D1 writes.
+- The Sync Agent outbox advances its checkpoint only over a contiguous SENT prefix; retries preserve the same event_id.
+- `POST /internal/v1/cache-jobs/claim`: claim one eligible R2 fill job under a lease and return a one-object, short-lived upload URL plus expected SHA/size.
+- `POST /internal/v1/cache-jobs/{job_id}/complete`: report SHA-256, size and verification evidence. The Worker independently verifies the stored object checksum/size before D1 changes the blob to AVAILABLE.
+- `POST /internal/v1/cache-jobs/{job_id}/fail`: report retryable/permanent failure and a bounded reason code.
 
-The final contract must define schemas, maximum request sizes, event batches, lease expiry/renewal, idempotency, replay protection, retry/backoff and reconciliation before implementation.
+AGENT-02's current adapter proposal is `edzbot/sync_agent/transfer.py` (claim / upload / complete / fail). It must not hold bucket credentials or mutate arbitrary R2 keys. The final contract must define exact DTOs, maximum sizes, lease expiry/renewal, replay protection, retry/backoff and reconciliation.
 
 ## 5. Direct R2 transfer — proposal
 
@@ -109,14 +121,14 @@ Never proxy EDZ binary payloads through Workers or Ubuntu. Do not expose interna
 
 ## 6. Customer download sequence
 
-1. Validate session and canonical client version.
-2. Resolve requested opaque `version_id`.
-3. Check `v_catalog_searchable`, validation visibility and quarantine.
-4. Check blob availability and exact verified SHA/size. `PENDING_CACHE` and `UNAVAILABLE` must fail before quota reservation.
-5. Create idempotent License Server reservation.
+1. Validate the License-Key-backed session and canonical client version.
+2. Resolve the requested opaque `version_id`.
+3. Check `v_catalog_searchable` (identity, publication proof, validation visibility and quarantine).
+4. Check blob availability and exact verified SHA/size. `PENDING_CACHE` and `UNAVAILABLE` must return before quota reservation.
+5. Create idempotent License Server reservation including expected SHA-256 and size from the verified catalogue record.
 6. Only after reserve succeeds, issue a short-lived signed R2 GET URL.
-7. Windows downloads to `.part`, verifies bytes and SHA-256, atomically renames, then posts completion assertion.
-8. License Server commits or releases/expires the reservation according to the agreed state machine.
+7. Windows downloads to `.part`, verifies bytes and SHA-256, then atomically renames and posts a completion assertion.
+8. License Server commits only when client-reported SHA/size equal the reservation's expected SHA/size; otherwise no quota charge and a stable HASH_MISMATCH/COMMIT_CONFLICT result.
 
 Same idempotency key returns the same download reservation; it must never double-charge. A refreshed URL uses the same reservation.
 
@@ -134,5 +146,13 @@ Same idempotency key returns the same download reservation; it must never double
 - D1 stores metadata and opaque object references, not EDZ binaries.
 - R2 stays private; no public ACL/custom domain.
 - No API/SQL contract is frozen by this draft.
+- Quota tiers/window, device re-binding and License Key issuance are owner decisions; a configurable prototype setting is not a commercial approval.
 - No Cloudflare resource creation, bucket activation, remote D1, Worker deployment, Paid plan change or billing operation is authorized by this document.
+
+## 9. AGENT-02 protocol review
+
+AGENT-02 reviewed this draft in Backend Issue #5 and supplied the companion protocol proposal:
+https://github.com/wuwenhou/oumijia-edz-python/blob/agent/m3-license-server-telegram-sync/docs/proposals/d1-r2-v0.3/M3_LICENSE_SERVER_PROTOCOL.md
+
+The current Cloudflare draft adopts the following technical clarifications for cross-review: License-Key-only activation with a 1-hour signed session-token proposal; Worker↔License Server HMAC canonicalization with ±300-second window and one-time nonce; reservation carries expected SHA/size; event deduplication uses both event_id and entity revision; cache-fill uses a scoped one-object URL. These remain DRAFT pending AGENT-01 review and owner decisions.
 - No production Ubuntu service, database or Telegram source/channel operation is authorized.
