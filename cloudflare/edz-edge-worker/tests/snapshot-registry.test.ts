@@ -1,0 +1,126 @@
+import { describe, expect, it } from "vitest";
+import { publishSnapshot, type SnapshotD1Database, type SnapshotD1Statement } from "../src/snapshot/registry";
+import type { D1Result } from "../src/catalog/repository";
+import { createSnapshotManifest, type SnapshotManifestDraft } from "../src/snapshot/manifest";
+
+class FakeStatement implements SnapshotD1Statement {
+  private values: Array<string | number | null> = [];
+  constructor(private readonly sql: string, private readonly execute: (sql: string, values: Array<string | number | null>) => unknown[]) {}
+  bind(...values: Array<string | number | null>): SnapshotD1Statement {
+    this.values = values;
+    return this;
+  }
+  async all<T>(): Promise<D1Result<T>> {
+    return { success: true, results: this.execute(this.sql, this.values) as T[] };
+  }
+}
+
+class FakeSnapshotDb implements SnapshotD1Database {
+  snapshot: Record<string, unknown> | null = null;
+  shards: Array<Record<string, unknown>> = [];
+
+  prepare(sql: string): SnapshotD1Statement {
+    return new FakeStatement(sql, (query, values) => {
+      if (query.startsWith("INSERT OR IGNORE INTO catalog_snapshots")) {
+        if (!this.snapshot) {
+          this.snapshot = {
+            snapshot_id: values[0], schema_version: values[1], generated_at: values[2],
+            record_count: values[3], previous_snapshot_id: values[4], data_watermark_seq: values[5],
+            total_bytes: values[6], manifest_sha256: values[7], minimum_client_version: values[8],
+            snapshot_state: "BUILDING",
+          };
+        }
+        return [];
+      }
+      if (query.startsWith("SELECT snapshot_id, schema_version")) {
+        return this.snapshot ? [this.snapshot] : [];
+      }
+      if (query.startsWith("INSERT OR IGNORE INTO catalog_snapshot_shards")) {
+        const row = {
+          snapshot_id: values[0], shard_number: values[1], object_key: values[2],
+          sha256: values[3], size_bytes: values[4], row_count: values[5],
+        };
+        if (!this.shards.some((shard) => shard.shard_number === row.shard_number)) this.shards.push(row);
+        return [];
+      }
+      if (query.startsWith("SELECT shard_number, object_key")) {
+        return [...this.shards].sort((a, b) => Number(a.shard_number) - Number(b.shard_number));
+      }
+      if (query.startsWith("UPDATE catalog_snapshots SET snapshot_state = 'READY'")) {
+        if (this.snapshot?.snapshot_state === "BUILDING" &&
+            this.snapshot.data_watermark_seq === values[1]) {
+          this.snapshot.snapshot_state = "READY";
+          return [{ snapshot_id: values[0] }];
+        }
+        return [];
+      }
+      if (query.startsWith("SELECT snapshot_state, schema_version")) {
+        return this.snapshot ? [this.snapshot] : [];
+      }
+      return [];
+    });
+  }
+
+  async batch<T = unknown>(statements: SnapshotD1Statement[]): Promise<Array<D1Result<T>>> {
+    return Promise.all(statements.map((statement) => statement.all<T>()));
+  }
+}
+
+const shaA = "a".repeat(64);
+const shaB = "b".repeat(64);
+const draft: SnapshotManifestDraft = {
+  catalog_schema_version: 3,
+  snapshot_id: "snapshot_20261212_02",
+  generated_at: "2026-12-12T10:10:00.000Z",
+  record_count: 3,
+  previous_snapshot_id: null,
+  data_watermark: "opaque-snapshot-watermark-20261212",
+  total_bytes: 300,
+  minimum_client_version: "0.8.0.8",
+  asset_format: "sqlite",
+  compression: "zstd",
+  shards: [
+    { shard_number: 0, sha256: shaA, size_bytes: 100, row_count: 1 },
+    { shard_number: 1, sha256: shaB, size_bytes: 200, row_count: 2 },
+  ],
+};
+
+describe("snapshot D1 registry", () => {
+  it("verifies every R2 shard then publishes BUILDING -> READY", async () => {
+    const manifest = await createSnapshotManifest(draft);
+    const db = new FakeSnapshotDb();
+    const bucket = {
+      head: async (key: string) => ({
+        size: key.includes("00000") ? 100 : 200,
+        checksums: {
+          sha256: key.includes("00000")
+            ? new Uint8Array(32).fill(0xaa).buffer
+            : new Uint8Array(32).fill(0xbb).buffer,
+        },
+      }),
+    };
+    const result = await publishSnapshot({
+      manifest,
+      dataWatermarkSequence: 101,
+      db,
+      bucket,
+    });
+    expect(result.state).toBe("READY");
+    expect(db.snapshot?.snapshot_state).toBe("READY");
+    expect(db.shards).toHaveLength(2);
+  });
+
+  it("does not publish if an R2 shard is missing its provider checksum", async () => {
+    const manifest = await createSnapshotManifest(draft);
+    const db = new FakeSnapshotDb();
+    const bucket = { head: async () => ({ size: 100, checksums: {}, customMetadata: { sha256: shaA } }) };
+    await expect(publishSnapshot({
+      manifest,
+      dataWatermarkSequence: 101,
+      db,
+      bucket,
+    })).rejects.toThrow(/SHA-256 checksum/);
+    expect(db.snapshot?.snapshot_state).toBe("BUILDING");
+    expect(db.shards).toHaveLength(0);
+  });
+});
