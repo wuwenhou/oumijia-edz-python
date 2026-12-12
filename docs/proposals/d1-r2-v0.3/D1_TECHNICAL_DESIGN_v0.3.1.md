@@ -7,6 +7,7 @@
 - **Companions:** `API_DTO_CONTRACT_v0.3.md`, `d1/0002_catalog_schema_v0.3.sql` (proposal only)
 - **Revision 2 (Phase 1.9C):** reconciled against `PHASE1_8_BACKEND_COORDINATOR_REVIEW.md`. Every coordinator finding is mapped in §16.
 - **Revision 3 (Phase 1.11):** reconciled against `PHASE1_10_BACKEND_COORDINATOR_REVIEW.md` (F1, F5-F9). PASS in §16 means only the exact assertions listed; D1-specific behavior stays BLOCKED.
+- **Revision 4 (Phase 1.12):** sync-watermark invariants (F5-R1, F5-R2, F6-R1); see §17.
 - **Deployment status:** No D1 database, Worker, R2 bucket, paid Cloudflare resource, production service or live data created or changed.
 
 This revision resolves the ten Coordinator review items C1-C10 and re-checks every GAP from the v0.2 schema audit and the Phase 1.7 review. Items that require disposable D1 testing remain **BLOCKED** and are not claimed as resolved.
@@ -321,3 +322,42 @@ PASS = the exact assertions listed were exercised in the SQLite prototype. It ne
 | F7 Download precedence eligibility → availability → license → URL | §9 | `v_catalog_searchable` vs blob state | §6.1 | T17, T18 | PASS (DTO order + view logic); GAP: reservation side effects unprovable without License Server |
 | F8 One-way evidence transitions, terminal immutability | §5.4 | `trg_publication_evidence_oneway`, `trg_publication_evidence_terminal` | n/a | T24 | PASS (SQLite); D1 trigger support BLOCKED |
 | F9 Traceability honesty | §16 | n/a | n/a | n/a | PASS (this revision) |
+
+## 17. Phase 1.12 sync-watermark invariants (F5-R1, F5-R2, F6-R1)
+
+### 17.1 Prune is a marked-prefix transaction (F5-R1)
+
+The only legal low-end prune is one transaction:
+
+```
+BEGIN;
+UPDATE catalog_sync_state SET pruned_through_seq = X;   -- marker first
+DELETE FROM catalog_sync_events WHERE event_seq <= X;     -- prefix only
+COMMIT;
+```
+
+Rules enforced by SQL:
+- `X` must be an existing event sequence (`trg_sync_state_prune_intent`).
+- `X` must stay below `high_watermark_seq` (state CHECK) and must not pass the oldest sealed delta `from_seq` (`trg_sync_state_prune_intent`).
+- A delete of any event with `event_seq > pruned_through_seq` is rejected (`trg_sync_event_prune_prefix`), so middle-range deletion is impossible even if a prune marker exists.
+- The newest event can never be deleted (`trg_sync_event_no_delete_head`), and events inside a sealed delta range can never be deleted (`trg_sync_event_no_delete_sealed`).
+- Deletion order inside the marked prefix does not matter (out-of-order deletes are allowed only inside the prefix).
+
+### 17.2 High watermark integrity (F5-R2)
+
+`high_watermark_seq` must always equal `MAX(event_seq)` of committed events (0 when empty). The insert trigger advances it atomically, and `trg_sync_state_high_integrity` rejects any independent UPDATE that would set it to a different value (forward jump or regression). The watermark is therefore a derived fact, not an operator-set number.
+
+### 17.3 Snapshot watermark integrity (F6-R1)
+
+- A snapshot may be inserted or updated to `READY` only when `data_watermark_seq <= high_watermark_seq` (`trg_snapshot_watermark_insert/update`).
+- A delta batch must satisfy `to_seq <= base snapshot data_watermark_seq` and `to_seq <= high_watermark_seq` (`trg_delta_batch_valid`).
+- The chain `delta.to_seq <= snapshot.data_watermark_seq <= high_watermark_seq = MAX(event_seq)` is therefore enforced, and a published delta can never reference uncommitted events.
+
+### 17.4 Matrix rows for this phase
+
+| Finding | Design | SQL object | API DTO | Test | Status |
+|---|---|---|---|---|---|
+| F5-R1 Low-end pruning | §17.1 | `trg_sync_state_prune_intent`, `trg_sync_event_prune_prefix` | n/a | T29 | PASS (SQLite) |
+| F5-R2 High watermark integrity | §17.2 | `trg_sync_state_high_integrity` | n/a | T30 | PASS (SQLite) |
+| F6-R1 Snapshot watermark integrity | §17.3 | `trg_snapshot_watermark_insert/update`, `trg_delta_batch_valid` | §9 | T31, T33 | PASS (SQLite) |
+| F1 Source verifier integration | §5.5 | n/a | n/a | NOT RUN | BLOCKED (requires private source database test) |

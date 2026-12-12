@@ -356,9 +356,9 @@ class Sync(Base):
         # An existing event sequence cannot be changed.
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("UPDATE catalog_sync_events SET event_seq=99 WHERE event_seq=?", (seq2,))
-        # Low-end prune, then reuse below the prune watermark is rejected.
-        self.db.execute("DELETE FROM catalog_sync_events WHERE event_seq=?", (seq1,))
+        # Low-end prune is a marked-prefix transaction: marker first, then delete.
         self.db.execute("UPDATE catalog_sync_state SET pruned_through_seq=?", (seq1,))
+        self.db.execute("DELETE FROM catalog_sync_events WHERE event_seq=?", (seq1,))
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("""INSERT INTO catalog_sync_events(event_seq,event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
                 VALUES(?, 'ev-old','catalog_artifact','a1',5,'UPSERT','{}',3,'2026-01-01')""", (seq1,))
@@ -370,18 +370,66 @@ class Sync(Base):
                  VALUES(?, 'catalog_artifact','a1',?,'UPSERT','{}',3,'2026-01-01')"""
         self.db.execute(ins, ("ev1", 1))
         self.db.execute(ins, ("ev2", 2))
-        seqs = [r[0] for r in self.q("SELECT event_seq FROM catalog_sync_events ORDER BY event_seq")]
-        self.db.execute("INSERT INTO catalog_snapshots VALUES('s1',3,'now',2,NULL,?,0,?,'0.8.0.8','READY')", (seqs[1] + 1, "0" * 64))
-        self.db.execute("INSERT INTO catalog_delta_batches VALUES('bat1','s1',?,?,3,'0.8.0.8',1,0,?,'2026-01-01')", (seqs[0], seqs[1] + 1, "0" * 64))
+        self.db.execute("""INSERT INTO catalog_sync_events(event_seq,event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
+            VALUES(4,'ev4','catalog_artifact','a1',3,'UPSERT','{}',3,'2026-01-01')""")
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('s1',3,'now',3,NULL,4,0,?,'0.8.0.8','READY')", ("0" * 64,))
+        self.db.execute("INSERT INTO catalog_delta_batches VALUES('bat1','s1',2,4,3,'0.8.0.8',1,0,?,'2026-01-01')", ("0" * 64,))
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("UPDATE catalog_delta_batches SET event_count=2 WHERE batch_id='bat1'")
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("DELETE FROM catalog_delta_batches WHERE batch_id='bat1'")
         with self.assertRaises(sqlite3.IntegrityError):
-            self.db.execute("DELETE FROM catalog_sync_events WHERE event_seq=?", (seqs[1],))
+            self.db.execute("DELETE FROM catalog_sync_events WHERE event_seq=4")
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("""INSERT INTO catalog_sync_events(event_seq,event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
-                VALUES(?, 'ev-gap','catalog_artifact','a1',3,'UPSERT','{}',3,'2026-01-01')""", (seqs[1] + 1,))
+                VALUES(3,'ev-gap','catalog_artifact','a1',4,'UPSERT','{}',3,'2026-01-01')""")
+
+    def test_T29_prune_prefix_transaction(self):
+        ins = """INSERT INTO catalog_sync_events(event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
+                 VALUES(?, 'catalog_artifact','a1',?,'UPSERT','{}',3,'2026-01-01')"""
+        for i in (1, 2, 3):
+            self.db.execute(ins, (f"ev{i}", i))
+        seqs = [r[0] for r in self.q("SELECT event_seq FROM catalog_sync_events ORDER BY event_seq")]
+        # Middle-event deletion without a prune marker is rejected.
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("DELETE FROM catalog_sync_events WHERE event_seq=?", (seqs[1],))
+        self.db.execute("UPDATE catalog_sync_state SET pruned_through_seq=?", (seqs[0],))
+        self.db.execute("DELETE FROM catalog_sync_events WHERE event_seq=?", (seqs[0],))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("""INSERT INTO catalog_sync_events(event_seq,event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
+                VALUES(?,'ev-reuse','catalog_artifact','a1',9,'UPSERT','{}',3,'2026-01-01')""", (seqs[0],))
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('s1',3,'now',2,NULL,?,0,?,'0.8.0.8','READY')", (seqs[2], "0" * 64))
+        # A delta must not start below the prune marker.
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO catalog_delta_batches VALUES('b0','s1',0,?,3,'0.8.0.8',2,0,?,'2026-01-01')", (seqs[2], "0" * 64))
+        self.db.execute("INSERT INTO catalog_delta_batches VALUES('b1','s1',?,?,3,'0.8.0.8',2,0,?,'2026-01-01')", (seqs[0], seqs[2], "0" * 64))
+        # Prune intent may not cross a sealed delta range.
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE catalog_sync_state SET pruned_through_seq=?", (seqs[1],))
+
+    def test_T30_high_watermark_integrity(self):
+        self.db.execute("""INSERT INTO catalog_sync_events(event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
+            VALUES('ev1','catalog_artifact','a1',1,'UPSERT','{}',3,'2026-01-01')""")
+        self.db.execute("""INSERT INTO catalog_sync_events(event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
+            VALUES('ev2','catalog_artifact','a1',2,'UPSERT','{}',3,'2026-01-01')""")
+        high = self.q("SELECT high_watermark_seq FROM catalog_sync_state")[0][0]
+        mx = self.q("SELECT MAX(event_seq) FROM catalog_sync_events")[0][0]
+        self.assertEqual(high, mx)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE catalog_sync_state SET high_watermark_seq=?", (high + 5,))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE catalog_sync_state SET high_watermark_seq=?", (high - 1,))
+
+    def test_T31_snapshot_watermark_integrity(self):
+        self.db.execute("""INSERT INTO catalog_sync_events(event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
+            VALUES('ev1','catalog_artifact','a1',1,'UPSERT','{}',3,'2026-01-01')""")
+        high = self.q("SELECT high_watermark_seq FROM catalog_sync_state")[0][0]
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO catalog_snapshots VALUES('s-bad',3,'now',0,NULL,?,0,?,'0.8.0.8','READY')", (high + 1, "0" * 64))
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('s-ok',3,'now',0,NULL,?,0,?,'0.8.0.8','READY')", (high, "0" * 64))
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('s-build',3,'now',0,NULL,?,0,?,'0.8.0.8','BUILDING')", (high + 1, "0" * 64))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE catalog_snapshots SET snapshot_state='READY' WHERE snapshot_id='s-build'")
 
     def test_T26_concurrent_event_allocation(self):
         with tempfile.TemporaryDirectory() as tmp:

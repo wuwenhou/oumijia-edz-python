@@ -679,6 +679,28 @@ WHEN NEW.high_watermark_seq<OLD.high_watermark_seq OR NEW.pruned_through_seq<OLD
 BEGIN
   SELECT RAISE(ABORT,'sync watermark regression');
 END;
+-- F5-R2: the high watermark is never advanced independently of committed events.
+CREATE TRIGGER trg_sync_state_high_integrity BEFORE UPDATE OF high_watermark_seq ON catalog_sync_state
+WHEN NEW.high_watermark_seq<>OLD.high_watermark_seq
+ AND NEW.high_watermark_seq<>(SELECT COALESCE(MAX(event_seq),0) FROM catalog_sync_events)
+BEGIN
+  SELECT RAISE(ABORT,'high watermark must equal MAX(event_seq)');
+END;
+-- F5-R1: prune is a prefix transaction. The marker is set first, only to an
+-- existing event sequence, never past the oldest sealed delta range; then the
+-- marked prefix may be deleted (in any order inside the prefix).
+CREATE TRIGGER trg_sync_state_prune_intent BEFORE UPDATE OF pruned_through_seq ON catalog_sync_state
+WHEN NEW.pruned_through_seq<>OLD.pruned_through_seq
+ AND (EXISTS(SELECT 1 FROM catalog_delta_batches b WHERE NEW.pruned_through_seq>b.from_seq)
+      OR (NEW.pruned_through_seq<>0 AND NOT EXISTS(SELECT 1 FROM catalog_sync_events WHERE event_seq=NEW.pruned_through_seq)))
+BEGIN
+  SELECT RAISE(ABORT,'invalid prune intent');
+END;
+CREATE TRIGGER trg_sync_event_prune_prefix BEFORE DELETE ON catalog_sync_events
+WHEN OLD.event_seq>(SELECT pruned_through_seq FROM catalog_sync_state WHERE id=1)
+BEGIN
+  SELECT RAISE(ABORT,'event outside the marked prune prefix');
+END;
 
 -- F6: delta batch must match its event range, snapshot watermark and retained window.
 CREATE TRIGGER trg_delta_batch_valid BEFORE INSERT ON catalog_delta_batches
@@ -686,6 +708,8 @@ BEGIN
   SELECT CASE WHEN NEW.from_seq>=NEW.to_seq THEN RAISE(ABORT,'invalid delta range') END;
   SELECT CASE WHEN NEW.to_seq>(SELECT data_watermark_seq FROM catalog_snapshots WHERE snapshot_id=NEW.base_snapshot_id)
     THEN RAISE(ABORT,'delta beyond snapshot watermark') END;
+  SELECT CASE WHEN NEW.to_seq>(SELECT high_watermark_seq FROM catalog_sync_state WHERE id=1)
+    THEN RAISE(ABORT,'delta beyond committed events') END;
   SELECT CASE WHEN NEW.from_seq<(SELECT pruned_through_seq FROM catalog_sync_state WHERE id=1)
     THEN RAISE(ABORT,'delta range pruned') END;
   SELECT CASE WHEN NEW.event_count<>(SELECT count(*) FROM catalog_sync_events WHERE event_seq>NEW.from_seq AND event_seq<=NEW.to_seq)
@@ -730,3 +754,12 @@ CREATE TRIGGER trg_source_origin_no_update BEFORE UPDATE ON source_origin_eviden
 BEGIN SELECT RAISE(ABORT,'append-only evidence'); END;
 CREATE TRIGGER trg_source_origin_no_delete BEFORE DELETE ON source_origin_evidence
 BEGIN SELECT RAISE(ABORT,'append-only evidence'); END;
+
+-- F6-R1: a snapshot may become READY only at or below the committed event
+-- high watermark, so published deltas can never reference uncommitted events.
+CREATE TRIGGER trg_snapshot_watermark_insert BEFORE INSERT ON catalog_snapshots
+WHEN NEW.snapshot_state='READY' AND NEW.data_watermark_seq>(SELECT high_watermark_seq FROM catalog_sync_state WHERE id=1)
+BEGIN SELECT RAISE(ABORT,'snapshot watermark beyond committed events'); END;
+CREATE TRIGGER trg_snapshot_watermark_update BEFORE UPDATE ON catalog_snapshots
+WHEN NEW.snapshot_state='READY' AND NEW.data_watermark_seq>(SELECT high_watermark_seq FROM catalog_sync_state WHERE id=1)
+BEGIN SELECT RAISE(ABORT,'snapshot watermark beyond committed events'); END;
