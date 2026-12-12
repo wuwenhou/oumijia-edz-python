@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { publishSnapshot, type SnapshotD1Database, type SnapshotD1Statement } from "../src/snapshot/registry";
 import type { D1Result } from "../src/catalog/repository";
+import type { SnapshotBuildLease } from "../src/snapshot/lock";
 import { createSnapshotManifest, type SnapshotManifestDraft } from "../src/snapshot/manifest";
 
 class FakeStatement implements SnapshotD1Statement {
   private values: Array<string | number | null> = [];
-  constructor(private readonly sql: string, private readonly execute: (sql: string, values: Array<string | number | null>) => unknown[]) {}
+  constructor(
+    private readonly sql: string,
+    private readonly execute: (sql: string, values: Array<string | number | null>) => unknown[],
+  ) {}
   bind(...values: Array<string | number | null>): SnapshotD1Statement {
     this.values = values;
     return this;
@@ -15,12 +19,44 @@ class FakeStatement implements SnapshotD1Statement {
   }
 }
 
+const lease: SnapshotBuildLease = {
+  build_id: "snapshot-build-123456",
+  lease_owner: "snapshot-builder-ci",
+  fence_token: 7,
+  snapshot_watermark_seq: 101,
+  acquired_at: "2026-12-12T10:00:00.000Z",
+  expires_at: "2026-12-12T10:10:00.000Z",
+};
+
 class FakeSnapshotDb implements SnapshotD1Database {
   snapshot: Record<string, unknown> | null = null;
   shards: Array<Record<string, unknown>> = [];
+  liveLease: SnapshotBuildLease | null = { ...lease };
 
   prepare(sql: string): SnapshotD1Statement {
     return new FakeStatement(sql, (query, values) => {
+      if (query.startsWith("SELECT build_id FROM catalog_snapshot_build_lock")) {
+        return this.liveLease &&
+          this.liveLease.build_id === values[0] &&
+          this.liveLease.lease_owner === values[1] &&
+          this.liveLease.fence_token === values[2] &&
+          this.liveLease.snapshot_watermark_seq === values[3]
+          ? [{ build_id: this.liveLease.build_id }]
+          : [];
+      }
+      if (query.startsWith("DELETE FROM catalog_snapshot_build_lock")) {
+        if (
+          this.liveLease &&
+          this.liveLease.build_id === values[0] &&
+          this.liveLease.lease_owner === values[1] &&
+          this.liveLease.fence_token === values[2]
+        ) {
+          const released = this.liveLease.build_id;
+          this.liveLease = null;
+          return [{ build_id: released }];
+        }
+        return [];
+      }
       if (query.startsWith("INSERT OR IGNORE INTO catalog_snapshots")) {
         if (!this.snapshot) {
           this.snapshot = {
@@ -47,8 +83,14 @@ class FakeSnapshotDb implements SnapshotD1Database {
         return [...this.shards].sort((a, b) => Number(a.shard_number) - Number(b.shard_number));
       }
       if (query.startsWith("UPDATE catalog_snapshots SET snapshot_state = 'READY'")) {
-        if (this.snapshot?.snapshot_state === "BUILDING" &&
-            this.snapshot.data_watermark_seq === values[1]) {
+        if (
+          this.snapshot?.snapshot_state === "BUILDING" &&
+          this.snapshot.data_watermark_seq === values[1] &&
+          this.liveLease?.build_id === values[2] &&
+          this.liveLease?.lease_owner === values[3] &&
+          this.liveLease?.fence_token === values[4] &&
+          this.liveLease?.snapshot_watermark_seq === values[5]
+        ) {
           this.snapshot.snapshot_state = "READY";
           return [{ snapshot_id: values[0] }];
         }
@@ -86,7 +128,7 @@ const draft: SnapshotManifestDraft = {
 };
 
 describe("snapshot D1 registry", () => {
-  it("verifies every R2 shard then publishes BUILDING -> READY", async () => {
+  it("verifies every R2 shard then publishes BUILDING -> READY under the current fence", async () => {
     const manifest = await createSnapshotManifest(draft);
     const db = new FakeSnapshotDb();
     const bucket = {
@@ -99,28 +141,33 @@ describe("snapshot D1 registry", () => {
         },
       }),
     };
-    const result = await publishSnapshot({
-      manifest,
-      dataWatermarkSequence: 101,
-      db,
-      bucket,
-    });
+    const result = await publishSnapshot({ manifest, buildLease: lease, db, bucket });
     expect(result.state).toBe("READY");
     expect(db.snapshot?.snapshot_state).toBe("READY");
     expect(db.shards).toHaveLength(2);
+    expect(db.liveLease).toBeNull();
   });
 
   it("does not publish if an R2 shard is missing its provider checksum", async () => {
     const manifest = await createSnapshotManifest(draft);
     const db = new FakeSnapshotDb();
-    const bucket = { head: async () => ({ size: 100, checksums: {}, customMetadata: { sha256: shaA } }) };
-    await expect(publishSnapshot({
-      manifest,
-      dataWatermarkSequence: 101,
-      db,
-      bucket,
-    })).rejects.toThrow(/SHA-256 checksum/);
+    const bucket = {
+      head: async () => ({ size: 100, checksums: {}, customMetadata: { sha256: shaA } }),
+    };
+    await expect(publishSnapshot({ manifest, buildLease: lease, db, bucket }))
+      .rejects.toThrow(/SHA-256 checksum/);
     expect(db.snapshot?.snapshot_state).toBe("BUILDING");
     expect(db.shards).toHaveLength(0);
+    expect(db.liveLease).not.toBeNull();
+  });
+
+  it("refuses to publish when the snapshot builder has lost its fence token", async () => {
+    const manifest = await createSnapshotManifest(draft);
+    const db = new FakeSnapshotDb();
+    db.liveLease = { ...lease, fence_token: lease.fence_token + 1 };
+    const bucket = { head: async () => ({ size: 100, checksums: { sha256: new Uint8Array(32).fill(0xaa).buffer } }) };
+    await expect(publishSnapshot({ manifest, buildLease: lease, db, bucket }))
+      .rejects.toThrow(/lease is no longer current/);
+    expect(db.snapshot).toBeNull();
   });
 });

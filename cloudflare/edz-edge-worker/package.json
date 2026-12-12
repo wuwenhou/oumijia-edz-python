@@ -14,7 +14,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "check": "npm run verify:migration && npm run typecheck && npm test",
-    "check:local": "npm run check && npm run db:migrate:local"
+    "check:local": "npm run check && npm run db:migrate:local && npm run test:snapshot-lock:local",
+    "test:snapshot-lock:local": "node scripts/check-snapshot-lock-local.mjs"
   },
   "dependencies": {
     "aws4fetch": "1.0.20"
