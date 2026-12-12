@@ -1,8 +1,9 @@
--- OUMIJIA EDZ Library v2 - D1 catalog schema candidate v0.3
+-- OUMIJIA EDZ Library v2 - D1 catalog schema candidate v0.3 (reconciled)
 -- STATUS: PROPOSED ONLY. NOT DEPLOYED. NOT A FINAL MIGRATION.
 -- Companion to D1_TECHNICAL_DESIGN_v0.3.1.md and API_DTO_CONTRACT_v0.3.md.
--- Requires disposable-D1 verification before acceptance (partial indexes, CHECK,
--- composite FKs, view plans, batch semantics). No Cloudflare resource is created.
+-- Reconciled against PHASE1_8_BACKEND_COORDINATOR_REVIEW.md findings.
+-- Validation evidence is SQLite-prototype only; D1-specific behavior is BLOCKED
+-- until a disposable D1 database is explicitly authorized.
 -- Privacy: destination/message/source IDs stay in private tables only.
 
 PRAGMA foreign_keys = ON;
@@ -44,8 +45,6 @@ CREATE INDEX idx_products_group ON products(product_group_id);
 CREATE INDEX idx_products_ean ON products(ean);
 
 -- ------------------------------------------------------- catalog artifacts
--- One artifact = one immutable published EDZ output for one exact part_key
--- = one Telegram destination message (private tuple in catalog_publications).
 CREATE TABLE catalog_artifacts (
   catalog_artifact_id TEXT PRIMARY KEY,          -- opaque public UUID
   artifact_type TEXT NOT NULL DEFAULT 'EDZ' CHECK(artifact_type='EDZ'),
@@ -69,11 +68,17 @@ CREATE TABLE catalog_publications (
   publication_state TEXT NOT NULL DEFAULT 'RECORDED'
     CHECK(publication_state IN ('RECORDED','RECONCILE_REQUIRED','WITHDRAWN','UNPROVEN_ARCHIVED')),
   published_at TEXT,
-  published_at_source TEXT CHECK(published_at_source IN ('ACK_V24_ACK_AT','OPERATOR_RECORDED','NONE')),
+  published_at_source TEXT NOT NULL DEFAULT 'NONE'
+    CHECK(published_at_source IN ('ACK_V24_ACK_AT','OPERATOR_RECORDED_APPROVED','NONE')),
+  published_at_approved_by TEXT,
+  published_at_approved_at TEXT,
   archived_by TEXT, archived_at TEXT, archive_reason TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE(destination_id, destination_message_id),
+  CHECK(published_at_source<>'OPERATOR_RECORDED_APPROVED'
+        OR (published_at IS NOT NULL AND published_at_approved_by IS NOT NULL AND published_at_approved_at IS NOT NULL)),
+  CHECK(published_at_source<>'ACK_V24_ACK_AT' OR published_at IS NOT NULL),
   CHECK(publication_state<>'UNPROVEN_ARCHIVED' OR (archived_by IS NOT NULL AND archived_at IS NOT NULL AND archive_reason IS NOT NULL))
 );
 CREATE INDEX idx_publications_state ON catalog_publications(publication_state);
@@ -122,6 +127,7 @@ CREATE TABLE artifact_versions (
   created_at TEXT NOT NULL,
   UNIQUE(catalog_artifact_id, blob_id),
   UNIQUE(version_id, sha256),
+  UNIQUE(version_id, sha256, size_bytes),
   FOREIGN KEY(blob_id, sha256, size_bytes) REFERENCES blob_objects(blob_id, sha256, size_bytes)
 );
 CREATE UNIQUE INDEX idx_versions_one_active ON artifact_versions(catalog_artifact_id)
@@ -130,9 +136,12 @@ CREATE INDEX idx_versions_sha ON artifact_versions(sha256);
 CREATE INDEX idx_versions_state ON artifact_versions(version_state);
 
 -- ---------------------------------------------------------------- evidence
+-- Publication provenance only. Branch-specific mirror tables hold the exact
+-- rc27 writer fields so the proof can be reconciled field by field.
 CREATE TABLE publication_evidence (
   evidence_id TEXT PRIMARY KEY,
   version_id TEXT NOT NULL REFERENCES artifact_versions(version_id),
+  publication_id TEXT NOT NULL REFERENCES catalog_publications(publication_id),
   evidence_kind TEXT NOT NULL CHECK(evidence_kind IN ('LEGACY_UPLOAD_PROOF','ACK_V24')),
   evidence_state TEXT NOT NULL DEFAULT 'UNVERIFIED'
     CHECK(evidence_state IN ('UNVERIFIED','VERIFIED','INCOMPLETE','CONFLICT')),
@@ -141,15 +150,60 @@ CREATE TABLE publication_evidence (
   observed_part_key TEXT,
   verified_sha256 TEXT CHECK(verified_sha256 IS NULL OR (length(verified_sha256)=64 AND verified_sha256 NOT GLOB '*[^0-9a-f]*')),
   verified_size_bytes INTEGER CHECK(verified_size_bytes IS NULL OR verified_size_bytes>0),
-  source_ref TEXT NOT NULL,
+  source_ref TEXT NOT NULL,                    -- provenance pointer, never the only proof
   verified_at TEXT,
   created_at TEXT NOT NULL,
   CHECK(evidence_state<>'VERIFIED' OR (observed_destination_id IS NOT NULL AND observed_message_id IS NOT NULL
         AND observed_part_key IS NOT NULL AND verified_sha256 IS NOT NULL AND verified_size_bytes IS NOT NULL)),
-  FOREIGN KEY(version_id, verified_sha256) REFERENCES artifact_versions(version_id, sha256)
+  FOREIGN KEY(version_id, verified_sha256, verified_size_bytes)
+    REFERENCES artifact_versions(version_id, sha256, size_bytes)
 );
 CREATE INDEX idx_pub_evidence_version ON publication_evidence(version_id, evidence_kind, evidence_state);
 CREATE INDEX idx_pub_evidence_hash ON publication_evidence(verified_sha256);
+CREATE INDEX idx_pub_evidence_publication ON publication_evidence(publication_id);
+
+-- ACK_V24 branch: exact mirror of publish_ack_v24 fields.
+CREATE TABLE evidence_ack_v24 (
+  evidence_id TEXT PRIMARY KEY REFERENCES publication_evidence(evidence_id),
+  ack_token TEXT NOT NULL UNIQUE,
+  ack_destination_id INTEGER NOT NULL,
+  ack_message_id INTEGER NOT NULL CHECK(ack_message_id>0),
+  ack_output_id INTEGER NOT NULL,
+  ack_part_key TEXT NOT NULL,
+  ack_name_key TEXT NOT NULL,
+  ack_local_sha256 TEXT NOT NULL CHECK(length(ack_local_sha256)=64 AND ack_local_sha256 NOT GLOB '*[^0-9a-f]*'),
+  ack_size_bytes INTEGER NOT NULL CHECK(ack_size_bytes>0),
+  ack_filename TEXT NOT NULL,
+  ack_at REAL NOT NULL
+);
+
+-- LEGACY_UPLOAD_PROOF branch: exact mirror of receipts + upload_proofs.
+CREATE TABLE evidence_legacy_upload (
+  evidence_id TEXT PRIMARY KEY REFERENCES publication_evidence(evidence_id),
+  receipt_destination_id INTEGER NOT NULL,
+  receipt_message_id INTEGER NOT NULL CHECK(receipt_message_id>0),
+  receipt_part_key TEXT NOT NULL,
+  proof_sha256 TEXT NOT NULL CHECK(length(proof_sha256)=64 AND proof_sha256 NOT GLOB '*[^0-9a-f]*'),
+  proof_size_bytes INTEGER NOT NULL CHECK(proof_size_bytes>0),
+  proof_written_at TEXT
+);
+
+-- SOURCE_ORIGINAL provenance. A generic PASS validation row cannot grant it.
+CREATE TABLE source_origin_evidence (
+  evidence_id TEXT PRIMARY KEY,
+  version_id TEXT NOT NULL,
+  sha256 TEXT NOT NULL CHECK(length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+  generated INTEGER NOT NULL CHECK(generated IN (0,1)),
+  origin_kind TEXT NOT NULL CHECK(origin_kind IN ('OUTPUT_VALIDATION','PROVEN_V2_EQUIVALENT')),
+  output_validation_sha256 TEXT CHECK(output_validation_sha256 IS NULL OR length(output_validation_sha256)=64),
+  result TEXT NOT NULL CHECK(result IN ('PASS','FAIL','INCONCLUSIVE')),
+  evidence_ref TEXT NOT NULL,
+  performer TEXT NOT NULL,
+  validated_at TEXT NOT NULL,
+  FOREIGN KEY(version_id, sha256) REFERENCES artifact_versions(version_id, sha256),
+  CHECK(generated=1 OR origin_kind<>'OUTPUT_VALIDATION' OR output_validation_sha256=sha256)
+);
+CREATE INDEX idx_source_origin_version ON source_origin_evidence(version_id, validated_at);
 
 CREATE TABLE eplan_supported_targets (
   target_id TEXT PRIMARY KEY,
@@ -165,14 +219,15 @@ CREATE TABLE eplan_supported_targets (
   CHECK(target_state<>'RETIRED' OR retired_at IS NOT NULL)
 );
 
+-- Attempts (evidence), not the derived level. PASS/FAIL/INCONCLUSIVE all retained.
 CREATE TABLE validation_evidence (
   evidence_id TEXT PRIMARY KEY,
   version_id TEXT NOT NULL,
   sha256 TEXT NOT NULL CHECK(length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
   validation_type TEXT NOT NULL CHECK(validation_type IN ('STRUCTURAL','EPLAN_IMPORT')),
-  validation_level TEXT NOT NULL
-    CHECK(validation_level IN ('SOURCE_ORIGINAL','GENERATED_UNVERIFIED','STRUCTURAL_ONLY','EPLAN_APPROVED')),
   result TEXT NOT NULL CHECK(result IN ('PASS','FAIL','INCONCLUSIVE')),
+  writer_role TEXT NOT NULL
+    CHECK(writer_role IN ('RUNTIME_STRUCTURAL','AUTHORIZED_OPERATOR','CONTROLLED_EPLAN_RUNNER')),
   validator_name TEXT NOT NULL,
   validator_version TEXT NOT NULL,
   environment TEXT,
@@ -181,21 +236,28 @@ CREATE TABLE validation_evidence (
   eplan_target_id TEXT REFERENCES eplan_supported_targets(target_id),
   validated_at TEXT NOT NULL,
   FOREIGN KEY(version_id, sha256) REFERENCES artifact_versions(version_id, sha256),
-  CHECK(validation_level<>'EPLAN_APPROVED' OR (validation_type='EPLAN_IMPORT' AND result='PASS' AND eplan_target_id IS NOT NULL AND evidence_ref IS NOT NULL)),
-  CHECK(validation_level<>'STRUCTURAL_ONLY' OR (validation_type='STRUCTURAL' AND result='PASS' AND evidence_ref IS NOT NULL))
+  CHECK(validation_type<>'STRUCTURAL' OR writer_role='RUNTIME_STRUCTURAL'),
+  CHECK(validation_type<>'EPLAN_IMPORT' OR writer_role IN ('AUTHORIZED_OPERATOR','CONTROLLED_EPLAN_RUNNER')),
+  CHECK(validation_type<>'EPLAN_IMPORT' OR eplan_target_id IS NOT NULL)
 );
 CREATE INDEX idx_validation_version ON validation_evidence(version_id, validation_type, validated_at);
-CREATE INDEX idx_validation_level ON validation_evidence(validation_level, result);
+CREATE INDEX idx_validation_result ON validation_evidence(result);
 
 CREATE TABLE validation_label_policy (
-  validation_level TEXT PRIMARY KEY
+  policy_id TEXT PRIMARY KEY,
+  validation_level TEXT NOT NULL
     CHECK(validation_level IN ('SOURCE_ORIGINAL','STRUCTURAL_ONLY','EPLAN_APPROVED')),
   customer_label TEXT NOT NULL,
   policy_version INTEGER NOT NULL CHECK(policy_version>0),
   approved_by TEXT NOT NULL,
   approved_at TEXT NOT NULL,
-  active INTEGER NOT NULL DEFAULT 0 CHECK(active IN (0,1))
+  active INTEGER NOT NULL DEFAULT 0 CHECK(active IN (0,1)),
+  retired_at TEXT,
+  UNIQUE(validation_level, policy_version),
+  CHECK(active=0 OR retired_at IS NULL)
 );
+CREATE UNIQUE INDEX idx_label_policy_one_active ON validation_label_policy(validation_level)
+  WHERE active=1;                                -- requires D1 partial-index verification
 
 -- ---------------------------------------------------------------- metadata
 CREATE TABLE artifact_metadata (
@@ -244,7 +306,7 @@ CREATE INDEX idx_quarantine_reason ON catalog_quarantine(reason_code, resolved_a
 
 CREATE TABLE operator_actions (
   action_id TEXT PRIMARY KEY,
-  action_type TEXT NOT NULL CHECK(action_type IN ('QUARANTINE','RESOLVE','WITHDRAW','UNPROVEN_ARCHIVE','RELABEL_POLICY','EPLAN_TARGET_CHANGE','SELECTION_REVIEW')),
+  action_type TEXT NOT NULL CHECK(action_type IN ('QUARANTINE','RESOLVE','WITHDRAW','UNPROVEN_ARCHIVE','RELABEL_POLICY','EPLAN_TARGET_CHANGE','SELECTION_REVIEW','TIMESTAMP_APPROVAL')),
   entity_type TEXT NOT NULL,
   entity_id TEXT NOT NULL,
   actor_ref TEXT NOT NULL,
@@ -321,6 +383,15 @@ CREATE TABLE catalog_sync_events (
 );
 CREATE INDEX idx_sync_events_entity ON catalog_sync_events(entity_type, entity_id, event_seq);
 
+-- Retention is measured/configurable; the logical contract is enforced here.
+CREATE TABLE catalog_sync_state (
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  high_watermark_seq INTEGER NOT NULL DEFAULT 0 CHECK(high_watermark_seq>=0),
+  pruned_through_seq INTEGER NOT NULL DEFAULT 0
+    CHECK(pruned_through_seq>=0 AND pruned_through_seq<=high_watermark_seq)
+);
+INSERT OR IGNORE INTO catalog_sync_state(id) VALUES(1);
+
 CREATE TABLE catalog_snapshots (
   snapshot_id TEXT PRIMARY KEY,
   schema_version INTEGER NOT NULL,
@@ -330,14 +401,15 @@ CREATE TABLE catalog_snapshots (
   data_watermark_seq INTEGER NOT NULL,
   total_bytes INTEGER NOT NULL CHECK(total_bytes>=0),
   manifest_sha256 TEXT NOT NULL CHECK(length(manifest_sha256)=64),
-  minimum_client_version INTEGER NOT NULL,
+  -- canonical cross-platform version: MAJOR.MINOR.PATCH.BUILD
+  minimum_client_version TEXT NOT NULL CHECK(minimum_client_version GLOB '[0-9]*.[0-9]*.[0-9]*.[0-9]*'),
   snapshot_state TEXT NOT NULL CHECK(snapshot_state IN ('BUILDING','READY','RETIRED','FAILED'))
 );
 
 CREATE TABLE catalog_snapshot_shards (
   snapshot_id TEXT NOT NULL REFERENCES catalog_snapshots(snapshot_id),
   shard_number INTEGER NOT NULL CHECK(shard_number>=0),
-  object_key TEXT NOT NULL,
+  object_key TEXT NOT NULL,                     -- INTERNAL only, never in DTO
   sha256 TEXT NOT NULL CHECK(length(sha256)=64),
   size_bytes INTEGER NOT NULL CHECK(size_bytes>=0),
   row_count INTEGER NOT NULL CHECK(row_count>=0),
@@ -350,7 +422,7 @@ CREATE TABLE catalog_delta_batches (
   from_seq INTEGER NOT NULL,
   to_seq INTEGER NOT NULL,
   schema_version INTEGER NOT NULL,
-  minimum_client_version INTEGER NOT NULL,
+  minimum_client_version TEXT NOT NULL CHECK(minimum_client_version GLOB '[0-9]*.[0-9]*.[0-9]*.[0-9]*'),
   event_count INTEGER NOT NULL CHECK(event_count>=0),
   total_bytes INTEGER NOT NULL CHECK(total_bytes>=0),
   manifest_sha256 TEXT NOT NULL CHECK(length(manifest_sha256)=64),
@@ -359,15 +431,51 @@ CREATE TABLE catalog_delta_batches (
 );
 
 -- ---------------------------------------------------------------- views
+-- Branch identity: compare every field of the evidence branch mirror to the
+-- private publication tuple, the PRIMARY product part key and the version.
+CREATE VIEW v_evidence_branch_identity AS
+SELECT e.evidence_id, e.version_id, e.publication_id, e.evidence_kind, e.evidence_state,
+  e.verified_sha256, e.verified_size_bytes,
+  cp.destination_id AS pub_destination_id,
+  cp.destination_message_id AS pub_message_id,
+  (SELECT p.eplan_part_key FROM artifact_product_links l
+     JOIN products p ON p.product_id=l.product_id
+     WHERE l.catalog_artifact_id=cp.catalog_artifact_id AND l.relation_type='PRIMARY' LIMIT 1) AS primary_part_key,
+  av.sha256 AS version_sha256,
+  av.size_bytes AS version_size,
+  COALESCE(ka.ack_destination_id, ku.receipt_destination_id) AS branch_destination_id,
+  COALESCE(ka.ack_message_id, ku.receipt_message_id) AS branch_message_id,
+  COALESCE(ka.ack_part_key, ku.receipt_part_key) AS branch_part_key,
+  COALESCE(ka.ack_local_sha256, ku.proof_sha256) AS branch_sha256,
+  COALESCE(ka.ack_size_bytes, ku.proof_size_bytes) AS branch_size
+FROM publication_evidence e
+JOIN catalog_publications cp ON cp.publication_id=e.publication_id
+JOIN artifact_versions av ON av.version_id=e.version_id AND av.catalog_artifact_id=cp.catalog_artifact_id
+LEFT JOIN evidence_ack_v24 ka ON ka.evidence_id=e.evidence_id
+LEFT JOIN evidence_legacy_upload ku ON ku.evidence_id=e.evidence_id;
+
+CREATE VIEW v_evidence_valid AS
+SELECT * FROM v_evidence_branch_identity
+WHERE evidence_state='VERIFIED'
+  AND branch_destination_id=pub_destination_id
+  AND branch_message_id=pub_message_id
+  AND branch_part_key=primary_part_key
+  AND branch_sha256=version_sha256
+  AND branch_size=version_size
+  AND verified_sha256=branch_sha256
+  AND verified_size_bytes=branch_size;
+
 CREATE VIEW v_publication_proof_status AS
-SELECT version_id,
-  COALESCE(MAX(CASE WHEN evidence_state='VERIFIED' THEN 1 ELSE 0 END),0) AS has_verified,
-  COALESCE(MAX(CASE WHEN evidence_state IN ('INCOMPLETE','CONFLICT') THEN 1 ELSE 0 END),0) AS has_bad,
-  COUNT(DISTINCT CASE WHEN evidence_state='VERIFIED' THEN verified_sha256 END) AS verified_sha_count,
-  COUNT(DISTINCT CASE WHEN evidence_state='VERIFIED' THEN verified_size_bytes END) AS verified_size_count,
-  COUNT(DISTINCT CASE WHEN evidence_state='VERIFIED' THEN evidence_kind END) AS verified_kind_count
-FROM publication_evidence
-GROUP BY version_id;
+SELECT av.version_id,
+  COALESCE(MAX(CASE WHEN vi.evidence_id IS NOT NULL THEN 1 ELSE 0 END),0) AS has_verified_valid,
+  COALESCE(MAX(CASE WHEN e.evidence_id IS NOT NULL AND vi.evidence_id IS NULL THEN 1 ELSE 0 END),0) AS has_bad,
+  COUNT(DISTINCT CASE WHEN vi.evidence_id IS NOT NULL THEN e.evidence_kind END) AS valid_kind_count,
+  COUNT(DISTINCT CASE WHEN vi.evidence_id IS NOT NULL THEN vi.branch_sha256 END) AS valid_sha_count,
+  COUNT(DISTINCT CASE WHEN vi.evidence_id IS NOT NULL THEN vi.branch_size END) AS valid_size_count
+FROM artifact_versions av
+LEFT JOIN publication_evidence e ON e.version_id=av.version_id
+LEFT JOIN v_evidence_valid vi ON vi.evidence_id=e.evidence_id
+GROUP BY av.version_id;
 
 CREATE VIEW v_latest_validation AS
 SELECT e.* FROM validation_evidence e
@@ -377,20 +485,42 @@ WHERE NOT EXISTS (
     AND (x.validated_at>e.validated_at OR (x.validated_at=e.validated_at AND x.evidence_id>e.evidence_id))
 );
 
-CREATE VIEW v_validation_visible AS
-SELECT l.version_id, l.validation_level, l.validation_type
-FROM v_latest_validation l
-LEFT JOIN validation_label_policy lp
-  ON lp.validation_level=l.validation_level AND lp.active=1
-LEFT JOIN eplan_supported_targets t
-  ON t.target_id=l.eplan_target_id AND t.target_state='ACTIVE'
-WHERE l.result='PASS' AND (
-  l.validation_level='SOURCE_ORIGINAL'
-  OR (l.validation_level='STRUCTURAL_ONLY' AND l.validation_type='STRUCTURAL' AND lp.validation_level IS NOT NULL)
-  OR (l.validation_level='EPLAN_APPROVED' AND l.validation_type='EPLAN_IMPORT' AND t.target_id IS NOT NULL)
+CREATE VIEW v_latest_source_origin AS
+SELECT e.* FROM source_origin_evidence e
+WHERE NOT EXISTS (
+  SELECT 1 FROM source_origin_evidence x
+  WHERE x.version_id=e.version_id
+    AND (x.validated_at>e.validated_at OR (x.validated_at=e.validated_at AND x.evidence_id>e.evidence_id))
 );
 
-CREATE VIEW v_blocking_quarantine AS
+-- Derived level. A newer same-type FAIL supersedes an earlier PASS because only
+-- the latest row per (version, validation_type) is considered.
+CREATE VIEW v_validation_level AS
+SELECT av.version_id,
+  CASE
+    WHEN EXISTS (SELECT 1 FROM v_latest_validation l
+                 JOIN eplan_supported_targets t ON t.target_id=l.eplan_target_id AND t.target_state='ACTIVE'
+                 WHERE l.version_id=av.version_id AND l.validation_type='EPLAN_IMPORT' AND l.result='PASS') THEN 'EPLAN_APPROVED'
+    WHEN EXISTS (SELECT 1 FROM v_latest_source_origin s
+                 WHERE s.version_id=av.version_id AND s.result='PASS' AND s.generated=0
+                   AND (s.origin_kind='PROVEN_V2_EQUIVALENT'
+                        OR (s.origin_kind='OUTPUT_VALIDATION' AND s.output_validation_sha256=s.sha256))) THEN 'SOURCE_ORIGINAL'
+    WHEN EXISTS (SELECT 1 FROM v_latest_validation l
+                 WHERE l.version_id=av.version_id AND l.validation_type='STRUCTURAL' AND l.result='PASS') THEN 'STRUCTURAL_ONLY'
+    ELSE 'GENERATED_UNVERIFIED'
+  END AS validation_level
+FROM artifact_versions av;
+
+CREATE VIEW v_validation_visible AS
+SELECT l.version_id, l.validation_level
+FROM v_validation_level l
+LEFT JOIN validation_label_policy lp
+  ON lp.validation_level=l.validation_level AND lp.active=1
+WHERE l.validation_level='SOURCE_ORIGINAL'
+   OR (l.validation_level='STRUCTURAL_ONLY' AND lp.policy_id IS NOT NULL)
+   OR (l.validation_level='EPLAN_APPROVED' AND lp.policy_id IS NOT NULL);
+
+CREATE VIEW v_quarantine_blocking AS
 SELECT entity_type, entity_id FROM catalog_quarantine WHERE resolved_at IS NULL;
 
 CREATE VIEW v_catalog_searchable AS
@@ -404,14 +534,17 @@ JOIN artifact_product_links l
   ON l.catalog_artifact_id=ca.catalog_artifact_id AND l.relation_type='PRIMARY'
 JOIN v_publication_proof_status ps ON ps.version_id=av.version_id
 WHERE ca.lifecycle_state='ACTIVE'
-  AND ps.has_verified=1 AND ps.has_bad=0
-  AND (ps.verified_kind_count<2 OR (ps.verified_sha_count=1 AND ps.verified_size_count=1))
+  AND ps.has_verified_valid=1 AND ps.has_bad=0
+  AND (ps.valid_kind_count<2 OR (ps.valid_sha_count=1 AND ps.valid_size_count=1))
   AND EXISTS (SELECT 1 FROM v_validation_visible vv WHERE vv.version_id=av.version_id)
   AND NOT EXISTS (
-    SELECT 1 FROM v_blocking_quarantine q
+    SELECT 1 FROM v_quarantine_blocking q
     WHERE (q.entity_type='artifact' AND q.entity_id=ca.catalog_artifact_id)
        OR (q.entity_type='publication' AND q.entity_id=cp.publication_id)
-       OR (q.entity_type='version' AND q.entity_id=av.version_id));
+       OR (q.entity_type='version' AND q.entity_id=av.version_id)
+       OR (q.entity_type='evidence' AND q.entity_id IN (SELECT evidence_id FROM publication_evidence WHERE version_id=av.version_id))
+       OR (q.entity_type='product' AND q.entity_id=l.product_id)
+       OR (q.entity_type='metadata' AND q.entity_id=ca.catalog_artifact_id));
 
 CREATE VIEW v_catalog_downloadable AS
 SELECT s.catalog_artifact_id, s.version_id, s.product_id
@@ -422,6 +555,38 @@ JOIN blob_objects b
 WHERE b.object_state='AVAILABLE'
   AND b.verified_sha256=av.sha256 AND b.verified_size_bytes=av.size_bytes;
 
+-- Selection candidates: only trusted timestamp (ACK ack_at). Legacy-only records
+-- have no trusted time and therefore cannot be auto-selected.
+CREATE VIEW v_selection_candidates AS
+SELECT cp.catalog_artifact_id, av.version_id, l.product_id,
+       cp.published_at, cp.destination_id, cp.destination_message_id
+FROM catalog_artifacts ca
+JOIN catalog_publications cp
+  ON cp.catalog_artifact_id=ca.catalog_artifact_id AND cp.publication_state='RECORDED'
+JOIN artifact_versions av
+  ON av.catalog_artifact_id=ca.catalog_artifact_id AND av.version_state='ACTIVE'
+JOIN artifact_product_links l
+  ON l.catalog_artifact_id=ca.catalog_artifact_id AND l.relation_type='PRIMARY'
+WHERE cp.published_at_source='ACK_V24_ACK_AT' AND cp.published_at IS NOT NULL
+  AND EXISTS (SELECT 1 FROM v_catalog_searchable s WHERE s.version_id=av.version_id);
+
+-- Does not expose an invalid selection as SELECTED.
 CREATE VIEW v_product_current_selection AS
-SELECT p.product_id, s.selected_version_id, s.selection_state, s.policy_version
-FROM products p LEFT JOIN product_current_selection s ON s.product_id=p.product_id;
+SELECT s.product_id,
+  CASE WHEN s.selected_version_id IS NOT NULL AND EXISTS (
+         SELECT 1 FROM v_catalog_searchable cs
+         WHERE cs.version_id=s.selected_version_id AND cs.product_id=s.product_id)
+       THEN s.selected_version_id ELSE NULL END AS selected_version_id,
+  CASE WHEN s.selected_version_id IS NOT NULL AND EXISTS (
+         SELECT 1 FROM v_catalog_searchable cs
+         WHERE cs.version_id=s.selected_version_id AND cs.product_id=s.product_id)
+       THEN 'SELECTED' ELSE 'REVIEW_REQUIRED' END AS selection_state,
+  s.policy_version
+FROM product_current_selection s;
+
+-- Delta membership is the half-open event range; replay is idempotent through
+-- UNIQUE(entity_type, entity_id, entity_revision).
+CREATE VIEW v_delta_batch_events AS
+SELECT b.batch_id, e.event_seq, e.event_id
+FROM catalog_delta_batches b
+JOIN catalog_sync_events e ON e.event_seq>b.from_seq AND e.event_seq<=b.to_seq;

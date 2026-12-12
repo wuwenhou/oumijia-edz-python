@@ -90,32 +90,41 @@ Response:
 `GET /api/v1/catalog/{catalog_artifact_id}` → artifact detail with the same fields plus:
 ```json
 { "related_products": [ {"product_id": "...", "part_key": "...", "relation_type": "RELATED"} ],
-  "versions": [ {"version_id": "...", "is_current": true, "validation_level": "...", "availability": "...", "sha256": "...", "size_bytes": 0} ] }
+  "versions": [ {"version_id": "...", "validation_level": "...", "validation_label": "...", "availability": "...", "sha256": "...", "size_bytes": 0} ],
+  "product_selection": [ {"product_id": "...", "selection_state": "SELECTED|REVIEW_REQUIRED", "selected_version_id": "<opaque|null>", "policy_version": 1} ] }
 ```
 `version_id` identifies one immutable content instance. `publication_id` identifies the publication sidecar (1:1 with the artifact in release 1). Neither is derived from Telegram IDs.
+
+There is no artifact-level `is_current` flag. D-04 selection is per exact product (an artifact may have RELATED product links), so current status is returned as `product_selection` entries; an invalid stored pointer is reported as `REVIEW_REQUIRED` with a null `selected_version_id`.
 
 ## 6. Download
 
 ### 6.1 Create
-`POST /api/v1/downloads` with `Idempotency-Key`.
+`POST /api/v1/downloads` with `Idempotency-Key` (required).
 ```json
 request:  { "version_id": "<opaque>" }
-response: { "download_id": "<opaque>", "state": "RESERVED", "expires_at": "...", "url": null }
+response: { "download_id": "<opaque>", "state": "RESERVED|DOWNLOADING", "expires_at": "...", "url": null }
 ```
-If the version is not download-capable:
-- `403 LICENSE_REQUIRED` when the license server denies,
-- `409 NOT_DOWNLOADABLE` when availability/eligibility is not satisfied,
-- `503 CACHE_PENDING` when `PENDING_CACHE` (retry later).
+Deterministic sequence:
+1. Reject unknown/invalid key → `400 INVALID_REQUEST`.
+2. Authenticate → `401`, authorize customer key → `403 FORBIDDEN`.
+3. Unknown version → `404 NOT_FOUND`.
+4. Eligibility/availability check (`v_catalog_downloadable`, not withdrawn/quarantined) → `409 NOT_DOWNLOADABLE`.
+5. License Server reserve → `403 LICENSE_REQUIRED` on denial.
+6. If the blob is `PENDING_CACHE` after all of the above → `503 CACHE_PENDING`.
+7. Otherwise reserve quota (idempotent), sign a short-lived URL and return `201` with `state=DOWNLOADING` and the URL. If signing must be deferred, return `202` with `state=RESERVED` and no URL.
+
+Error precedence is exactly the numbered order above: a request that fails an earlier step never reports a later error. Retrying the same `Idempotency-Key` returns the stored outcome (same `download_id`, no second reservation); it never re-charges.
 
 ### 6.2 Presigned URL
-When authorized, the same call (or `GET /api/v1/downloads/{id}`) returns:
+When authorized, the create call, or `GET /api/v1/downloads/{id}` once `state=DOWNLOADING`, returns:
 ```json
 { "download_id": "...", "state": "DOWNLOADING",
   "url": "https://<r2-host>/<object>?<signed>", "url_expires_at": "...",
   "expected_sha256": "<64hex>", "expected_size_bytes": 123456,
   "content_disposition_filename": "example.edz" }
 ```
-The URL is a bearer secret: it is returned once, never stored in D1, snapshots, logs or download history, and never forwarded across an unapproved redirect. A retry obtains a fresh URL under the same idempotency reservation.
+If the URL expired, `GET` issues a fresh URL under the **same** reservation (no new quota hold). The URL is a bearer secret: returned once, never stored in D1, snapshots, logs or download history, never forwarded across an unapproved redirect.
 
 ### 6.3 Completion
 `POST /api/v1/downloads/{id}/commit` `{ "sha256": "<64hex>", "size_bytes": 123456 }`
@@ -140,26 +149,30 @@ Not exposed to customers. Draft interface (see D1 design §12): reserve / commit
   "data_watermark": "<opaque>",
   "total_bytes": 0,
   "manifest_sha256": "<64hex>",
-  "minimum_client_version": 1,
-  "shards": [ { "shard_number": 0, "object_key": "catalog-snapshots/v3/<id>/shard-00000.sqlite.zst", "sha256": "<64hex>", "size_bytes": 0, "row_count": 0 } ] }
+  "minimum_client_version": "0.8.0.8",
+  "shards": [ { "shard_number": 0, "sha256": "<64hex>", "size_bytes": 0, "row_count": 0 } ] }
 ```
-`data_watermark` is opaque to clients; the raw D1 sequence is never exposed.
+`data_watermark` is opaque to clients; the raw D1 sequence is never exposed. `minimum_client_version` is the canonical 4-part string `MAJOR.MINOR.PATCH.BUILD`, compared numerically part by part.
+
+Shard retrieval: `GET /api/v1/catalog/snapshot/{snapshot_id}/shards/{shard_number}` returns `{ "url": "<short-lived signed URL>", "url_expires_at": "...", "sha256": "<64hex>", "size_bytes": 0 }`. Storage object keys are never exposed; the client requests by snapshot id + shard number and verifies SHA-256 and size before use.
 
 ## 9. Delta events
 
 `GET /api/v1/catalog/deltas?cursor=<opaque>`
 ```json
 { "batch_id": "<opaque>", "base_snapshot_id": "<opaque>", "from_watermark": "<opaque>", "to_watermark": "<opaque>",
-  "schema_version": 3, "minimum_client_version": 1, "event_count": 0, "total_bytes": 0, "manifest_sha256": "<64hex>",
+  "schema_version": 3, "minimum_client_version": "0.8.0.8", "event_count": 0, "total_bytes": 0, "manifest_sha256": "<64hex>",
   "events": [ { "event_id": "<opaque>", "entity_type": "catalog_artifact|version|product|selection",
                 "entity_id": "<opaque>", "entity_revision": 1,
                 "operation": "UPSERT|TOMBSTONE", "payload": { }, "schema_version": 3 } ] }
 ```
-Rules: apply transactionally; reject if `base_snapshot_id` differs from the installed snapshot; tombstone requires a reason code in the payload; never hard-delete local history without a tombstone; on `410 SNAPSHOT_REQUIRED` download the full snapshot and atomically swap.
+Rules: a batch covers exactly the half-open event range between `from_watermark` and `to_watermark`; apply transactionally and idempotently (a replayed batch or replayed event must not duplicate a revision); reject if `base_snapshot_id` differs from the installed snapshot; tombstone requires a reason code in the payload; never hard-delete local history without a tombstone; on `410 SNAPSHOT_REQUIRED` download the full snapshot and atomically swap.
 
 ## 10. Cursor
 
-Opaque, authenticated token bound to `{snapshot_id, watermark, schema_version, expiry}`. Clients treat it as bytes: never parse, never construct, never reuse across schemas. Expired/unknown cursor → `410 SNAPSHOT_REQUIRED`.
+Opaque, authenticated token bound to `{snapshot_id, watermark, schema_version, expiry}`. Clients treat it as bytes: never parse, never construct, never reuse across schemas.
+
+Expiry and recovery: a cursor is invalid when it is expired, unknown, bound to a retired snapshot, or older than the oldest retained delta (server `pruned_through_seq`). Any invalid cursor returns `410 SNAPSHOT_REQUIRED` with the latest snapshot manifest. Recovery is: fetch manifest → fetch shards through the shard retrieval endpoint → verify SHA-256/size → apply atomically (interruption leaves the previous catalog usable) → resume deltas from the new snapshot.
 
 ## 11. Error codes
 

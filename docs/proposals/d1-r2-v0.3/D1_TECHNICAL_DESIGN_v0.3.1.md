@@ -5,6 +5,7 @@
 - **Base:** `coord/phase-1-6-reconciliation` @ `2e57272` (D1/R2 v0.3 + Phase 1.7 Coordinator Review)
 - **Supersedes:** `D1_TECHNICAL_DESIGN_v0.3.md` (kept unchanged)
 - **Companions:** `API_DTO_CONTRACT_v0.3.md`, `d1/0002_catalog_schema_v0.3.sql` (proposal only)
+- **Revision 2 (Phase 1.9C):** reconciled against `PHASE1_8_BACKEND_COORDINATOR_REVIEW.md`. Every coordinator finding is mapped in §16.
 - **Deployment status:** No D1 database, Worker, R2 bucket, paid Cloudflare resource, production service or live data created or changed.
 
 This revision resolves the ten Coordinator review items C1-C10 and re-checks every GAP from the v0.2 schema audit and the Phase 1.7 review. Items that require disposable D1 testing remain **BLOCKED** and are not claimed as resolved.
@@ -117,7 +118,16 @@ Both must be complete and must agree on destination, message, part key, SHA-256 
 
 Accepted evidence rows are append-only. Corrections are new reconciliation evidence rows referencing the old `source_ref`; an accepted row is never updated or deleted. Evidence state transitions are limited to `UNVERIFIED → VERIFIED | INCOMPLETE | CONFLICT` and are recorded by an ingestion service identity, never by an operator directly.
 
-### 5.5 What evidence proves
+### 5.5 SQL binding (Phase 1.9C)
+
+`source_ref` is never the only proof. The SQL candidate stores the exact rc27 writer fields in branch mirror tables:
+
+- `evidence_ack_v24` mirrors `publish_ack_v24`: token, destination, message, output, part key, name key, local SHA-256, size, filename, ack time.
+- `evidence_legacy_upload` mirrors the upload receipt tuple and `upload_proofs`: destination, message, part key, proof SHA-256, proof size.
+
+`publication_evidence.publication_id` binds each evidence row to the private publication tuple. The composite foreign key `(version_id, verified_sha256, verified_size_bytes)` binds the verified evidence to the version SHA **and size**. The canonical view `v_evidence_valid` compares every branch field against the private tuple, the PRIMARY product part key, the version SHA and the version size; `v_publication_proof_status` accepts a version only when at least one branch is valid, no branch is invalid (unverified, incomplete or conflicting), and (when both kinds exist) all valid branches agree on SHA and size.
+
+### 5.6 What evidence proves
 
 Both branches prove **upload + recorded hash + size** only. They never prove structural validity or a successful EPLAN import.
 
@@ -132,7 +142,21 @@ Both branches prove **upload + recorded hash + size** only. They never prove str
 
 `output_validation.approval` free text, receipts, ACKs and proofs are never validation evidence.
 
-Label policy record (operator-only): `validation_level`, `customer_label`, `policy_version`, `approved_by`, `approved_at`, `active`.
+### 6.0 Attempts are stored; the level is derived (Phase 1.9C)
+
+`validation_evidence` stores **attempts** (`validation_type`, `result` PASS/FAIL/INCONCLUSIVE, validator, version, performer, timestamp) and never a customer-visible level. All attempts are retained append-only. `v_latest_validation` keeps the latest row per `(version_id, validation_type)`, so a newer FAIL of the same type supersedes an earlier PASS for visibility while history remains.
+
+The derived level (`v_validation_level`):
+1. `EPLAN_APPROVED` only if the latest EPLAN_IMPORT attempt is PASS and references an ACTIVE `eplan_supported_targets` row;
+2. else `SOURCE_ORIGINAL` only if the latest `source_origin_evidence` is PASS with `generated = 0` and an exact output-validation SHA (or a documented `PROVEN_V2_EQUIVALENT` reference); this outranks `STRUCTURAL_ONLY` because structural validation is meaningful only for generated outputs;
+3. else `STRUCTURAL_ONLY` only if the latest STRUCTURAL attempt is PASS;
+4. else `GENERATED_UNVERIFIED`.
+
+A generic PASS row in `validation_evidence` can never grant `SOURCE_ORIGINAL`; that level depends on `source_origin_evidence` bound to the exact version SHA.
+
+Writer roles are constrained in SQL: `STRUCTURAL` evidence only by `RUNTIME_STRUCTURAL`; `EPLAN_IMPORT` only by `AUTHORIZED_OPERATOR` or `CONTROLLED_EPLAN_RUNNER`. Performer identity stays private.
+
+Label policy is versioned by `(validation_level, policy_version)`; a unique partial index allows at most one active policy per level and retired rows remain for audit: `policy_id`, `validation_level`, `customer_label`, `policy_version`, `approved_by`, `approved_at`, `active`, `retired_at`.
 
 ## 7. Writer authorization (C4) and EPLAN matrix (C5)
 
@@ -154,27 +178,32 @@ Only authorized operators add/retire targets (audited in `operator_actions`). An
 ## 8. Current/default selection (C6)
 
 - Selection is at the exact product level (`product_current_selection.product_id` UNIQUE).
-- Candidate set: only versions passing publication proof, identity, conflict, lifecycle and validation visibility gates.
-- Every candidate must have a trusted `published_at`. Source per branch:
-  - `ACK_V24`: `publish_ack_v24.ack_at` (recorded in the ACK transaction).
-  - `LEGACY_UPLOAD_PROOF`: none exists → the product is `REVIEW_REQUIRED`, never guessed from `publish.updated_at`.
-- Ordering: latest `published_at`, then **numeric** `destination_id`, then **numeric** `destination_message_id` (integers, not decimal strings).
+- Candidate set (`v_selection_candidates`): only versions passing publication proof, identity, conflict, lifecycle and validation visibility gates, and belonging to that exact product's `PRIMARY` artifact link.
+- Trusted timestamp:
+  - `ACK_V24`: `publish_ack_v24.ack_at` is the only automatically trusted source (`published_at_source='ACK_V24_ACK_AT'`).
+  - `LEGACY_UPLOAD_PROOF`: no trustworthy timestamp exists → the product is `REVIEW_REQUIRED`, never guessed from `publish.updated_at`.
+  - An operator-entered timestamp (`OPERATOR_RECORDED_APPROVED`) requires explicit approval actor/time and is **not** automatically equivalent to ACK time; it is never used for automatic ordering unless the Owner approves that policy (see §16, F-P1-1).
+- Ordering: latest trusted `published_at`, then **numeric** `destination_id`, then **numeric** `destination_message_id` (SQL columns are INTEGER, so ordering is numeric by construction).
 - If any candidate cannot be ordered, `REVIEW_REQUIRED`. History is never deleted; selection is a pointer.
+- The read view `v_product_current_selection` returns `SELECTED` and the selected id only when the stored pointer is a searchable version of that exact product; otherwise it returns `REVIEW_REQUIRED` with a null selection.
 - Windows consumes the server selection and never recomputes private tie-breaks.
 
 ## 9. Canonical eligibility projections (C7)
 
 Views are the single source of truth (definitions in `d1/0002_catalog_schema_v0.3.sql`):
 
-1. `v_publication_proof_status` — per version: has a VERIFIED branch, has any INCOMPLETE/CONFLICT branch, distinct verified SHA/size/kind counts → acceptable = `has_verified=1 AND has_bad=0 AND (verified_kind_count<2 OR (sha_count=1 AND size_count=1))`.
-2. `v_latest_validation` — latest per `(version_id, validation_type)` by `validated_at` then `evidence_id`.
-3. `v_validation_visible` — latest PASS allowed by level policy + active label policy + active EPLAN target.
-4. `v_blocking_quarantine` — unresolved quarantine rows with blocking reason codes.
-5. `v_catalog_searchable` — active artifact, RECORDED publication, exactly one PRIMARY product link, acceptable proof, visible validation, no blocking quarantine.
+1. `v_evidence_branch_identity` / `v_evidence_valid` — every branch field compared to the private publication tuple, the PRIMARY product part key, version SHA and version size.
+2. `v_publication_proof_status` — per version: valid verified branch, bad branch, agreement across kinds.
+3. `v_latest_validation` / `v_latest_source_origin` / `v_validation_level` / `v_validation_visible` — latest attempts, derived level, visibility by active label policy.
+4. `v_quarantine_blocking` — unresolved quarantine rows.
+5. `v_catalog_searchable` — active artifact, RECORDED publication, PRIMARY product link, acceptable proof, visible validation, and **no blocking quarantine for artifact, publication, version, evidence, product or metadata**.
 6. `v_catalog_downloadable` — searchable + active version + blob `AVAILABLE` with `verified_sha256 = sha256` and `verified_size_bytes = size_bytes`.
-7. `v_product_current_selection` — selection pointer or REVIEW_REQUIRED.
+7. `v_selection_candidates` / `v_product_current_selection` — trusted-timestamp candidates and a validated selection projection.
+8. `v_delta_batch_events` — batch membership by half-open event range.
 
-Rules: SEARCHABLE may be true with R2 `PENDING_CACHE`; DOWNLOADABLE requires `AVAILABLE` plus verified SHA/size; final authorization is still a License Server decision and is not implied by these views. A blocking quarantine makes a candidate ineligible in these views; there is no mutable boolean that can override it.
+Quarantine scope: a quarantine row on any of the six entity types blocks the catalog record as follows: `artifact` and `metadata` block by artifact id; `publication` by publication id; `version` and `evidence` by version (evidence = any evidence row of that version); `product` by the PRIMARY product id. RELATED-product quarantine hides that relation only and is reported in the DTO, not silently dropped.
+
+Rules: SEARCHABLE may be true with R2 `PENDING_CACHE`; DOWNLOADABLE requires `AVAILABLE` plus verified SHA/size; final authorization is still a License Server decision and is not implied by these views. There is no mutable boolean that can override quarantine.
 
 ## 10. Unified blob state machine (C8)
 
@@ -189,7 +218,10 @@ Customer availability projection: `AVAILABLE` → `AVAILABLE`; `UPLOAD_PENDING|U
 ## 11. Snapshot, delta, retention and compression (C9)
 
 - Manifest fields: `catalog_schema_version`, `snapshot_id`, `generated_at`, `record_count`, `previous_snapshot_id`, `data_watermark`, byte size, SHA-256, `minimum_client_version`, shard list.
+- **`minimum_client_version` is one canonical cross-platform format:** a normalized 4-part version string `MAJOR.MINOR.PATCH.BUILD` (e.g. `0.8.0.8`), compared numerically part by part after zero-padding. SQL, DTO, snapshot manifest and the Windows client must all use this string; no integer version remains.
 - Cursor: opaque, HMAC-signed token `{snapshot_id, watermark, schema_version, expiry}`; raw `event_seq` never exposed.
+- **Monotonic watermark under retention:** `catalog_sync_state.high_watermark_seq` is the only source of new event sequence numbers; old events may be pruned only from the low end (`pruned_through_seq`) and the newest event is never pruned, so a sequence number is never reused. `INTEGER PRIMARY KEY` rowid reuse alone is not a retention policy.
+- **Delta membership:** a batch covers exactly the half-open event range `(from_seq, to_seq]` (`v_delta_batch_events`). Replaying a batch is idempotent because `UNIQUE(entity_type, entity_id, entity_revision)` rejects a duplicate revision; tombstone events carry a reason in the payload.
 - Delta expires when its base snapshot is retired or the cursor is older than the oldest retained delta; the API answers `410 SNAPSHOT_REQUIRED` with the latest snapshot manifest.
 - Retention policy (not arbitrary): keep every snapshot referenced by a supported client version; retain deltas while their base snapshot is retained and until all supported clients can catch up. Exact numeric retention stays a configuration parameter pending measured storage/cost data.
 - Compression: `.sqlite.zst` requires a vetted Windows Zstandard implementation (pinned version, packaged, verified). If the Windows product cannot ship one, release 1 must use a format already supported (e.g. deflate/zip). Decision **BLOCKED** on Windows capability test.
@@ -240,3 +272,30 @@ The SQL candidate `d1/0002_catalog_schema_v0.3.sql` contains: reference/identity
 ## 15. Acceptance
 
 A PASS requires SQL/source/test evidence. This document is a design proposal: it does not claim D1 behavior. Remaining BLOCKED items: disposable D1 benchmark, snapshot concurrency proof, Windows zstd/.NET provider tests, License Server existence/interface, image-to-source provenance.
+
+## 16. Phase 1.9C traceability matrix
+
+Status legend: PASS = addressed with source/SQL/test evidence at the SQLite-prototype level; GAP = still incomplete; BLOCKED = cannot be verified without external authorization or capability. `D1-specific behavior remains BLOCKED for every row.`
+
+| Finding (Coordinator review) | Design | SQL object | API DTO | Test | Status |
+|---|---|---|---|---|---|
+| F-P0-1 Publication proof binding | §5.5 | `publication_evidence.publication_id`, composite FK `(version_id, verified_sha256, verified_size_bytes)`, `evidence_ack_v24`, `evidence_legacy_upload`, `v_evidence_branch_identity`, `v_evidence_valid`, `v_publication_proof_status` | §4-5 | T01, T02a, T02b, T03, T13 | PASS |
+| F-P0-2 SOURCE_ORIGINAL provenance | §6.0 | `source_origin_evidence`, `v_latest_source_origin`, `v_validation_level` | §3.1 | T04 | PASS |
+| F-P0-3 Quarantine enforcement (6 types) | §9 | `v_quarantine_blocking`, `v_catalog_searchable` | §5 | T05a-f | PASS |
+| F-P0-4 Product-current selection validation | §8 | `v_selection_candidates`, `v_product_current_selection` | §5 | T06, T07 | PASS |
+| F-P1-1 Trusted `published_at` | §8 | `catalog_publications.published_at_source` CHECK, `v_selection_candidates` | §8 | T15 | PASS |
+| F-P1-2 PASS/FAIL history, latest wins | §6.0 | `validation_evidence`, `v_latest_validation`, `v_validation_level` | §3.1 | T08 | PASS |
+| F-P1-3 Label policy versioning | §6.0 | `validation_label_policy` + unique active partial index | §3.1 | T09 | PASS |
+| F-P1-4 Validation writer path | §7.1 | `validation_evidence.writer_role` CHECKs | §3.1 | T16 | PASS |
+| F-P1-5 Snapshot shard retrieval | §11 | `catalog_snapshot_shards.object_key` internal only | §8 | T10 | PASS |
+| F-P1-6 Client version format | §11 | `minimum_client_version TEXT` 4-part CHECK | §8-9 | T11 | PASS |
+| F-P1-7 Product-scoped current flag | §8 | removed `artifact_versions.is_current`; `product_current_selection` | §5 | T06 | PASS |
+| F-P1-8 Download reservation sequence | §12 | n/a (License Server boundary) | §6-7 | T17 | PASS (DTO), BLOCKED (License Server) |
+| F-P2-1 Delta/event mapping + retention | §11 | `catalog_sync_state`, `v_delta_batch_events`, `catalog_delta_batches` | §9-10 | T12, T14 | PASS (logical contract) |
+| F-P2-2 Cursor expiry/recovery | §11 | `catalog_sync_state.pruned_through_seq` | §10 | T12 | PASS (logical contract) |
+| F-P2-3 Compression compatibility | §11 | n/a | §8 | NOT RUN | BLOCKED (Windows zstd capability) |
+| Actual D1 execution semantics | §13 | all SQL | n/a | NOT RUN | BLOCKED |
+| 3M benchmark / snapshot concurrency | §11 | n/a | n/a | NOT RUN | BLOCKED |
+| R2 lifecycle / signed URL tests | §10 | n/a | §6-8 | NOT RUN | BLOCKED |
+| License Server existence/interface | §12 | n/a | §7 | NOT RUN | BLOCKED |
+| Image-to-source provenance | header | n/a | n/a | NOT RUN | BLOCKED |
