@@ -621,6 +621,13 @@ class Sync(Base):
         assert_mutations_blocked("s2")
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("UPDATE catalog_snapshot_shards SET snapshot_id='s7' WHERE snapshot_id='s2' AND shard_number=0")
+        # Moving FROM a BUILDING snapshot INTO a RETIRED one is rejected.
+        with self.subTest(destination="RETIRED"):
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.db.execute("UPDATE catalog_snapshot_shards SET snapshot_id='s2', shard_number=5 WHERE snapshot_id='s7' AND shard_number=0")
+        # The failed move did not alter either inventory.
+        self.assertEqual(self.q("SELECT count(*) FROM catalog_snapshot_shards WHERE snapshot_id='s7'")[0][0], 1)
+        self.assertEqual(self.q("SELECT count(*) FROM catalog_snapshot_shards WHERE snapshot_id='s2'")[0][0], 1)
         # Published shard inventory and aggregate remain consistent.
         self.assertEqual(self.q("SELECT count(*) FROM catalog_snapshot_shards WHERE snapshot_id='s2'")[0][0], 1)
         row = self.q("""SELECT s.total_bytes, s.record_count,

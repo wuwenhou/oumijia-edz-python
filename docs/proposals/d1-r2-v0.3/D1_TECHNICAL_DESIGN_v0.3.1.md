@@ -417,7 +417,7 @@ Rules enforced by SQL:
 
 | Finding | Design | SQL object | API DTO | Test | Status |
 |---|---|---|---|---|---|
-| P1 Shard mutability only under BUILDING | §17.8 | `trg_shard_insert_building`, `trg_shard_update_building`, `trg_shard_delete_building` | n/a | T39 | PASS (SQLite) |
+| P1 Shard mutability only under BUILDING | §17.8 | `trg_shard_insert_building`, `trg_shard_update_building`, `trg_shard_delete_building` | n/a | T39 (incl. RETIRED destination) | PASS (SQLite) |
 
 ### 17.9 Shard validation hardening (Phase 1.17)
 
