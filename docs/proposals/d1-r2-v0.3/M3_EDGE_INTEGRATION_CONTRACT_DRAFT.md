@@ -97,7 +97,7 @@ AGENT-02 owns the Sync Agent; ChatGPT owns the Worker/D1 side. The Agent must no
 
 Proposed internal interface groups:
 - `POST /internal/v1/catalog/events`: versioned event batches with two deduplication constraints: exact `event_id`, and `(entity_type, entity_id, entity_revision)`. An identical replay returns an explicit duplicate result; reuse of the same identity with a different canonical payload returns a conflict and never silently overwrites. Private provenance is accepted only on this authenticated internal endpoint and is never copied into customer DTOs.
-- Proposed request limits for review: at most 100 events per batch, each canonical event payload at most 64 KiB (matching the D1 column guard), and total HTTP body at most 1 MiB. The Worker must reject over-limit requests before D1 writes.
+- Proposed request limits for the current integration: total HTTP body at most 64 KiB (matching AGENT-02's current License/Sync HTTP server limit); each canonical event payload at most 48 KiB; a batch is bounded by the serialized body size rather than relying on an event count alone. The D1 payload column independently rejects payload_json over 64 KiB. The Worker must reject over-limit requests before D1 writes.
 - The Sync Agent outbox advances its checkpoint only over a contiguous SENT prefix; retries preserve the same event_id.
 - `POST /internal/v1/cache-jobs/claim`: claim one eligible R2 fill job under a lease and return a one-object, short-lived upload URL plus expected SHA/size.
 - `POST /internal/v1/cache-jobs/{job_id}/complete`: report SHA-256, size and verification evidence. The Worker independently verifies the stored object checksum/size before D1 changes the blob to AVAILABLE.
@@ -187,3 +187,8 @@ Delta serving remains disabled until interrupted export/retry, outbox flush, tom
 M2 proved the Windows search provider only at benchmark level; it did not prove a packaged Zstandard runtime inside EPLAN. The manifest supports `zstd`, `zip` or `none`, and R2 key generation matches the selected compression. Do not default a production snapshot to `.sqlite.zst` until AGENT-01 verifies it in the target EPLAN host. ZIP/deflate is a compatibility fallback only after agreement.
 
 This barrier intentionally pauses catalogue writes during snapshot creation. It does not pause read/search requests. Snapshot build duration must be measured on a small sample first; if pauses are too long, a versioned/MVCC export model should be designed and approved instead of weakening the consistency gate.
+
+
+## 11. Service-HMAC compatibility note
+
+The current AGENT-02 implementation uses BaseHTTPRequestHandler self.path, which includes the query string, in the signed canonical input. Cloudflare must sign and verify the same path+query bytes. The service request protocol currently has no key-id header; during rotation the License Server can accept the active and previous shared secrets for a bounded overlap. This is distinct from the session-token format, whose payload includes kid.
