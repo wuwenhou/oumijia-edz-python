@@ -141,8 +141,8 @@ export async function verifyStoredObject(
   const segments = key.split("/");
   if (
     !key || key.length > 1024 || key.startsWith("/") || key.endsWith("/") ||
-    key.includes("\\\\") || segments.some((segment) => !segment || segment === "." || segment === "..") ||
-    /[\\r\\n\\0]/.test(key)
+    key.includes("\\") || segments.some((segment) => !segment || segment === "." || segment === "..") ||
+    /[\x00-\x1f\x7f]/.test(key)
   ) {
     throw new R2IntegrityError("INVALID_OBJECT_KEY", "The internal R2 object key is invalid.");
   }
