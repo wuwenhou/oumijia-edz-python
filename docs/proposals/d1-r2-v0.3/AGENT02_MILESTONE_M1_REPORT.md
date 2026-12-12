@@ -30,6 +30,17 @@
 
 Full suite result and per-test IDs are reported in the Issue #3 comment. SQLite prototype PASS is not D1 evidence.
 
+## Consolidated review corrections (M1-R1..M1-R6)
+
+| Finding | Correction | Test |
+|---|---|---|
+| M1-R1 SQL integer semantics | `typeof(component)='integer'` on all four `client_versions` components plus bounds and canonical text | T43 |
+| M1-R2 Delta retirement bypass | A RETIRED base snapshot never authorizes retirement; a different READY snapshot must cover the delta's own cohort, minimum and watermark | T48 |
+| M1-R3 DRAFT matrix | Authorization requires matrix status `APPROVED` and an `ACTIVE` entry; repository manifest stays DRAFT/empty | MatrixTests |
+| M1-R4 Cohort identity | Option A: one immutable `catalog_schema_cohorts` row per schema version; snapshots reference it by `schema_version` | T47 |
+| M1-R5 Large components | Length/lexical Int32 check before `int()`; oversized values raise `COMPONENT_OVERFLOW` | FixtureTests |
+| M1-R6 Stale comments | Trigger comments updated to describe numeric coverage and cohort rules | static |
+
 ## Remaining GAP / BLOCKED
 
 - GAP: the matrix has no active entry; no real Tool release is supported until the owner approves one.

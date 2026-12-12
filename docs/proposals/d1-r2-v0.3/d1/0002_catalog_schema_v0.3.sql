@@ -15,10 +15,10 @@ PRAGMA foreign_keys = ON;
 -- snapshot/delta minimum_client_version.
 CREATE TABLE client_versions (
   version TEXT PRIMARY KEY,
-  major INTEGER NOT NULL CHECK(major BETWEEN 0 AND 2147483647),
-  minor INTEGER NOT NULL CHECK(minor BETWEEN 0 AND 2147483647),
-  patch INTEGER NOT NULL CHECK(patch BETWEEN 0 AND 2147483647),
-  build INTEGER NOT NULL CHECK(build BETWEEN 0 AND 2147483647),
+  major INTEGER NOT NULL CHECK(typeof(major)='integer' AND major BETWEEN 0 AND 2147483647),
+  minor INTEGER NOT NULL CHECK(typeof(minor)='integer' AND minor BETWEEN 0 AND 2147483647),
+  patch INTEGER NOT NULL CHECK(typeof(patch)='integer' AND patch BETWEEN 0 AND 2147483647),
+  build INTEGER NOT NULL CHECK(typeof(build)='integer' AND build BETWEEN 0 AND 2147483647),
   CHECK(version = major || '.' || minor || '.' || patch || '.' || build)
 );
 -- Strict numeric order over the registry (pair rows; small registry expected).
@@ -29,6 +29,24 @@ WHERE a.major < b.major
    OR (a.major = b.major AND (a.minor < b.minor
    OR (a.minor = b.minor AND (a.patch < b.patch
    OR (a.patch = b.patch AND a.build < b.build)))));
+
+-- Compatibility cohort registry (option A): one immutable cohort per catalog
+-- schema version. Changing the supported-client range requires a NEW schema
+-- version, so schema equality is cohort equality by construction.
+CREATE TABLE catalog_schema_cohorts (
+  catalog_schema_version INTEGER PRIMARY KEY CHECK(catalog_schema_version>0),
+  compatibility_cohort_id TEXT NOT NULL UNIQUE,
+  supported_client_min TEXT NOT NULL REFERENCES client_versions(version),
+  supported_client_max TEXT NOT NULL REFERENCES client_versions(version),
+  policy_revision INTEGER NOT NULL CHECK(policy_revision>0),
+  frozen INTEGER NOT NULL DEFAULT 1 CHECK(frozen=1),
+  created_at TEXT NOT NULL,
+  CHECK(supported_client_min<>supported_client_max)
+);
+CREATE TRIGGER trg_schema_cohort_immutable_update BEFORE UPDATE ON catalog_schema_cohorts
+BEGIN SELECT RAISE(ABORT,'compatibility cohort is immutable'); END;
+CREATE TRIGGER trg_schema_cohort_immutable_delete BEFORE DELETE ON catalog_schema_cohorts
+BEGIN SELECT RAISE(ABORT,'compatibility cohort is immutable'); END;
 
 -- ---------------------------------------------------------------- reference
 CREATE TABLE manufacturers (
@@ -439,7 +457,7 @@ INSERT OR IGNORE INTO catalog_sync_state(id) VALUES(1);
 
 CREATE TABLE catalog_snapshots (
   snapshot_id TEXT PRIMARY KEY,
-  schema_version INTEGER NOT NULL,
+  schema_version INTEGER NOT NULL REFERENCES catalog_schema_cohorts(catalog_schema_version),
   generated_at TEXT NOT NULL,
   record_count INTEGER NOT NULL CHECK(record_count>=0),
   previous_snapshot_id TEXT REFERENCES catalog_snapshots(snapshot_id),
@@ -823,9 +841,10 @@ BEGIN SELECT RAISE(ABORT,'snapshot watermark beyond committed events'); END;
 CREATE TRIGGER trg_snapshot_watermark_update BEFORE UPDATE ON catalog_snapshots
 WHEN NEW.snapshot_state='READY' AND NEW.data_watermark_seq>(SELECT high_watermark_seq FROM catalog_sync_state WHERE id=1)
 BEGIN SELECT RAISE(ABORT,'snapshot watermark beyond committed events'); END;
--- Retiring a snapshot requires a covering READY replacement. Version equality is
--- checked in SQL; "replacement minimum version lower than the retired one" is an
--- application-level rule documented in the design (GAP until a numeric key exists).
+-- Retiring a snapshot requires a covering READY replacement: numerically
+-- lower-or-equal minimum client version, the same immutable schema cohort
+-- (schema_version identifies one frozen cohort), and a watermark at least as
+-- high. SQLite prototype only; D1 semantics remain unverified.
 CREATE TRIGGER trg_snapshot_retire_requires_replacement BEFORE UPDATE OF snapshot_state ON catalog_snapshots
 WHEN NEW.snapshot_state='RETIRED' AND OLD.snapshot_state<>'RETIRED'
  AND NOT EXISTS(SELECT 1 FROM catalog_snapshots n
@@ -878,9 +897,10 @@ CREATE TRIGGER trg_shard_delete_building BEFORE DELETE ON catalog_snapshot_shard
 WHEN (SELECT snapshot_state FROM catalog_snapshots WHERE snapshot_id=OLD.snapshot_id)<>'BUILDING'
 BEGIN SELECT RAISE(ABORT,'shards are mutable only while the snapshot is BUILDING'); END;
 
--- Delta retention: append-only retirement records; a batch may be retired only
--- when its base snapshot is retired or a covering READY snapshot serves every
--- client that could consume it (same minimum client version, watermark >= to_seq).
+-- Delta retention: append-only retirement records. A batch is eligible only when
+-- a DIFFERENT READY snapshot covers the delta's own schema cohort, with a
+-- numerically lower-or-equal minimum version and a watermark >= to_seq. A
+-- RETIRED base snapshot alone never authorizes retirement.
 CREATE TRIGGER trg_delta_retirement_immutable BEFORE UPDATE ON delta_batch_retirement
 BEGIN SELECT RAISE(ABORT,'delta retirement is append-only'); END;
 CREATE TRIGGER trg_delta_retirement_no_delete BEFORE DELETE ON delta_batch_retirement
@@ -888,16 +908,15 @@ BEGIN SELECT RAISE(ABORT,'delta retirement is append-only'); END;
 CREATE TRIGGER trg_delta_retirement_eligible BEFORE INSERT ON delta_batch_retirement
 BEGIN
   SELECT CASE WHEN NOT EXISTS (
-    SELECT 1 FROM catalog_delta_batches b JOIN catalog_snapshots s ON s.snapshot_id=b.base_snapshot_id
-    WHERE b.batch_id=NEW.batch_id AND (
-      s.snapshot_state='RETIRED'
-      OR EXISTS(SELECT 1 FROM catalog_snapshots n
-           WHERE n.snapshot_id<>s.snapshot_id AND n.snapshot_state='READY'
+    SELECT 1 FROM catalog_delta_batches b
+    WHERE b.batch_id=NEW.batch_id
+      AND EXISTS(SELECT 1 FROM catalog_snapshots n
+           WHERE n.snapshot_id<>b.base_snapshot_id AND n.snapshot_state='READY'
              AND n.data_watermark_seq>=b.to_seq
              AND n.schema_version=b.schema_version
              AND (n.minimum_client_version=b.minimum_client_version
                   OR EXISTS(SELECT 1 FROM v_client_version_order o
                             WHERE o.lower_version=n.minimum_client_version
-                              AND o.higher_version=b.minimum_client_version)))))
+                              AND o.higher_version=b.minimum_client_version))))
   THEN RAISE(ABORT,'delta batch is not eligible for retirement') END;
 END;

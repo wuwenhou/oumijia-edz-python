@@ -46,11 +46,20 @@ class FixtureTests(unittest.TestCase):
             with self.subTest(id=case["id"]):
                 self.assertEqual(vp.compare_versions(case["left"], case["right"]), case["expected_order"])
 
+    def test_oversized_component_is_overflow(self):
+        huge = "1" + "0" * 5000
+        for value in (huge + ".0.0.0", "0." + huge + ".0.0", "0.0." + huge + ".0", "0.0.0." + huge):
+            with self.subTest(value=value[:12]):
+                with self.assertRaises(vp.ClientVersionError) as ctx:
+                    vp.parse_client_version(value)
+                self.assertEqual(ctx.exception.code, "COMPONENT_OVERFLOW")
+        self.assertEqual(vp.parse_client_version("2147483647.0.0.0"), (2147483647, 0, 0, 0))
+
 
 class MatrixTests(unittest.TestCase):
     @staticmethod
-    def matrix(entries):
-        return {"status": "DRAFT", "default_action": "DENY", "active_supported_clients": entries}
+    def matrix(entries, status="APPROVED"):
+        return {"status": status, "default_action": "DENY", "active_supported_clients": entries}
 
     @staticmethod
     def entry(lo, hi, schema=3, status="ACTIVE"):
@@ -82,6 +91,10 @@ class MatrixTests(unittest.TestCase):
 
     def test_inactive_entry_ignored(self):
         m = self.matrix([self.entry("0.8.0.0", "1.0.0.0", status="DRAFT")])
+        self.assertEqual(vp.client_support("0.9.0.0", "0.8.0.8", 3, m), "CLIENT_VERSION_UNSUPPORTED")
+
+    def test_draft_matrix_never_authorizes(self):
+        m = self.matrix([self.entry("0.8.0.0", "1.0.0.0")], status="DRAFT")
         self.assertEqual(vp.client_support("0.9.0.0", "0.8.0.8", 3, m), "CLIENT_VERSION_UNSUPPORTED")
 
     def test_repository_matrix_is_draft_and_empty(self):

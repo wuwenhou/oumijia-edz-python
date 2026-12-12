@@ -73,10 +73,17 @@ def parse_client_version(value) -> tuple[int, int, int, int]:
     for part in parts:
         if not _CANONICAL_COMPONENT.fullmatch(part):
             raise ClientVersionError(LEADING_ZERO if part.startswith("0") else NON_NUMERIC)
-    components = tuple(int(part) for part in parts)
-    if any(n > COMPONENT_MAX for n in components):
-        raise ClientVersionError(COMPONENT_OVERFLOW)
-    return components
+    components = []
+    for part in parts:
+        # Reject oversized components before any integer conversion: Int32 max
+        # has 10 digits, and Python may refuse very long digit strings.
+        if len(part) > 10 or (len(part) == 10 and part > "2147483647"):
+            raise ClientVersionError(COMPONENT_OVERFLOW)
+        try:
+            components.append(int(part))
+        except ValueError:  # defensive: normalize any conversion failure
+            raise ClientVersionError(COMPONENT_OVERFLOW) from None
+    return tuple(components)
 
 
 def compare_versions(left: str, right: str) -> int:
@@ -93,30 +100,47 @@ def is_at_least(client: str, minimum: str) -> bool:
 def load_support_matrix(path) -> dict:
     """Load and validate the compatibility manifest; invalid structure fails closed."""
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("compatibility matrix must be an object")
     if raw.get("default_action") != "DENY":
         raise ValueError("compatibility matrix must default to DENY")
     if raw.get("status") not in ("DRAFT", "APPROVED"):
         raise ValueError("compatibility matrix has an unknown status")
-    for entry in raw.get("active_supported_clients", []):
+    entries = raw.get("active_supported_clients")
+    if not isinstance(entries, list):
+        raise ValueError("active_supported_clients must be a list")
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("matrix entry must be an object")
         for key in ("min_version", "max_version", "catalog_schema_version", "status"):
             if key not in entry:
                 raise ValueError("matrix entry missing " + key)
-        parse_client_version(entry["min_version"])
-        parse_client_version(entry["max_version"])
+        low = parse_client_version(entry["min_version"])
+        high = parse_client_version(entry["max_version"])
+        if low >= high:
+            raise ValueError("matrix entry range must be increasing")
+        if type(entry["catalog_schema_version"]) is not int or entry["catalog_schema_version"] <= 0:
+            raise ValueError("matrix entry schema must be a positive integer")
+        if entry["status"] not in ("ACTIVE", "DRAFT", "RETIRED"):
+            raise ValueError("matrix entry has an unknown status")
+    if not isinstance(raw.get("owner_approval", {}), dict):
+        raise ValueError("owner_approval must be an object")
     return raw
 
 
 def client_support(client_version, minimum_version, catalog_schema_version: int, matrix: dict) -> str:
     """Return OK, CLIENT_VERSION_TOO_OLD or CLIENT_VERSION_UNSUPPORTED.
 
-    Default DENY: a client is supported only by an ACTIVE matrix entry for the
-    artifact schema whose [min, max) range contains it. Numeric ordering alone
-    never authorizes a major or schema jump.
+    Fails closed: only an APPROVED matrix may authorize, and only through an
+    ACTIVE entry for the artifact schema whose [min, max) range contains the
+    client. Numeric ordering alone never authorizes a major or schema jump.
     """
     client = parse_client_version(client_version)
     minimum = parse_client_version(minimum_version)
     if client < minimum:
         return "CLIENT_VERSION_TOO_OLD"
+    if matrix.get("status") != "APPROVED" or matrix.get("default_action") != "DENY":
+        return "CLIENT_VERSION_UNSUPPORTED"
     for entry in matrix.get("active_supported_clients", []):
         if entry.get("status") != "ACTIVE":
             continue

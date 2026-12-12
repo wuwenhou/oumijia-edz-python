@@ -15,6 +15,7 @@
 - **Revision 9 (Phase 1.17):** shard aggregate validation and canonical shard SHA-256; see §17.9.
 - **Revision 10 (Phase 1.18):** canonical manifest SHA-256 for snapshots and delta batches; see §17.10.
 - **Revision 11 (M1):** cross-platform client version policy, parser, registry and coverage rules; see §17.11.
+- **Revision 12 (M1 consolidated review fixes):** see §17.12.
 - **Deployment status:** No D1 database, Worker, R2 bucket, paid Cloudflare resource, production service or live data created or changed.
 
 This revision resolves the ten Coordinator review items C1-C10 and re-checks every GAP from the v0.2 schema audit and the Phase 1.7 review. Items that require disposable D1 testing remain **BLOCKED** and are not claimed as resolved.
@@ -460,3 +461,21 @@ Rules enforced by SQL:
 | M1-D Snapshot coverage numeric | §17.11 | `trg_snapshot_retire_requires_replacement` | n/a | T45 | PASS (SQLite) |
 | M1-E Delta retirement coverage | §17.11 | `trg_delta_retirement_eligible` | §10 | T46 | PASS (SQLite) |
 | M1-F API header and error codes | §17.11 | n/a | §1, §6, §11 | doc checks | PASS (DTO proposal only; no Worker) |
+
+### 17.12 M1 consolidated review corrections (M1-R1..M1-R6)
+
+- **M1-R1 (SQL integer semantics):** every `client_versions` component has `typeof(component)='integer'` in addition to the `0..2147483647` range and the canonical text check. REAL/fractional values are rejected; 0 and 2147483647 are accepted. SQLite typeof behavior is prototype evidence; D1 is unverified.
+- **M1-R2 (delta retirement bypass):** a RETIRED base snapshot never authorizes delta retirement. Eligibility always requires a different READY snapshot covering the delta's own schema cohort with a numerically lower-or-equal minimum and a watermark `>= to_seq`. Delta and base schema may differ; the retirement rule proves coverage independently.
+- **M1-R3 (DRAFT matrix):** `client_support` authorizes only when the matrix top-level status is `APPROVED` and the matching entry is `ACTIVE`. The repository manifest stays DRAFT with an empty active list. Matrix structure, ranges and schema associations are validated.
+- **M1-R4 (cohort identity, option A):** `catalog_schema_cohorts` assigns exactly one immutable compatibility cohort per catalog schema version (rows cannot be updated or deleted; a changed supported-client range requires a new schema version). Snapshots reference the cohort through `schema_version`, so schema equality is cohort equality by construction.
+- **M1-R5 (large components):** components are length/lexically checked against the Int32 maximum before any `int()` conversion; oversized values always raise `COMPONENT_OVERFLOW`.
+- **M1-R6:** stale trigger comments were corrected to describe numeric lower-or-equal coverage and the current cohort rules.
+
+| Finding | Design | SQL object | API DTO | Test | Status |
+|---|---|---|---|---|---|
+| M1-R1 Integer component semantics | §17.12 | `client_versions` typeof CHECKs | n/a | T43 | PASS (SQLite prototype) |
+| M1-R2 Delta retirement bypass | §17.12 | `trg_delta_retirement_eligible` | §10 | T48 | PASS (SQLite prototype) |
+| M1-R3 DRAFT matrix fails closed | §17.12 | n/a | §1 | MatrixTests (draft) | PASS |
+| M1-R4 Cohort identity immutable | §17.12 | `catalog_schema_cohorts` + immutable triggers + snapshot FK | n/a | T47 | PASS (SQLite prototype) |
+| M1-R5 Oversized component | §17.12 | n/a | n/a | FixtureTests overflow | PASS |
+| M1-R6 Stale comments | §17.12 | trigger comments | n/a | static | PASS |

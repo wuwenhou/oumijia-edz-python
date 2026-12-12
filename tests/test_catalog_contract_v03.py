@@ -34,6 +34,8 @@ class Base(unittest.TestCase):
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SQL_PATH.read_text(encoding="utf-8"))
         self.db.execute("INSERT INTO client_versions VALUES('0.8.0.8',0,8,0,8)")
+        self.db.execute("INSERT INTO client_versions VALUES('2.0.0.0',2,0,0,0)")
+        self.db.execute("INSERT INTO catalog_schema_cohorts VALUES(3,'cohort-3','0.8.0.8','2.0.0.0',1,1,'2026-01-01')")
 
     def register_version(self, version):
         parts = [int(x) for x in version.split(".")]
@@ -700,6 +702,18 @@ class Sync(Base):
         # A snapshot cannot reference a version that is not in the canonical registry.
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("INSERT INTO catalog_snapshots VALUES('sfk',3,'t',0,NULL,0,0,?,?,'BUILDING')", ("0" * 64, "9.9.9.9"))
+        # Fractional components are rejected for every column (INTEGER affinity alone is not enough).
+        for index, column in enumerate(("major", "minor", "patch", "build")):
+            comps = [0, 0, 0, 0]
+            comps[index] = 1.5
+            with self.subTest(column=column), self.assertRaises(sqlite3.IntegrityError):
+                self.db.execute("INSERT INTO client_versions VALUES('9.9.9.9',?,?,?,?)", tuple(comps))
+        # A REAL that would render consistently is still rejected by the typeof check.
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO client_versions VALUES('1.5.0.0.0',1.5,0,0,0)")
+        # Boundary values are accepted.
+        self.db.execute("INSERT INTO client_versions VALUES('0.0.0.0',0,0,0,0)")
+        self.db.execute("INSERT INTO client_versions VALUES('2147483647.2147483647.2147483647.2147483647',2147483647,2147483647,2147483647,2147483647)")
 
     def test_T44_delta_minimum_not_below_snapshot(self):
         self.register_version("0.9.0.0")
@@ -715,6 +729,7 @@ class Sync(Base):
             self.db.execute("INSERT INTO catalog_delta_batches VALUES('b-lo','s1',1,2,3,'0.7.0.0',1,0,?,'2026-01-01')", ("0" * 64,))
 
     def test_T45_snapshot_coverage_numeric(self):
+        self.db.execute("INSERT INTO catalog_schema_cohorts VALUES(4,'cohort-4','0.8.0.8','2.0.0.0',1,1,'2026-01-01')")
         for v in ("0.9.0.0", "1.0.0.0", "0.0.0.1"):
             self.register_version(v)
         self.snapshot("s1", minver="0.9.0.0", generated_at="t1")
@@ -758,6 +773,34 @@ class Sync(Base):
         self.db.execute("INSERT INTO catalog_delta_batches VALUES('b2','s1',1,2,4,'0.9.0.0',1,0,?,'2026-01-02')", ("0" * 64,))
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("INSERT INTO delta_batch_retirement VALUES('r4','b2','t','op','SUPERSEDED_BY_SNAPSHOT',1,NULL)")
+
+    def test_T47_cohort_immutable(self):
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE catalog_schema_cohorts SET policy_revision=2 WHERE catalog_schema_version=3")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("DELETE FROM catalog_schema_cohorts WHERE catalog_schema_version=3")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO catalog_schema_cohorts VALUES(3,'cohort-3b','0.8.0.8','2.0.0.0',2,1,'2026-01-01')")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO catalog_snapshots VALUES('sx',99,'t',0,NULL,0,0,?,?,'BUILDING')", ("0" * 64, VER))
+
+    def test_T48_delta_retirement_schema_bypass(self):
+        self.register_version("0.9.0.0")
+        self.db.execute("INSERT INTO catalog_schema_cohorts VALUES(4,'cohort-4','0.8.0.8','2.0.0.0',1,1,'2026-01-01')")
+        ins = """INSERT INTO catalog_sync_events(event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
+                 VALUES(?, 'catalog_artifact','a1',?,'UPSERT','{}',3,'2026-01-01')"""
+        self.db.execute(ins, ("ev1", 1))
+        self.db.execute(ins, ("ev2", 2))
+        self.snapshot("s-base", watermark=2, minver="0.9.0.0", generated_at="t1")
+        self.db.execute("INSERT INTO catalog_delta_batches VALUES('b4','s-base',1,2,4,'0.9.0.0',1,0,?,'2026-01-01')", ("0" * 64,))
+        self.snapshot("s-rep3", watermark=2, minver=VER, generated_at="t2")
+        self.db.execute("UPDATE catalog_snapshots SET snapshot_state='RETIRED' WHERE snapshot_id='s-base'")
+        # A RETIRED base snapshot does not authorize retiring the schema-4 delta.
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO delta_batch_retirement VALUES('r-bad','b4','t','op','SUPERSEDED_BY_SNAPSHOT',1,NULL)")
+        # A schema-4 covering snapshot authorizes it.
+        self.snapshot("s-rep4", watermark=2, minver=VER, schema=4, generated_at="t3")
+        self.db.execute("INSERT INTO delta_batch_retirement VALUES('r-ok','b4','t','op','SUPERSEDED_BY_SNAPSHOT',1,NULL)")
 
     def test_T26_concurrent_event_allocation(self):
         with tempfile.TemporaryDirectory() as tmp:

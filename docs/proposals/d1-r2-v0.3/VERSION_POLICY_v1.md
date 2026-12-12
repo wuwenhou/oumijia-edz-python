@@ -25,7 +25,9 @@ File: `docs/proposals/d1-r2-v0.3/version_policy/SUPPORTED_CLIENT_MATRIX_v1.json`
 
 - Default action **DENY**.
 - `active_supported_clients` starts **empty**: no real Tool release is supported.
-- Each entry associates an explicit `[min_version, max_version)` range with a `catalog_schema_version` and a status.
+- **Authorization requires the matrix top-level status to be `APPROVED`.** A DRAFT matrix never authorizes a client, even if it contains an ACTIVE entry.
+- Each entry associates an explicit `[min_version, max_version)` range with a `catalog_schema_version` and a status; only `ACTIVE` entries inside an APPROVED matrix can authorize.
+- The compatibility cohort for a catalog schema version is immutable (`catalog_schema_cohorts`): changing the supported-client range requires a new schema version.
 - Synthetic entries exist only inside tests, never in the active list.
 - Changes require a reviewed GitHub change and explicit owner approval.
 - Numeric ordering alone never authorizes cross-major or cross-schema compatibility.
