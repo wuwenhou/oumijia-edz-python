@@ -14,14 +14,14 @@ Status: M3 local-first implementation in progress. No Worker, D1 database, R2 bu
 
 The Wrangler file has placeholder local D1/R2 bindings only. It has no account_id, production database identifier, route, custom domain, or secret. There is intentionally no deploy script. Do not run wrangler deploy or use --remote.
 
-The Worker migration directory contains only the accepted M2 D1-safe catalog migration. The benchmark-only FTS5 migration is not part of the app schema. Verify the copy against the canonical migration:
+The Worker migration directory starts with the accepted M2 D1-safe catalog migration, then adds M3 snapshot write-barrier and internal nonce migrations. The benchmark-only FTS5 migration is not part of the app schema. Verify the base copy and M3 migrations:
 
     npm install
     npm run check
     npm run db:migrate:local
     npm run dev
 
-Run npm run check:local to combine code checks with the local D1 migration. GitHub Actions also runs this workflow on changes to the Cloudflare Worker branch.
+Run npm run check:local to combine code checks, local D1 migrations, snapshot write-barrier enforcement, and internal nonce uniqueness/expiry checks. GitHub Actions runs these local checks on changes to the Cloudflare Worker branch.
 
 Set CURSOR_HMAC_SECRET only in local .dev.vars for local cursor tests or authenticated local integration. It must be at least 32 characters. Do not commit .dev.vars or use a production secret in local testing.
 

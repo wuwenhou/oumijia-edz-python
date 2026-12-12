@@ -21,7 +21,24 @@ function execute(sql, expectedSuccess, description) {
   }
 }
 
+function executeFailsWith(sql, marker, description) {
+  const result = spawnSync(
+    npx,
+    ["wrangler", "d1", "execute", database, "--local", "--command", sql],
+    { encoding: "utf8", shell: process.platform === "win32" },
+  );
+  const output = (result.stdout ?? "") + "\\n" + (result.stderr ?? "");
+  if (result.status === 0 || !output.includes(marker)) {
+    throw new Error(description + " did not fail with the expected constraint marker:\\n" + output);
+  }
+}
+
 function cleanup() {
+  execute(
+    "DELETE FROM internal_request_nonces WHERE nonce = 'ci-internal-nonce-0001'",
+    true,
+    "cleanup internal auth nonce",
+  );
   execute(
     "DELETE FROM catalog_snapshot_build_lock WHERE build_id = 'ci-snapshot-build-0001'",
     true,
@@ -90,4 +107,34 @@ execute(
   "allow product insert after snapshot lease expiry",
 );
 cleanup();
-console.log("Local D1 snapshot lock conformance: PASS (insert/update/event writes blocked while live; writes resume after expiry).");
+execute(
+  "INSERT INTO internal_request_nonces(nonce, seen_at, expires_at) " +
+    "VALUES ('ci-internal-nonce-0001', '2026-12-12T00:00:00.000Z', '2099-12-12T00:00:00.000Z')",
+  true,
+  "insert first internal request nonce",
+);
+executeFailsWith(
+  "INSERT INTO internal_request_nonces(nonce, seen_at, expires_at) " +
+    "VALUES ('ci-internal-nonce-0001', '2026-12-12T00:00:01.000Z', '2099-12-12T00:00:00.000Z')",
+  "UNIQUE constraint failed",
+  "reject replayed internal request nonce",
+);
+execute(
+  "UPDATE internal_request_nonces SET expires_at = '1970-01-01T00:00:00.000Z' " +
+    "WHERE nonce = 'ci-internal-nonce-0001'",
+  true,
+  "expire internal nonce",
+);
+execute(
+  "DELETE FROM internal_request_nonces WHERE expires_at <= '2026-12-12T00:00:02.000Z'",
+  true,
+  "prune expired internal nonce",
+);
+execute(
+  "INSERT INTO internal_request_nonces(nonce, seen_at, expires_at) " +
+    "VALUES ('ci-internal-nonce-0001', '2026-12-12T00:00:03.000Z', '2099-12-12T00:00:00.000Z')",
+  true,
+  "allow nonce reuse only after expiry cleanup",
+);
+cleanup();
+console.log("Local D1 conformance: PASS (snapshot write barrier + internal nonce uniqueness/expiry).");
