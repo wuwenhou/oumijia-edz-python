@@ -33,7 +33,10 @@ describe("snapshot manifest integrity", () => {
     const manifest = await createSnapshotManifest(base);
     const tampered = {
       ...manifest,
-      shards: manifest.shards.map((shard) => ({ ...shard, size_bytes: shard.size_bytes + 1 })),
+      total_bytes: manifest.total_bytes + 1,
+      shards: manifest.shards.map((shard, index) =>
+        index === 0 ? { ...shard, size_bytes: shard.size_bytes + 1 } : shard
+      ),
     };
     await expect(verifySnapshotManifest(tampered)).rejects.toThrow(/SHA-256 verification failed/);
   });
