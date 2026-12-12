@@ -239,12 +239,14 @@ export async function completeR2FillJob(
     "WHERE sha256 = ? AND size_bytes = ? AND object_state IN ('UPLOAD_PENDING','UPLOADING','VERIFYING') " +
     "AND EXISTS (SELECT 1 FROM r2_fill_jobs j WHERE j.fill_job_id = ? " +
       "AND j.blob_id = blob_objects.blob_id AND j.job_state = 'VERIFYING' " +
-      "AND j.lease_owner = ? AND j.lease_expires_at > ?) " +
+      "AND j.lease_owner = ? AND j.lease_expires_at > ? " +
+      "AND EXISTS (SELECT 1 FROM blob_leases l WHERE l.lease_id = j.fill_job_id " +
+        "AND l.holder_ref = j.lease_owner AND l.lease_type = 'UPLOAD' AND l.expires_at > ?)) " +
     "RETURNING blob_id",
   ).bind(
     verified.sha256, verified.size, now, now,
     verified.sha256, verified.size,
-    input.fillJobId, input.leaseOwner, now,
+    input.fillJobId, input.leaseOwner, now, now,
   );
 
   const completeJob = options.db.prepare(
@@ -252,9 +254,11 @@ export async function completeR2FillJob(
     "lease_expires_at = NULL, updated_at = ? " +
     "WHERE fill_job_id = ? AND lease_owner = ? AND job_state = 'VERIFYING' AND lease_expires_at > ? " +
     "AND EXISTS (SELECT 1 FROM blob_objects b WHERE b.blob_id = r2_fill_jobs.blob_id " +
-      "AND b.sha256 = ? AND b.size_bytes = ? AND b.object_state = 'AVAILABLE') " +
+      "AND b.sha256 = ? AND b.size_bytes = ? AND b.object_state = 'AVAILABLE' " +
+      "AND EXISTS (SELECT 1 FROM blob_leases l WHERE l.lease_id = j.fill_job_id " +
+        "AND l.holder_ref = j.lease_owner AND l.lease_type = 'UPLOAD' AND l.expires_at > ?)) " +
     "RETURNING blob_id",
-  ).bind(now, input.fillJobId, input.leaseOwner, now, verified.sha256, verified.size);
+  ).bind(now, input.fillJobId, input.leaseOwner, now, verified.sha256, verified.size, now);
 
   const deleteLease = options.db.prepare(
     "DELETE FROM blob_leases WHERE lease_id = ? AND holder_ref = ? AND lease_type = 'UPLOAD' RETURNING lease_id",
@@ -264,7 +268,7 @@ export async function completeR2FillJob(
   if (
     !results[0]?.success || !results[0]?.results?.length ||
     !results[1]?.success || !results[1]?.results?.length ||
-    !results[2]?.success
+    !results[2]?.success || !results[2]?.results?.length
   ) {
     throw new FillJobError("FILL_LEASE_LOST", "The object was verified but the fill lease no longer owns the D1 blob state.");
   }
