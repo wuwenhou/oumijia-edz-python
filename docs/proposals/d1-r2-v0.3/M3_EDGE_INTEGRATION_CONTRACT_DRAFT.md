@@ -156,3 +156,34 @@ https://github.com/wuwenhou/oumijia-edz-python/blob/agent/m3-license-server-tele
 
 The current Cloudflare draft adopts the following technical clarifications for cross-review: License-Key-only activation with a 1-hour signed session-token proposal; Worker↔License Server HMAC canonicalization with ±300-second window and one-time nonce; reservation carries expected SHA/size; event deduplication uses both event_id and entity revision; cache-fill uses a scoped one-object URL. These remain DRAFT pending AGENT-01 review and owner decisions.
 - No production Ubuntu service, database or Telegram source/channel operation is authorized.
+
+
+## 10. Snapshot consistency barrier — new M3 draft
+
+A high watermark by itself is not a consistent multi-page snapshot cut if catalogue rows can be updated while the builder reads pages. The M2 schema has a sync-event watermark, but not every customer-visible row is versioned for historical reads. M3 therefore introduces a short-lived **snapshot build write barrier** rather than pretending the watermark alone provides MVCC.
+
+Implementation in the Cloudflare branch:
+- Additive D1 migration `cloudflare/edz-edge-worker/migrations/0002_snapshot_consistency_lock.sql`.
+- A singleton `catalog_snapshot_build_lock` row records build ID, owner, monotonically increasing fence token, the captured internal event watermark, and expiry.
+- BEFORE triggers gate INSERT/UPDATE/DELETE on catalogue, provenance, validation, availability and sync-event tables (23 tables / 69 triggers).
+- D1.batch writers are atomic: if a row write is followed by an event insert and the write gate rejects either statement, the whole batch rolls back.
+- When the lease expires, writes can resume. A builder with an expired/superseded fence cannot publish READY or release a successor's lock.
+- The SQLite export itself runs in a bounded external process, not one Worker request. The Worker owns the D1 lock, paginated read/export API, R2 signing/verification and final READY transition.
+
+### Proposed builder sequence
+
+1. Authenticated snapshot builder calls `POST /internal/v1/snapshots/lock`. Worker atomically acquires the lease and captures the current `high_watermark_seq`; the raw sequence is never returned.
+2. Worker returns `build_id`, `fence_token`, expiry, a signed opaque watermark token, and the compression formats currently allowed by the Windows release gate.
+3. Builder renews the lease before expiry. It fetches bounded pages through an internal endpoint. Each page request is bound to build ID + fence token + opaque watermark; an expired/lost lease returns `409 SNAPSHOT_BUILD_LEASE_LOST` and export must stop.
+4. AGENT-02's durable outbox retains event batches when the Worker returns `503 SNAPSHOT_BUILD_IN_PROGRESS` with `Retry-After`; it must not advance the contiguous SENT checkpoint until accepted.
+5. Builder writes a staged SQLite snapshot locally, applies indexes, runs SQLite integrity_check, checks the exact record count and hashes each shard. It uploads each shard using a scoped one-object R2 URL, not bucket credentials.
+6. Worker verifies each R2 object size + provider SHA-256, registers exact shard metadata as BUILDING, and transitions READY only while the same live fence token owns the lock and D1 trigger checks pass.
+7. Worker releases the lease. AGENT-02 flushes queued outbox events; their event sequences are greater than the snapshot watermark and can become future delta batches.
+
+Delta serving remains disabled until interrupted export/retry, outbox flush, tombstones, replay and atomic Windows replacement are tested end-to-end.
+
+### Format decision still open
+
+M2 proved the Windows search provider only at benchmark level; it did not prove a packaged Zstandard runtime inside EPLAN. The manifest supports `zstd`, `zip` or `none`, and R2 key generation matches the selected compression. Do not default a production snapshot to `.sqlite.zst` until AGENT-01 verifies it in the target EPLAN host. ZIP/deflate is a compatibility fallback only after agreement.
+
+This barrier intentionally pauses catalogue writes during snapshot creation. It does not pause read/search requests. Snapshot build duration must be measured on a small sample first; if pauses are too long, a versioned/MVCC export model should be designed and approved instead of weakening the consistency gate.
