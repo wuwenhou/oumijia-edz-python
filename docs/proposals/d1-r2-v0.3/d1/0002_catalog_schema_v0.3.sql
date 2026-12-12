@@ -815,6 +815,17 @@ WHEN OLD.snapshot_state IN ('READY','RETIRED','FAILED') AND (
   OR NEW.manifest_sha256<>OLD.manifest_sha256
   OR NEW.minimum_client_version<>OLD.minimum_client_version)
 BEGIN SELECT RAISE(ABORT,'snapshot is immutable after READY'); END;
+-- INSERT bypass is closed: a snapshot is always created BUILDING.
+CREATE TRIGGER trg_snapshot_insert_building BEFORE INSERT ON catalog_snapshots
+WHEN NEW.snapshot_state<>'BUILDING'
+BEGIN SELECT RAISE(ABORT,'snapshot must be inserted as BUILDING'); END;
+-- BUILDING -> READY requires consistent shard totals when shards are registered.
+CREATE TRIGGER trg_snapshot_ready_requires_shard_totals BEFORE UPDATE ON catalog_snapshots
+WHEN NEW.snapshot_state='READY' AND OLD.snapshot_state='BUILDING'
+ AND EXISTS(SELECT 1 FROM catalog_snapshot_shards WHERE snapshot_id=NEW.snapshot_id)
+ AND ((SELECT COALESCE(SUM(size_bytes),0) FROM catalog_snapshot_shards WHERE snapshot_id=NEW.snapshot_id)<>NEW.total_bytes
+   OR (SELECT COALESCE(SUM(row_count),0) FROM catalog_snapshot_shards WHERE snapshot_id=NEW.snapshot_id)<>NEW.record_count)
+BEGIN SELECT RAISE(ABORT,'snapshot shard totals do not match manifest'); END;
 
 -- Delta retention: append-only retirement records; a batch may be retired only
 -- when its base snapshot is retired or a covering READY snapshot serves every

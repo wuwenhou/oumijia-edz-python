@@ -10,6 +10,7 @@
 - **Revision 4 (Phase 1.12):** sync-watermark invariants (F5-R1, F5-R2, F6-R1); see §17.
 - **Revision 5 (Phase 1.13):** delta retention lifecycle (F5-R1-Retention) and completed T29; see §17.5.
 - **Revision 6 (Phase 1.14):** snapshot state machine and READY-only delta serving; see §17.6.
+- **Revision 7 (Phase 1.15):** snapshot initialization guard (INSERT as BUILDING) and READY completion checks; see §17.7.
 - **Deployment status:** No D1 database, Worker, R2 bucket, paid Cloudflare resource, production service or live data created or changed.
 
 This revision resolves the ten Coordinator review items C1-C10 and re-checks every GAP from the v0.2 schema audit and the Phase 1.7 review. Items that require disposable D1 testing remain **BLOCKED** and are not claimed as resolved.
@@ -392,3 +393,14 @@ Rules enforced by SQL:
 | P1-A READY-only delta serving | §17.6 | `v_delta_batch_serving`, `trg_delta_batch_valid` | §9 | T36 | PASS (SQLite) |
 | P1-B Snapshot state machine | §17.6 | `trg_snapshot_state_transition`, `trg_snapshot_immutable_after_ready`, `trg_snapshot_retire_requires_replacement` | n/a | T35 | PASS (SQLite) |
 | P2 T29 reverse-order prefix deletion | §17.1 | prune guards | n/a | T29b | PASS (SQLite) |
+
+### 17.7 Snapshot initialization and publication guard (Phase 1.15)
+
+- **INSERT bypass closed:** every snapshot row is created with `snapshot_state='BUILDING'`; INSERT with `READY`, `RETIRED` or `FAILED` is rejected (`trg_snapshot_insert_building`). No atomic-ready creation is accepted: manifest finalization, shard registration and the publication boundary must run through the `BUILDING → READY` update.
+- **BUILDING → READY conditions:** `data_watermark_seq` must not exceed the committed event high watermark, and when shards are registered their `size_bytes`/`row_count` totals must equal the manifest `total_bytes`/`record_count` (`trg_snapshot_ready_requires_shard_totals`).
+- **After READY:** manifest SHA-256, data watermark, minimum client version, record count, previous snapshot and total bytes are immutable. Only `READY → RETIRED` (with a covering READY snapshot) is allowed; `READY → FAILED` and recovery from terminal states are rejected.
+- Fixture flow is uniform: INSERT BUILDING → set manifest/shards → UPDATE READY → assert immutable fields.
+
+| Finding | Design | SQL object | API DTO | Test | Status |
+|---|---|---|---|---|---|
+| P1 Snapshot INSERT guard and READY completion | §17.7 | `trg_snapshot_insert_building`, `trg_snapshot_ready_requires_shard_totals` | n/a | T37, T38 | PASS (SQLite) |

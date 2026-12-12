@@ -102,6 +102,14 @@ class Base(unittest.TestCase):
                         (evidence, version, sha, vtype, result, role, "tool", "1", env, ref, "runner",
                          target, eplan_ver, eplan_build, at))
 
+    def snapshot(self, sid, *, watermark=0, minver=VER, state="READY", generated_at=None):
+        """Default fixture flow: INSERT BUILDING, then UPDATE to the requested state."""
+        ts = generated_at or ("2026-01-01 " + sid)
+        self.db.execute("INSERT INTO catalog_snapshots VALUES(?,3,?,0,NULL,?,0,?,?,'BUILDING')",
+                        (sid, ts, watermark, "0" * 64, minver))
+        if state and state != "BUILDING":
+            self.db.execute("UPDATE catalog_snapshots SET snapshot_state=? WHERE snapshot_id=?", (state, sid))
+
     def add_second(self):
         db = self.db
         db.execute("INSERT INTO catalog_artifacts VALUES('a2','EDZ','y.edz','@edz-file:y.edz','ACTIVE','2026-01-01','2026-01-01')")
@@ -306,8 +314,8 @@ class Sync(Base):
         bad = ["1a.2.3.4", "1.2x.3.4", "1.2.3", "1.2.3.4.5", ".1.2.3", "1.2.3.", "1..2.3", "1.2.3.-4"]
         for i, value in enumerate(bad):
             with self.subTest(value=value), self.assertRaises(sqlite3.IntegrityError):
-                self.db.execute("INSERT INTO catalog_snapshots VALUES(?,3,'now',0,NULL,0,0,?,?,'READY')", (f"s{i}", "0" * 64, value))
-        self.db.execute("INSERT INTO catalog_snapshots VALUES('s-ok',3,'now',0,NULL,0,0,?,?,'READY')", ("0" * 64, VER))
+                self.db.execute("INSERT INTO catalog_snapshots VALUES(?,3,'now',0,NULL,0,0,?,?,'BUILDING')", (f"s{i}", "0" * 64, value))
+        self.snapshot('s-ok', minver=VER)
         self.assertEqual(self.q("SELECT minimum_client_version FROM catalog_snapshots WHERE snapshot_id='s-ok'")[0][0], VER)
 
     def test_T12_T14_delta_replay_and_membership(self):
@@ -318,7 +326,7 @@ class Sync(Base):
             self.db.execute(ins, ("ev1-replay",))
         self.db.execute(ins.replace("'a1',1", "'a1',2"), ("ev2",))
         seqs = [r[0] for r in self.q("SELECT event_seq FROM catalog_sync_events ORDER BY event_seq")]
-        self.db.execute("INSERT INTO catalog_snapshots VALUES('s1',3,'now',2,NULL,?,0,?,'0.8.0.8','READY')", (seqs[1], "0" * 64))
+        self.snapshot('s1', watermark=seqs[1])
         self.db.execute("INSERT INTO catalog_delta_batches VALUES('bat1','s1',?,?,3,'0.8.0.8',1,0,?,'2026-01-01')", (seqs[0], seqs[1], "0" * 64))
         self.assertEqual(self.q("SELECT count(*) FROM v_delta_batch_events WHERE batch_id='bat1'")[0][0], 1)
         # wrong event_count
@@ -372,7 +380,7 @@ class Sync(Base):
         self.db.execute(ins, ("ev2", 2))
         self.db.execute("""INSERT INTO catalog_sync_events(event_seq,event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
             VALUES(4,'ev4','catalog_artifact','a1',3,'UPSERT','{}',3,'2026-01-01')""")
-        self.db.execute("INSERT INTO catalog_snapshots VALUES('s1',3,'now',3,NULL,4,0,?,'0.8.0.8','READY')", ("0" * 64,))
+        self.snapshot('s1', watermark=4)
         self.db.execute("INSERT INTO catalog_delta_batches VALUES('bat1','s1',2,4,3,'0.8.0.8',1,0,?,'2026-01-01')", ("0" * 64,))
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("UPDATE catalog_delta_batches SET event_count=2 WHERE batch_id='bat1'")
@@ -414,7 +422,7 @@ class Sync(Base):
         self.db.execute("DELETE FROM catalog_sync_events WHERE event_seq=?", (seqs[1],))
         self.assertEqual(self.q("SELECT count(*) FROM catalog_sync_events")[0][0], 1)
         # (6) a delta after prune is valid when it starts at the marker.
-        self.db.execute("INSERT INTO catalog_snapshots VALUES('s1',3,'now',1,NULL,?,0,?,'0.8.0.8','READY')", (seqs[2], "0" * 64))
+        self.snapshot('s1', watermark=seqs[2])
         self.db.execute("INSERT INTO catalog_delta_batches VALUES('b1','s1',?,?,3,'0.8.0.8',1,0,?,'2026-01-01')", (seqs[1], seqs[2], "0" * 64))
         self.assertEqual(self.q("SELECT count(*) FROM v_delta_batch_events WHERE batch_id='b1'")[0][0], 1)
 
@@ -424,7 +432,7 @@ class Sync(Base):
         for i in (1, 2, 3):
             self.db.execute(ins, (f"ev{i}", i))
         seqs = [r[0] for r in self.q("SELECT event_seq FROM catalog_sync_events ORDER BY event_seq")]
-        self.db.execute("INSERT INTO catalog_snapshots VALUES('s1',3,'t1',2,NULL,?,0,?,'0.8.0.8','READY')", (seqs[2], "0" * 64))
+        self.snapshot('s1', watermark=seqs[2], generated_at='t1')
         self.db.execute("INSERT INTO catalog_delta_batches VALUES('b1','s1',?,?,3,'0.8.0.8',2,0,?,'2026-01-01')", (seqs[0], seqs[2], "0" * 64))
         # (1) an ACTIVE batch protects its range.
         with self.assertRaises(sqlite3.IntegrityError):
@@ -435,7 +443,7 @@ class Sync(Base):
         # (2) snapshot retirement requires a covering READY snapshot.
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("UPDATE catalog_snapshots SET snapshot_state='RETIRED' WHERE snapshot_id='s1'")
-        self.db.execute("INSERT INTO catalog_snapshots VALUES('s2',3,'t2',2,NULL,?,0,?,'0.8.0.8','READY')", (seqs[2], "0" * 64))
+        self.snapshot('s2', watermark=seqs[2], generated_at='t2')
         self.db.execute("UPDATE catalog_snapshots SET snapshot_state='RETIRED' WHERE snapshot_id='s1'")
         # (3) the batch is expired and no longer blocks pruning.
         self.assertEqual(self.q("SELECT serving_state FROM v_delta_batch_serving WHERE batch_id='b1'")[0][0], "EXPIRED")
@@ -451,7 +459,7 @@ class Sync(Base):
         for i in (4, 5):
             self.db.execute(ins, (f"ev{i}", i))
         seqs2 = [r[0] for r in self.q("SELECT event_seq FROM catalog_sync_events ORDER BY event_seq")]
-        self.db.execute("INSERT INTO catalog_snapshots VALUES('s3',3,'t3',3,NULL,?,0,?,'0.8.0.8','READY')", (seqs2[-1], "0" * 64))
+        self.snapshot('s3', watermark=seqs2[-1], generated_at='t3')
         self.db.execute("INSERT INTO catalog_delta_batches VALUES('b2','s3',?,?,3,'0.8.0.8',3,0,?,'2026-01-02')", (seqs[1], seqs2[-1], "0" * 64))
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("UPDATE catalog_sync_state SET pruned_through_seq=?", (seqs2[-1] - 1,))
@@ -473,10 +481,11 @@ class Sync(Base):
         self.db.execute("""INSERT INTO catalog_sync_events(event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
             VALUES('ev1','catalog_artifact','a1',1,'UPSERT','{}',3,'2026-01-01')""")
         high = self.q("SELECT high_watermark_seq FROM catalog_sync_state")[0][0]
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('s-bad',3,'now',0,NULL,?,0,?,?,'BUILDING')", (high + 1, "0" * 64, VER))
         with self.assertRaises(sqlite3.IntegrityError):
-            self.db.execute("INSERT INTO catalog_snapshots VALUES('s-bad',3,'now',0,NULL,?,0,?,'0.8.0.8','READY')", (high + 1, "0" * 64))
-        self.db.execute("INSERT INTO catalog_snapshots VALUES('s-ok',3,'now',0,NULL,?,0,?,'0.8.0.8','READY')", (high, "0" * 64))
-        self.db.execute("INSERT INTO catalog_snapshots VALUES('s-build',3,'now',0,NULL,?,0,?,'0.8.0.8','BUILDING')", (high + 1, "0" * 64))
+            self.db.execute("UPDATE catalog_snapshots SET snapshot_state='READY' WHERE snapshot_id='s-bad'")
+        self.snapshot('s-ok', watermark=high)
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('s-build',3,'now',0,NULL,?,0,?,?,'BUILDING')", (high + 1, "0" * 64, VER))
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("UPDATE catalog_snapshots SET snapshot_state='READY' WHERE snapshot_id='s-build'")
 
@@ -508,7 +517,7 @@ class Sync(Base):
         # READY -> RETIRED requires a covering READY snapshot.
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("UPDATE catalog_snapshots SET snapshot_state='RETIRED' WHERE snapshot_id='s1'")
-        self.db.execute("INSERT INTO catalog_snapshots VALUES('s2',3,'t2',0,NULL,0,0,?,'0.8.0.8','READY')", ("0" * 64,))
+        self.snapshot('s2')
         self.db.execute("UPDATE catalog_snapshots SET snapshot_state='RETIRED' WHERE snapshot_id='s1'")
         # RETIRED is terminal.
         with self.assertRaises(sqlite3.IntegrityError):
@@ -529,12 +538,37 @@ class Sync(Base):
         self.db.execute("UPDATE catalog_snapshots SET snapshot_state='FAILED' WHERE snapshot_id='s1'")
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("INSERT INTO catalog_delta_batches VALUES('b2','s1',0,?,3,'0.8.0.8',1,0,?,'2026-01-01')", (seq, "0" * 64))
-        self.db.execute("INSERT INTO catalog_snapshots VALUES('s2',3,'t2',0,NULL,?,0,?,'0.8.0.8','READY')", (seq, "0" * 64))
+        self.snapshot('s2', watermark=seq)
         self.db.execute("INSERT INTO catalog_delta_batches VALUES('b3','s2',0,?,3,'0.8.0.8',1,0,?,'2026-01-01')", (seq, "0" * 64))
         self.assertEqual(self.q("SELECT serving_state FROM v_delta_batch_serving WHERE batch_id='b3'")[0][0], "ACTIVE")
-        self.db.execute("INSERT INTO catalog_snapshots VALUES('s3',3,'t3',0,NULL,?,0,?,'0.8.0.8','READY')", (seq, "0" * 64))
+        self.snapshot('s3', watermark=seq)
         self.db.execute("UPDATE catalog_snapshots SET snapshot_state='RETIRED' WHERE snapshot_id='s2'")
         self.assertEqual(self.q("SELECT serving_state FROM v_delta_batch_serving WHERE batch_id='b3'")[0][0], "EXPIRED")
+
+    def test_T37_snapshot_insert_guard(self):
+        for i, state in enumerate(("READY", "RETIRED", "FAILED")):
+            with self.subTest(state=state), self.assertRaises(sqlite3.IntegrityError):
+                self.db.execute("INSERT INTO catalog_snapshots VALUES(?,3,'now',0,NULL,0,0,?,?,'" + state + "')",
+                                (f"x{i}", "0" * 64, VER))
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('ok',3,'now',0,NULL,0,0,?,?,'BUILDING')", ("0" * 64, VER))
+        self.assertEqual(self.q("SELECT snapshot_state FROM catalog_snapshots WHERE snapshot_id='ok'")[0][0], "BUILDING")
+
+    def test_T38_snapshot_ready_conditions_and_immutability(self):
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('s1',3,'now',5,NULL,0,100,?,?,'BUILDING')", ("0" * 64, VER))
+        self.db.execute("INSERT INTO catalog_snapshot_shards VALUES('s1',0,'k0',?,60,3)", ("0" * 64,))
+        self.db.execute("INSERT INTO catalog_snapshot_shards VALUES('s1',1,'k1',?,40,2)", ("0" * 64,))
+        self.db.execute("UPDATE catalog_snapshots SET snapshot_state='READY' WHERE snapshot_id='s1'")
+        # Inconsistent shard totals are rejected at the READY transition.
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('s2',3,'now',9,NULL,0,100,?,?,'BUILDING')", ("0" * 64, VER))
+        self.db.execute("INSERT INTO catalog_snapshot_shards VALUES('s2',0,'k2',?,90,9)", ("0" * 64,))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE catalog_snapshots SET snapshot_state='READY' WHERE snapshot_id='s2'")
+        # Every immutable field is frozen after READY.
+        for column, value in (("manifest_sha256", "1" * 64), ("data_watermark_seq", 1),
+                              ("minimum_client_version", "0.9.0.0"), ("record_count", 6),
+                              ("total_bytes", 99), ("previous_snapshot_id", "s2")):
+            with self.subTest(column=column), self.assertRaises(sqlite3.IntegrityError):
+                self.db.execute(f"UPDATE catalog_snapshots SET {column}=? WHERE snapshot_id='s1'", (value,))
 
     def test_T26_concurrent_event_allocation(self):
         with tempfile.TemporaryDirectory() as tmp:
