@@ -65,7 +65,7 @@ describe("License-Key session token verifier", () => {
   });
 
   it("rejects expired, wrong-audience and overlong-lived tokens", async () => {
-    const expired = await signToken({ ...claims, exp: 1_800_000_000 });
+    const expired = await signToken({ ...claims, iat: 1_799_996_400, exp: 1_800_000_000 });
     await expect(verifySessionToken(expired, {
       resolveKey: () => secret,
       nowSeconds: 1_800_000_001,

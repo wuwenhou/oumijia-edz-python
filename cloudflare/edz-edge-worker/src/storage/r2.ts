@@ -138,7 +138,12 @@ export async function verifyStoredObject(
   expectedSize: number,
 ): Promise<{ key: string; size: number; sha256: string }> {
   normalizeSha256(sha256);
-  if (!key || key.length > 1024 || key.startsWith("/") || key.includes("..") || /[\\r\\n\\0]/.test(key)) {
+  const segments = key.split("/");
+  if (
+    !key || key.length > 1024 || key.startsWith("/") || key.endsWith("/") ||
+    key.includes("\\\\") || segments.some((segment) => !segment || segment === "." || segment === "..") ||
+    /[\\r\\n\\0]/.test(key)
+  ) {
     throw new R2IntegrityError("INVALID_OBJECT_KEY", "The internal R2 object key is invalid.");
   }
   const object = await bucket.head(key);
