@@ -41,6 +41,11 @@
                        "detail":  "two-statement command: second INSERT failed on UNIQUE, first was rolled back (row count 0)",
                        "verdict":  "PASS (atomic)",
                        "id":  "batch_atomicity"
+                   },
+                   {
+                       "detail":  "Inserting catalog_delta_batches.schema_version=9 (no cohort) after valid fixtures failed with FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY); the same insert with schema_version=3 succeeded.",
+                       "verdict":  "PASS (rejected)",
+                       "id":  "R7_delta_schema_cohort_fk_enforcement"
                    }
                ]
 }

@@ -126,12 +126,15 @@ Migrations applied from `migrations/d1/`: `0001_catalog_m1.sql` (122 commands) a
 | R8 valid cohort range | PASS (accepted) |
 | FTS5 create + MATCH | PASS |
 | Multi-statement batch atomicity | PASS: second statement failed (UNIQUE); first statement was rolled back (row count 0) |
+| R7 FK enforcement (delta schema cohort) | PASS (rejected): after valid fixtures, `catalog_delta_batches.schema_version=9` (no cohort) failed with `FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)`; the same insert with `schema_version=3` succeeded |
 
 This is local emulator evidence only. No login, no `--remote`, no Cloudflare resource was used.
 
 ## 11. Cross-workstream
 
-AGENT-01 Windows audit: `wuwenhou/Tool-Oumijia-EPLAN` branch `agent/phase1-21-windows-version-audit`, report `docs/research/PHASE1_21_WINDOWS_CLIENT_VERSION_AUDIT.md`. Only the shared workload seed (20261212) and counts in `profile_m2.json` are comparable; Windows FTS/provider results are not transferred to Backend. Backend's normalized schema (publications/blobs/versions/provenance) is not storage-model-identical to a denormalized Windows `catalog_search` table, so DB sizes and load times are not direct efficiency comparisons.
+AGENT-01 Windows M2 report: https://github.com/wuwenhou/Tool-Oumijia-EPLAN/blob/agent/m2-windows-3m-catalog-validation/docs/research/M2-3M-BENCHMARK-REPORT.md
+
+Only the shared workload seed (20261212) and record counts in `profile_m2.json` are comparable between the two workstreams. Windows FTS, provider or D1 results are not transferred to Backend (and vice versa). Backend's normalized schema (publications/blobs/versions/provenance) is not storage-model-identical to a denormalized Windows `catalog_search` table, so DB sizes and load times are not direct efficiency comparisons.
 
 ## 12. Findings and recommendations
 
