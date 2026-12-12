@@ -1,0 +1,38 @@
+name: M3 Cloudflare Worker local checks
+
+on:
+  push:
+    branches:
+      - agent/m3-cloudflare-d1-workers-r2
+    paths:
+      - "cloudflare/edz-edge-worker/**"
+      - "migrations/d1/**"
+      - ".github/workflows/m3-cloudflare-worker.yml"
+  pull_request:
+    paths:
+      - "cloudflare/edz-edge-worker/**"
+      - "migrations/d1/**"
+      - ".github/workflows/m3-cloudflare-worker.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  local-checks:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cloudflare/edz-edge-worker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: cloudflare/edz-edge-worker/package.json
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Verify migration copy, typecheck and unit tests
+        run: npm run check
+      - name: Apply accepted D1 migration to local Miniflare only
+        run: npm run db:migrate:local

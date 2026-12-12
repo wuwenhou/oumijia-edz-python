@@ -39,8 +39,8 @@ describe("Worker foundation routes", () => {
     );
     const body = await response.json() as { error: { code: string } };
 
-    expect(response.status).toBe(501);
-    expect(body.error.code).toBe("NOT_IMPLEMENTED");
+    expect(response.status).toBe(503);
+    expect(body.error.code).toBe("SESSION_AUTH_NOT_CONFIGURED");
   });
 
   it("does not enable wildcard or unconfigured CORS", async () => {

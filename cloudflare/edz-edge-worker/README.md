@@ -21,7 +21,7 @@ The Worker migration directory contains only the accepted M2 D1-safe catalog mig
     npm run db:migrate:local
     npm run dev
 
-Run npm run check:local to combine code checks with the local D1 migration.
+Run npm run check:local to combine code checks with the local D1 migration. GitHub Actions also runs this workflow on changes to the Cloudflare Worker branch.
 
 Set CURSOR_HMAC_SECRET only in local .dev.vars for local cursor tests or authenticated local integration. It must be at least 32 characters. Do not commit .dev.vars or use a production secret in local testing.
 
