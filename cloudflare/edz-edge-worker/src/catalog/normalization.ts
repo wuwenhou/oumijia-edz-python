@@ -1,6 +1,5 @@
 export class CatalogInputError extends Error {
   readonly code: string;
-
   constructor(code: string, message: string) {
     super(message);
     this.name = "CatalogInputError";
@@ -8,7 +7,9 @@ export class CatalogInputError extends Error {
   }
 }
 
-// Frozen M1 filename_key_v1: "@edz-file:" + NFC(basename(name)).lower().
+// D1 M1 migration and the M2 backend generator persist NFC + lower() without
+// the "@edz-file:" sentinel. The Windows local DB contract currently includes
+// that sentinel; this cross-workstream discrepancy is recorded for review.
 export function normalizeFilenamePrefix(input: string): string {
   const trimmed = input.trim();
   if (!trimmed || trimmed.length > 240) {
@@ -17,7 +18,7 @@ export function normalizeFilenamePrefix(input: string): string {
   if (trimmed.includes("/") || trimmed.includes("\\")) {
     throw new CatalogInputError("INVALID_FILENAME_PREFIX", "filename_prefix must not be a path.");
   }
-  return "@edz-file:" + trimmed.normalize("NFC").toLowerCase();
+  return trimmed.normalize("NFC").toLowerCase();
 }
 
 // Smallest Unicode scalar string strictly above every string with this prefix,
@@ -48,5 +49,5 @@ export function validatePartKey(input: string): string {
   if (!partKey || partKey.length > 256) {
     throw new CatalogInputError("INVALID_PART_KEY", "part_key must contain 1..256 characters.");
   }
-  return partKey; // Exact part identity is case- and punctuation-sensitive.
+  return partKey;
 }

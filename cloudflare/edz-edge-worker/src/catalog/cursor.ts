@@ -4,10 +4,20 @@ export class InvalidCatalogCursorError extends Error {
     this.name = "InvalidCatalogCursorError";
   }
 }
+export class StaleCatalogCursorError extends Error {
+  constructor() {
+    super("The catalogue changed between pages; a new search is required.");
+    this.name = "StaleCatalogCursorError";
+  }
+}
+
+export const CURRENT_CATALOG_SCHEMA_VERSION = 3;
 
 export type CatalogCursorPayload = {
   v: 1;
+  schemaVersion: number;
   filters: string;
+  watermark: number;
   afterFilenameKey: string;
   afterArtifactId: string;
   expiresAt: number;
@@ -21,7 +31,6 @@ function toBase64Url(bytes: Uint8Array): string {
   for (let index = 0; index < bytes.length; index += 1) binary += String.fromCharCode(bytes[index]);
   return btoa(binary).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
 }
-
 function fromBase64Url(value: string): Uint8Array {
   if (!/^[A-Za-z0-9_-]+$/.test(value)) throw new InvalidCatalogCursorError();
   const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
@@ -32,11 +41,8 @@ function fromBase64Url(value: string): Uint8Array {
     throw new InvalidCatalogCursorError();
   }
 }
-
 async function importHmacKey(secret: string): Promise<CryptoKey> {
-  if (secret.length < 32) {
-    throw new Error("CURSOR_HMAC_SECRET must contain at least 32 characters.");
-  }
+  if (secret.length < 32) throw new Error("CURSOR_HMAC_SECRET must contain at least 32 characters.");
   return crypto.subtle.importKey(
     "raw",
     encoder.encode(secret),
@@ -53,6 +59,7 @@ export async function digestCatalogFilters(filters: {
   limit: number;
 }): Promise<string> {
   const canonical = JSON.stringify({
+    schemaVersion: CURRENT_CATALOG_SCHEMA_VERSION,
     partKey: filters.partKey,
     filenamePrefixKey: filters.filenamePrefixKey,
     manufacturer: filters.manufacturer,
@@ -85,8 +92,9 @@ export async function decodeCatalogCursor(
   const encodedPayload = token.slice(0, separator);
   const signature = fromBase64Url(token.slice(separator + 1));
   const key = await importHmacKey(secret);
-  const valid = await crypto.subtle.verify("HMAC", key, signature, encoder.encode(encodedPayload));
-  if (!valid) throw new InvalidCatalogCursorError();
+  if (!await crypto.subtle.verify("HMAC", key, signature, encoder.encode(encodedPayload))) {
+    throw new InvalidCatalogCursorError();
+  }
 
   let payload: unknown;
   try {
@@ -100,8 +108,11 @@ export async function decodeCatalogCursor(
 
   const cursor = payload as CatalogCursorPayload;
   if (
+    cursor.schemaVersion !== CURRENT_CATALOG_SCHEMA_VERSION ||
     typeof cursor.filters !== "string" ||
     cursor.filters !== expectedFiltersDigest ||
+    !Number.isSafeInteger(cursor.watermark) ||
+    cursor.watermark < 0 ||
     typeof cursor.afterFilenameKey !== "string" ||
     typeof cursor.afterArtifactId !== "string" ||
     !Number.isSafeInteger(cursor.expiresAt) ||

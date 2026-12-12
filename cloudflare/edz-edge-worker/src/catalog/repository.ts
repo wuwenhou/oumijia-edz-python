@@ -1,4 +1,10 @@
-import { decodeCatalogCursor, digestCatalogFilters, encodeCatalogCursor } from "./cursor";
+import {
+  CURRENT_CATALOG_SCHEMA_VERSION,
+  decodeCatalogCursor,
+  digestCatalogFilters,
+  encodeCatalogCursor,
+  StaleCatalogCursorError,
+} from "./cursor";
 import {
   lexicographicPrefixSuccessor,
   normalizeFilenamePrefix,
@@ -17,6 +23,7 @@ export interface D1Statement {
 }
 export interface CatalogD1Database {
   prepare(sql: string): D1Statement;
+  batch<T = unknown>(statements: D1Statement[]): Promise<Array<D1Result<T>>>;
 }
 
 export type CatalogSearchInput = {
@@ -57,11 +64,9 @@ export class CatalogRepositoryError extends Error {
   }
 }
 
-type Filters = {
-  partKey: string | null;
-  filenamePrefixKey: string | null;
-  manufacturer: string | null;
-};
+type Filters = { partKey: string | null; filenamePrefixKey: string | null; manufacturer: string | null };
+type WatermarkRow = { high_watermark_seq: number };
+
 const DEFAULT_LIMIT = 30;
 const MAX_LIMIT = 100;
 const CURSOR_TTL_MS = 30 * 60 * 1000;
@@ -73,7 +78,6 @@ function parseLimit(value: number | undefined): number {
   }
   return value;
 }
-
 function normalizeFilters(input: CatalogSearchInput): Filters {
   const filters: Filters = {
     partKey: input.partKey === undefined ? null : validatePartKey(input.partKey),
@@ -137,7 +141,7 @@ SELECT
   am.description,
   am.ean,
   cp.published_at,
-  3 AS schema_version
+  ${CURRENT_CATALOG_SCHEMA_VERSION} AS schema_version
 FROM v_catalog_searchable s
 JOIN catalog_artifacts ca ON ca.catalog_artifact_id = s.catalog_artifact_id
 JOIN catalog_publications cp ON cp.publication_id = s.publication_id
@@ -162,15 +166,17 @@ export async function searchCatalog(
 ): Promise<CatalogSearchPage> {
   const filters = normalizeFilters(input);
   const limit = parseLimit(input.limit);
+  if (!options.cursorSecret || options.cursorSecret.length < 32) {
+    throw new CatalogRepositoryError("CURSOR_NOT_CONFIGURED", "Secure pagination is not configured.");
+  }
   const filterDigest = await digestCatalogFilters({ ...filters, limit });
   let after: { filenameKey: string; artifactId: string } | null = null;
+  let cursorWatermark: number | null = null;
 
   if (input.cursor) {
-    if (!options.cursorSecret) {
-      throw new CatalogRepositoryError("CURSOR_NOT_CONFIGURED", "Secure pagination is not configured.");
-    }
     const cursor = await decodeCatalogCursor(input.cursor, options.cursorSecret, filterDigest);
     after = { filenameKey: cursor.afterFilenameKey, artifactId: cursor.afterArtifactId };
+    cursorWatermark = cursor.watermark;
   }
 
   const bindings: Array<string | number | null> = [];
@@ -182,21 +188,40 @@ export async function searchCatalog(
   if (after) bindings.push(after.filenameKey, after.filenameKey, after.artifactId);
   bindings.push(limit + 1);
 
-  const result = await options.db.prepare(buildSql(filters, after !== null)).bind(...bindings).all<CatalogSearchRow>();
-  if (!result.success || !Array.isArray(result.results)) {
+  // D1.batch is atomic: the watermark and page query observe one database cut.
+  const watermarkStatement = options.db.prepare(
+    "SELECT high_watermark_seq FROM catalog_sync_state WHERE id = 1",
+  );
+  const pageStatement = options.db.prepare(buildSql(filters, after !== null)).bind(...bindings);
+  const batch = await options.db.batch([watermarkStatement, pageStatement]);
+  if (batch.length !== 2 || !batch[0].success || !batch[1].success) {
     throw new CatalogRepositoryError("CATALOG_QUERY_FAILED", "The catalogue query could not be completed.");
   }
+  const watermarkRow = batch[0].results[0] as WatermarkRow | undefined;
+  const queryResult = batch[1] as D1Result<CatalogSearchRow>;
+  if (
+    !watermarkRow ||
+    !Number.isSafeInteger(watermarkRow.high_watermark_seq) ||
+    watermarkRow.high_watermark_seq < 0 ||
+    !Array.isArray(queryResult.results)
+  ) {
+    throw new CatalogRepositoryError("CATALOG_QUERY_FAILED", "The catalogue watermark or query result is invalid.");
+  }
 
-  const hasMore = result.results.length > limit;
-  const items = hasMore ? result.results.slice(0, limit) : result.results;
+  const watermark = watermarkRow.high_watermark_seq;
+  if (cursorWatermark !== null && watermark !== cursorWatermark) {
+    throw new StaleCatalogCursorError();
+  }
+
+  const hasMore = queryResult.results.length > limit;
+  const items = hasMore ? queryResult.results.slice(0, limit) : queryResult.results;
   let nextCursor: string | null = null;
   if (hasMore) {
-    if (!options.cursorSecret) {
-      throw new CatalogRepositoryError("CURSOR_NOT_CONFIGURED", "Secure pagination is not configured.");
-    }
     const last = items[items.length - 1];
     nextCursor = await encodeCatalogCursor({
+      schemaVersion: CURRENT_CATALOG_SCHEMA_VERSION,
       filters: filterDigest,
+      watermark,
       afterFilenameKey: last.filename_key_v1,
       afterArtifactId: last.catalog_artifact_id,
       expiresAt: (options.now ?? Date.now()) + CURSOR_TTL_MS,

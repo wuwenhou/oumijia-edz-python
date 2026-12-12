@@ -1,4 +1,4 @@
-import { InvalidCatalogCursorError } from "./cursor";
+import { InvalidCatalogCursorError, StaleCatalogCursorError } from "./cursor";
 import { CatalogInputError } from "./normalization";
 import {
   CatalogRepositoryError,
@@ -82,6 +82,19 @@ export async function handleCatalogSearch(
     });
     return { status: 200, data: page, error: null };
   } catch (error) {
+    if (error instanceof StaleCatalogCursorError) {
+      return {
+        status: 410,
+        data: null,
+        error: {
+          code: "SNAPSHOT_REQUIRED",
+          message: "The catalogue changed between pages. Start a new search.",
+          retryable: false,
+          details: null,
+        },
+      };
+    }
+
     if (error instanceof InvalidCatalogCursorError) {
       return {
         status: 400,
@@ -96,7 +109,7 @@ export async function handleCatalogSearch(
     }
 
     if (error instanceof CatalogInputError || error instanceof CatalogRepositoryError) {
-      const status = error.code === "CATALOG_QUERY_FAILED" ? 503 : 400;
+      const status = error.code === "CATALOG_QUERY_FAILED" || error.code === "CURSOR_NOT_CONFIGURED" ? 503 : 400;
       return {
         status,
         data: null,
