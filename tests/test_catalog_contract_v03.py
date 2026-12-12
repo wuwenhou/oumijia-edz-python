@@ -1,12 +1,14 @@
 """SQLite prototype regression tests for the D1 catalog schema candidate v0.3.
 
 These are SQLite-level logic/syntax tests only. They are NOT Cloudflare D1
-evidence: D1-specific behavior (partial indexes, CHECK, composite FKs, view
-plans, batch semantics) remains BLOCKED until a disposable D1 database is
+evidence: D1-specific behavior (partial indexes, CHECK, composite FKs, views,
+triggers, batch semantics) remains BLOCKED until a disposable D1 database is
 explicitly authorized by the owner.
 """
 import pathlib
 import sqlite3
+import tempfile
+import threading
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -15,6 +17,7 @@ DTO_PATH = ROOT / "docs" / "proposals" / "d1-r2-v0.3" / "API_DTO_CONTRACT_v0.3.m
 
 SHA = "a" * 64
 SHA2 = "b" * 64
+VER = "0.8.0.8"
 
 
 def version_tuple(text):
@@ -58,17 +61,19 @@ class Base(unittest.TestCase):
         self.add_origin()
 
     def add_ack(self, evidence="e1", *, msg=500, part="SIE.1", sha=SHA, size=1000, state="VERIFIED",
-                ack_msg=None, ack_part=None, ack_sha=None, ack_size=None):
+                ack_msg=None, ack_part=None, ack_sha=None, ack_size=None,
+                src_state="posted", src_stage="posted", src_origin="upload", src_output=None):
+        am = ack_msg if ack_msg is not None else msg
         self.db.execute("""INSERT INTO publication_evidence(evidence_id,version_id,publication_id,evidence_kind,
             evidence_state,observed_destination_id,observed_message_id,observed_part_key,verified_sha256,
             verified_size_bytes,source_ref,verified_at,created_at)
             VALUES(?, 'v1','pub1','ACK_V24',?,-100,?,?,?,?,'publish_ack_v24:t1','2026-01-01','2026-01-01')""",
             (evidence, state, msg, part, sha, size))
-        self.db.execute("""INSERT INTO evidence_ack_v24 VALUES(?,?,?,?,?,?,?,?,?,?, '2026-01-01')""",
-            (evidence, "t" + evidence, -100, ack_msg if ack_msg is not None else msg,
-             "o1", ack_part if ack_part is not None else part,
+        self.db.execute("""INSERT INTO evidence_ack_v24 VALUES(?,?,?,?,?,?,?,?,?,?,'2026-01-01',?,?,?,?,?)""",
+            (evidence, "t" + evidence, -100, am, "o1", ack_part if ack_part is not None else part,
              "@edz-file:x.edz", ack_sha if ack_sha is not None else sha,
-             ack_size if ack_size is not None else size, "x.edz"))
+             ack_size if ack_size is not None else size, "x.edz",
+             src_state, src_stage, am, src_origin, src_output if src_output is not None else "o1"))
 
     def add_legacy(self, evidence="e2", *, sha=SHA, size=1000, msg=500, part="SIE.1", state="VERIFIED",
                    ev_sha=None, ev_size=None):
@@ -77,16 +82,22 @@ class Base(unittest.TestCase):
             verified_size_bytes,source_ref,verified_at,created_at)
             VALUES(?, 'v1','pub1','LEGACY_UPLOAD_PROOF',?,-100,?,?,?,?,'upload_proofs:-100:500:SIE.1','2026-01-01','2026-01-01')""",
             (evidence, state, msg, part, ev_sha if ev_sha is not None else sha, ev_size if ev_size is not None else size))
-        self.db.execute("INSERT INTO evidence_legacy_upload VALUES(?,-100,?,?,?,?, '2026-01-01')",
-                        (evidence, msg, part, sha, size))
+        self.db.execute("""INSERT INTO evidence_legacy_upload VALUES(?,-100,?,?,?,?,'2026-01-01','posted','posted',?,'upload')""",
+                        (evidence, msg, part, sha, size, msg))
 
     def add_origin(self, evidence="s1", *, version="v1", sha=SHA, generated=0, kind="PROVEN_V2_EQUIVALENT",
                    ov_sha=None, result="PASS", at="2026-01-01"):
         self.db.execute("""INSERT INTO source_origin_evidence VALUES(?,?,?,?,?,?,?,?,?,?)""",
                         (evidence, version, sha, generated, kind, ov_sha, result, "ref", "performer", at))
 
+    def add_validation(self, evidence="val1", *, version="v1", sha=SHA, vtype="STRUCTURAL", result="PASS",
+                       role="RUNTIME_STRUCTURAL", env="env", ref="ref", target=None, eplan_ver=None,
+                       eplan_build=None, at="2026-01-01"):
+        self.db.execute("""INSERT INTO validation_evidence VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (evidence, version, sha, vtype, result, role, "tool", "1", env, ref, "runner",
+                         target, eplan_ver, eplan_build, at))
+
     def add_second(self):
-        """Second artifact/version for isolation tests (same product)."""
         db = self.db
         db.execute("INSERT INTO catalog_artifacts VALUES('a2','EDZ','y.edz','@edz-file:y.edz','ACTIVE','2026-01-01','2026-01-01')")
         db.execute("""INSERT INTO catalog_publications(publication_id,catalog_artifact_id,destination_id,destination_message_id,
@@ -101,15 +112,17 @@ class Base(unittest.TestCase):
             evidence_state,observed_destination_id,observed_message_id,observed_part_key,verified_sha256,
             verified_size_bytes,source_ref,verified_at,created_at)
             VALUES('e3','v2','pub2','ACK_V24','VERIFIED',-100,501,'SIE.1',?,2000,'publish_ack_v24:t3','2026-01-01','2026-01-01')""", (SHA2,))
-        db.execute("INSERT INTO evidence_ack_v24 VALUES('e3','t3',-100,501,'o3','SIE.1','@edz-file:y.edz',?,2000,'y.edz','2026-01-01')", (SHA2,))
+        db.execute("""INSERT INTO evidence_ack_v24 VALUES('e3','t3',-100,501,'o3','SIE.1','@edz-file:y.edz',?,2000,'y.edz',
+            '2026-01-01','posted','posted',501,'upload','o3')""", (SHA2,))
         db.execute("""INSERT INTO source_origin_evidence VALUES('s2','v2',?,0,'PROVEN_V2_EQUIVALENT',NULL,'FAIL','ref','performer','2026-01-01')""", (SHA2,))
 
 
 class Evidence(Base):
-    def test_T01_evidence_identity_mismatch_blocks(self):
+    def test_T01_evidence_mirror_identity_mismatch_blocks(self):
         self.base()
         self.assertEqual(len(self.searchable()), 1)
-        self.db.execute("UPDATE evidence_ack_v24 SET ack_message_id=501 WHERE evidence_id='e1'")
+        # A second ACK evidence whose mirror message differs from the observed tuple.
+        self.add_ack(evidence="e2", ack_msg=501)
         self.assertEqual(self.searchable(), [])
 
     def test_T02a_ack_and_legacy_agree(self):
@@ -120,6 +133,7 @@ class Evidence(Base):
         self.assertGreaterEqual(row[0], 2)
         self.assertEqual(row[1], 1)
         self.assertEqual(row[2], 1)
+        self.assertEqual(row[3], 0)
 
     def test_T02b_ack_and_legacy_disagree(self):
         self.base()
@@ -128,7 +142,7 @@ class Evidence(Base):
 
     def test_T03_wrong_branch_size_blocks(self):
         self.base()
-        self.db.execute("UPDATE evidence_ack_v24 SET ack_size_bytes=999 WHERE evidence_id='e1'")
+        self.add_ack(evidence="e2", ack_size=999)
         self.assertEqual(self.searchable(), [])
 
     def test_T13_evidence_size_fk(self):
@@ -139,18 +153,41 @@ class Evidence(Base):
                 verified_size_bytes,source_ref,created_at)
                 VALUES('e9','v1','pub1','ACK_V24','UNVERIFIED',-100,500,'SIE.1',?,999,'ref','2026-01-01')""", (SHA,))
 
+    def test_T19_wrong_kind_mirror_rejected(self):
+        self.base()
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("""INSERT INTO evidence_legacy_upload VALUES('e1',-100,500,'SIE.1',?,1000,'2026-01-01','posted','posted',500,'upload')""", (SHA,))
+
+    def test_T20_missing_mirror_invalid(self):
+        self.base()
+        self.db.execute("""INSERT INTO publication_evidence(evidence_id,version_id,publication_id,evidence_kind,
+            evidence_state,observed_destination_id,observed_message_id,observed_part_key,verified_sha256,
+            verified_size_bytes,source_ref,verified_at,created_at)
+            VALUES('e4','v1','pub1','ACK_V24','VERIFIED',-100,500,'SIE.1',?,1000,'ref','2026-01-01','2026-01-01')""", (SHA,))
+        self.assertEqual(self.searchable(), [])
+
+    def test_T21_dual_mirror_rejected(self):
+        self.base()
+        self.add_legacy()
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("""INSERT INTO evidence_ack_v24 VALUES('e2','t2',-100,500,'o2','SIE.1','@edz-file:x.edz',?,1000,'x.edz',
+                '2026-01-01','posted','posted',500,'upload','o2')""", (SHA,))
+
+    def test_T22_rc27_source_predicates(self):
+        self.base()
+        for kwargs in ({"src_state": "claimed"}, {"src_stage": "sending"},
+                       {"src_origin": "inventory"}, {"src_output": "o9"}):
+            with self.subTest(**kwargs), self.assertRaises(sqlite3.IntegrityError):
+                self.add_ack(evidence="e5" + str(list(kwargs.values())[0])[:4], **kwargs)
+
 
 class SourceOriginal(Base):
     def test_T04_source_original_needs_origin_provenance(self):
         self.base()
         self.add_second()
         self.assertEqual(self.q("SELECT validation_level FROM v_validation_level WHERE version_id='v2'")[0][0], "GENERATED_UNVERIFIED")
-        # A generic PASS validation row must not grant SOURCE_ORIGINAL.
-        self.db.execute("""INSERT INTO validation_evidence VALUES('val1','v2',?,'STRUCTURAL','PASS','RUNTIME_STRUCTURAL',
-            'edzsplit','1','env','ref','runner',NULL,'2026-01-01')""", (SHA2,))
-        level = self.q("SELECT validation_level FROM v_validation_level WHERE version_id='v2'")[0][0]
-        self.assertNotEqual(level, "SOURCE_ORIGINAL")
-        # With a matching output-validation provenance it becomes assignable.
+        self.add_validation("val1", version="v2", sha=SHA2)
+        self.assertNotEqual(self.q("SELECT validation_level FROM v_validation_level WHERE version_id='v2'")[0][0], "SOURCE_ORIGINAL")
         self.add_origin(evidence="s3", version="v2", sha=SHA2, kind="OUTPUT_VALIDATION", ov_sha=SHA2)
         self.assertEqual(self.q("SELECT validation_level FROM v_validation_level WHERE version_id='v2'")[0][0], "SOURCE_ORIGINAL")
 
@@ -158,10 +195,10 @@ class SourceOriginal(Base):
 class Quarantine(Base):
     def _block(self, entity_type, entity_id):
         self.db.execute("INSERT INTO catalog_quarantine(quarantine_id,entity_type,entity_id,reason_code,created_at) VALUES(?,?,?,'ACTUAL_HASH_MISMATCH','2026-01-01')",
-                        ("q-" + entity_type, entity_type, entity_id))
-        self.assertEqual(self.searchable(), [], entity_type)
-        self.db.execute("DELETE FROM catalog_quarantine WHERE quarantine_id=?", ("q-" + entity_type,))
-        self.assertEqual(len(self.searchable()), 1, entity_type)
+                        ("q-" + entity_type + entity_id, entity_type, entity_id))
+        self.assertEqual(self.searchable(), [], entity_type + ":" + entity_id)
+        self.db.execute("DELETE FROM catalog_quarantine WHERE quarantine_id=?", ("q-" + entity_type + entity_id,))
+        self.assertEqual(len(self.searchable()), 1)
 
     def test_T05_quarantine_all_six_entity_types(self):
         self.base()
@@ -170,6 +207,12 @@ class Quarantine(Base):
             with self.subTest(entity_type=entity_type):
                 self._block(entity_type, entity_id)
 
+    def test_T23_quarantine_validation_and_source_origin_evidence(self):
+        self.base()
+        self.add_validation("valq", result="INCONCLUSIVE", ref=None)
+        self._block("evidence", "valq")
+        self._block("evidence", "s1")
+
 
 class Selection(Base):
     def test_T06_wrong_product_selection(self):
@@ -177,17 +220,14 @@ class Selection(Base):
         self.db.execute("INSERT INTO products(product_id,eplan_part_key,created_at,updated_at) VALUES('p2','SIE.2','2026-01-01','2026-01-01')")
         self.db.execute("INSERT INTO product_current_selection VALUES('p2','v1','SELECTED',1,NULL,'2026-01-01')")
         self.db.execute("INSERT INTO product_current_selection VALUES('p1','v1','SELECTED',1,NULL,'2026-01-01')")
-        p2 = self.q("SELECT selection_state, selected_version_id FROM v_product_current_selection WHERE product_id='p2'")[0]
-        p1 = self.q("SELECT selection_state, selected_version_id FROM v_product_current_selection WHERE product_id='p1'")[0]
-        self.assertEqual(tuple(p2), ("REVIEW_REQUIRED", None))
-        self.assertEqual(tuple(p1), ("SELECTED", "v1"))
+        self.assertEqual(tuple(self.q("SELECT selection_state, selected_version_id FROM v_product_current_selection WHERE product_id='p2'")[0]), ("REVIEW_REQUIRED", None))
+        self.assertEqual(tuple(self.q("SELECT selection_state, selected_version_id FROM v_product_current_selection WHERE product_id='p1'")[0]), ("SELECTED", "v1"))
 
     def test_T07_selection_to_quarantined_version(self):
         self.base()
         self.db.execute("INSERT INTO product_current_selection VALUES('p1','v1','SELECTED',1,NULL,'2026-01-01')")
         self.db.execute("INSERT INTO catalog_quarantine(quarantine_id,entity_type,entity_id,reason_code,created_at) VALUES('qv','version','v1','PUBLICATION_EVIDENCE_CONFLICT','2026-01-01')")
-        row = self.q("SELECT selection_state, selected_version_id FROM v_product_current_selection WHERE product_id='p1'")[0]
-        self.assertEqual(tuple(row), ("REVIEW_REQUIRED", None))
+        self.assertEqual(tuple(self.q("SELECT selection_state, selected_version_id FROM v_product_current_selection WHERE product_id='p1'")[0]), ("REVIEW_REQUIRED", None))
 
     def test_T15_operator_timestamp_not_auto_trusted(self):
         self.base()
@@ -201,19 +241,15 @@ class Validation(Base):
     def test_T08_pass_then_fail_supersedes(self):
         self.base()
         self.add_second()
-        self.db.execute("""INSERT INTO validation_evidence VALUES('val-pass','v2',?,'STRUCTURAL','PASS','RUNTIME_STRUCTURAL',
-            'edzsplit','1','env','ref','runner',NULL,'2026-01-01')""", (SHA2,))
-        self.db.execute("""INSERT INTO validation_evidence VALUES('val-fail','v2',?,'STRUCTURAL','FAIL','RUNTIME_STRUCTURAL',
-            'edzsplit','1','env','ref','runner',NULL,'2026-01-02')""", (SHA2,))
+        self.add_validation("val-pass", version="v2", sha=SHA2, at="2026-01-01")
+        self.add_validation("val-fail", version="v2", sha=SHA2, result="FAIL", at="2026-01-02")
         self.assertEqual(self.q("SELECT validation_level FROM v_validation_level WHERE version_id='v2'")[0][0], "GENERATED_UNVERIFIED")
-        # History is retained, both rows exist.
         self.assertEqual(self.q("SELECT count(*) FROM validation_evidence WHERE version_id='v2'")[0][0], 2)
 
     def test_T09_label_policy_versions(self):
         self.base()
         self.add_second()
-        self.db.execute("""INSERT INTO validation_evidence VALUES('val-pass','v2',?,'STRUCTURAL','PASS','RUNTIME_STRUCTURAL',
-            'edzsplit','1','env','ref','runner',NULL,'2026-01-01')""", (SHA2,))
+        self.add_validation("val-pass", version="v2", sha=SHA2)
         self.db.execute("""INSERT INTO validation_label_policy VALUES('pol1','STRUCTURAL_ONLY','Package structure checked',1,'op','2026-01-01',1,NULL)""")
         self.assertEqual(self.q("SELECT validation_level FROM v_validation_visible WHERE version_id='v2'")[0][0], "STRUCTURAL_ONLY")
         self.db.execute("""INSERT INTO validation_label_policy VALUES('pol2','STRUCTURAL_ONLY','Package structure checked (v2)',2,'op','2026-02-01',0,NULL)""")
@@ -223,28 +259,36 @@ class Validation(Base):
         self.db.execute("UPDATE validation_label_policy SET active=1 WHERE policy_id='pol2'")
         self.assertEqual(self.q("SELECT count(*) FROM validation_label_policy WHERE validation_level='STRUCTURAL_ONLY'")[0][0], 2)
 
-    def test_T16_writer_roles(self):
+    def test_T16_writer_roles_and_target(self):
         self.base()
         with self.assertRaises(sqlite3.IntegrityError):
-            self.db.execute("""INSERT INTO validation_evidence VALUES('bad1','v1',?,'STRUCTURAL','PASS','AUTHORIZED_OPERATOR',
-                'edzsplit','1','env','ref','op',NULL,'2026-01-01')""", (SHA,))
+            self.add_validation("bad1", role="AUTHORIZED_OPERATOR")
         with self.assertRaises(sqlite3.IntegrityError):
-            self.db.execute("""INSERT INTO validation_evidence VALUES('bad2','v1',?,'EPLAN_IMPORT','PASS','RUNTIME_STRUCTURAL',
-                'EPLAN','2026','env','ref','runner',NULL,'2026-01-01')""", (SHA,))
+            self.add_validation("bad2", vtype="EPLAN_IMPORT", role="RUNTIME_STRUCTURAL")
         self.db.execute("""INSERT INTO eplan_supported_targets VALUES('t1','EPLAN 2026','b1','prod','ACTIVE','op','2026-01-01',NULL,NULL)""")
-        self.db.execute("""INSERT INTO validation_evidence VALUES('ok1','v1',?,'EPLAN_IMPORT','PASS','AUTHORIZED_OPERATOR',
-            'EPLAN','2026','env','ref','op','t1','2026-01-01')""", (SHA,))
+        self.add_validation("ok1", vtype="EPLAN_IMPORT", role="AUTHORIZED_OPERATOR", env="prod", target="t1",
+                            eplan_ver="EPLAN 2026", eplan_build="b1")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.add_validation("bad3", vtype="EPLAN_IMPORT", role="AUTHORIZED_OPERATOR", env="dev", target="t1",
+                                eplan_ver="EPLAN 2026", eplan_build="b1")
+        self.db.execute("UPDATE eplan_supported_targets SET target_state='RETIRED', retired_at='2026-02-01' WHERE target_id='t1'")
+        self.assertNotEqual(self.q("SELECT validation_level FROM v_validation_level WHERE version_id='v1'")[0][0], "EPLAN_APPROVED")
+
+    def test_T27_pass_requires_evidence_ref(self):
+        self.base()
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.add_validation("noref", ref=None)
 
 
 class Sync(Base):
-    def test_T11_client_version_format(self):
+    def test_T11_client_version_format_sql(self):
         self.assertGreater(version_tuple("0.10.0.0"), version_tuple("0.8.0.8"))
-        self.assertEqual(version_tuple("0.8.0.8"), version_tuple("0.8.0.8"))
-        with self.assertRaises(ValueError):
-            version_tuple("0.8.0")
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.db.execute("""INSERT INTO catalog_snapshots VALUES('s-bad',3,'now',0,NULL,0,0,?,'1', 'READY')""", ("0" * 64,))
-        self.db.execute("""INSERT INTO catalog_snapshots VALUES('s1',3,'now',0,NULL,0,0,?,'0.8.0.8','READY')""", ("0" * 64,))
+        bad = ["1a.2.3.4", "1.2x.3.4", "1.2.3", "1.2.3.4.5", ".1.2.3", "1.2.3.", "1..2.3", "1.2.3.-4"]
+        for i, value in enumerate(bad):
+            with self.subTest(value=value), self.assertRaises(sqlite3.IntegrityError):
+                self.db.execute("INSERT INTO catalog_snapshots VALUES(?,3,'now',0,NULL,0,0,?,?,'READY')", (f"s{i}", "0" * 64, value))
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('s-ok',3,'now',0,NULL,0,0,?,?,'READY')", ("0" * 64, VER))
+        self.assertEqual(self.q("SELECT minimum_client_version FROM catalog_snapshots WHERE snapshot_id='s-ok'")[0][0], VER)
 
     def test_T12_T14_delta_replay_and_membership(self):
         ins = """INSERT INTO catalog_sync_events(event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
@@ -254,9 +298,103 @@ class Sync(Base):
             self.db.execute(ins, ("ev1-replay",))
         self.db.execute(ins.replace("'a1',1", "'a1',2"), ("ev2",))
         seqs = [r[0] for r in self.q("SELECT event_seq FROM catalog_sync_events ORDER BY event_seq")]
-        self.db.execute("""INSERT INTO catalog_snapshots VALUES('s1',3,'now',0,NULL,0,0,?,'0.8.0.8','READY')""", ("0" * 64,))
-        self.db.execute("""INSERT INTO catalog_delta_batches VALUES('bat1','s1',?,?,3,'0.8.0.8',2,0,?,'2026-01-01')""", (seqs[0], seqs[1], "0" * 64))
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('s1',3,'now',2,NULL,?,0,?,'0.8.0.8','READY')", (seqs[1], "0" * 64))
+        self.db.execute("INSERT INTO catalog_delta_batches VALUES('bat1','s1',?,?,3,'0.8.0.8',1,0,?,'2026-01-01')", (seqs[0], seqs[1], "0" * 64))
         self.assertEqual(self.q("SELECT count(*) FROM v_delta_batch_events WHERE batch_id='bat1'")[0][0], 1)
+        # wrong event_count
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO catalog_delta_batches VALUES('bat2','s1',?,?,3,'0.8.0.8',2,0,?,'2026-01-01')", (seqs[0], seqs[1], "0" * 64))
+        # invalid range
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO catalog_delta_batches VALUES('bat3','s1',?,?,3,'0.8.0.8',1,0,?,'2026-01-01')", (seqs[1], seqs[1], "0" * 64))
+        # beyond snapshot watermark
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO catalog_delta_batches VALUES('bat4','s1',?,?,3,'0.8.0.8',0,0,?,'2026-01-01')", (seqs[1], seqs[1] + 10, "0" * 64))
+
+    def test_T25_watermark_monotonic_and_no_reuse(self):
+        self.db.execute("""INSERT INTO catalog_sync_events(event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
+            VALUES('ev1','catalog_artifact','a1',1,'UPSERT','{}',3,'2026-01-01')""")
+        seq1 = self.q("SELECT event_seq FROM catalog_sync_events")[0][0]
+        self.assertEqual(self.q("SELECT high_watermark_seq FROM catalog_sync_state")[0][0], seq1)
+        self.db.execute("""INSERT INTO catalog_sync_events(event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
+            VALUES('ev2','catalog_artifact','a1',2,'UPSERT','{}',3,'2026-01-01')""")
+        seq2 = self.q("SELECT MAX(event_seq) FROM catalog_sync_events")[0][0]
+        self.assertGreater(seq2, seq1)
+        self.assertEqual(self.q("SELECT high_watermark_seq FROM catalog_sync_state")[0][0], seq2)
+        self.db.execute("DELETE FROM catalog_sync_events WHERE event_seq=?", (seq1,))
+        self.db.execute("UPDATE catalog_sync_state SET pruned_through_seq=?", (seq1,))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("""INSERT INTO catalog_sync_events(event_seq,event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
+                VALUES(?,'ev-old','catalog_artifact','a1',3,'UPSERT','{}',3,'2026-01-01')""", (seq1,))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE catalog_sync_state SET high_watermark_seq=?", (seq1,))
+
+    def test_T26_concurrent_event_allocation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "sync.db"
+            setup = sqlite3.connect(path)
+            setup.executescript(SQL_PATH.read_text(encoding="utf-8"))
+            setup.commit()
+            setup.close()
+            errors = []
+
+            def writer(worker):
+                conn = sqlite3.connect(path, timeout=30)
+                conn.execute("PRAGMA busy_timeout=30000")
+                try:
+                    for i in range(10):
+                        conn.execute("""INSERT INTO catalog_sync_events(event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
+                            VALUES(?,'catalog_artifact',?,?,'UPSERT','{}',3,'2026-01-01')""", (f"w{worker}-{i}", f"a{worker}", i + 1))
+                        conn.commit()
+                except Exception as exc:  # pragma: no cover
+                    errors.append(exc)
+                finally:
+                    conn.close()
+
+            threads = [threading.Thread(target=writer, args=(w,)) for w in (1, 2)]
+            for t in threads: t.start()
+            for t in threads: t.join()
+            self.assertEqual(errors, [])
+            check = sqlite3.connect(path)
+            count, distinct, mx = check.execute("SELECT count(*), count(DISTINCT event_seq), MAX(event_seq) FROM catalog_sync_events").fetchone()
+            watermark = check.execute("SELECT high_watermark_seq FROM catalog_sync_state").fetchone()[0]
+            check.close()
+            self.assertEqual(count, 20)
+            self.assertEqual(distinct, 20)
+            self.assertEqual(watermark, mx)
+
+
+class Guards(Base):
+    def test_T24_append_only_evidence(self):
+        self.base()
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE evidence_ack_v24 SET ack_size_bytes=999 WHERE evidence_id='e1'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("DELETE FROM evidence_ack_v24 WHERE evidence_id='e1'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE publication_evidence SET source_ref='changed' WHERE evidence_id='e1'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("DELETE FROM source_origin_evidence WHERE evidence_id='s1'")
+        self.add_validation("valx", result="INCONCLUSIVE", ref=None)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("DELETE FROM validation_evidence WHERE evidence_id='valx'")
+        # The documented state transition remains allowed.
+        self.db.execute("UPDATE publication_evidence SET evidence_state='INCOMPLETE' WHERE evidence_id='e1'")
+        self.assertEqual(self.q("SELECT evidence_state FROM publication_evidence WHERE evidence_id='e1'")[0][0], "INCOMPLETE")
+
+
+class DownloadPrecedence(Base):
+    def test_T18_searchable_before_downloadable(self):
+        self.base()
+        self.assertEqual(len(self.q("SELECT version_id FROM v_catalog_downloadable")), 1)
+        self.db.execute("""UPDATE blob_objects SET object_state='UPLOAD_PENDING', verified_sha256=NULL,
+            verified_size_bytes=NULL, verified_at=NULL WHERE blob_id='b1'""")
+        # Eligible but bytes pending: searchable yes, downloadable no -> CACHE_PENDING reachable.
+        self.assertEqual(len(self.q("SELECT version_id FROM v_catalog_searchable")), 1)
+        self.assertEqual(self.q("SELECT version_id FROM v_catalog_downloadable"), [])
+        self.db.execute("INSERT INTO catalog_quarantine(quarantine_id,entity_type,entity_id,reason_code,created_at) VALUES('qx','version','v1','PUBLICATION_EVIDENCE_CONFLICT','2026-01-01')")
+        # Ineligible: neither searchable nor downloadable -> NOT_DOWNLOADABLE.
+        self.assertEqual(self.q("SELECT version_id FROM v_catalog_searchable"), [])
 
 
 class Docs(unittest.TestCase):
@@ -271,7 +409,7 @@ class Docs(unittest.TestCase):
         text = DTO_PATH.read_text(encoding="utf-8")
         section = text.split("### 6.1 Create")[1].split("### 6.2")[0]
         for step in ("1. Reject unknown/invalid key", "2. Authenticate", "3. Unknown version",
-                     "4. Eligibility/availability", "5. License Server reserve", "6. If the blob is",
+                     "4. Eligibility check", "5. License Server reserve", "6. Availability check",
                      "7. Otherwise reserve quota"):
             self.assertIn(step, section)
 

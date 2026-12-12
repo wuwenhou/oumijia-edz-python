@@ -109,10 +109,12 @@ Deterministic sequence:
 1. Reject unknown/invalid key → `400 INVALID_REQUEST`.
 2. Authenticate → `401`, authorize customer key → `403 FORBIDDEN`.
 3. Unknown version → `404 NOT_FOUND`.
-4. Eligibility/availability check (`v_catalog_downloadable`, not withdrawn/quarantined) → `409 NOT_DOWNLOADABLE`.
+4. Eligibility check (`v_catalog_searchable`: identity, publication proof, validation visibility, not withdrawn/quarantined) → `409 NOT_DOWNLOADABLE`.
 5. License Server reserve → `403 LICENSE_REQUIRED` on denial.
-6. If the blob is `PENDING_CACHE` after all of the above → `503 CACHE_PENDING`.
+6. Availability check (blob state / `v_catalog_downloadable`): if `PENDING_CACHE` → `503 CACHE_PENDING`; if `UNAVAILABLE` → `409 NOT_DOWNLOADABLE`.
 7. Otherwise reserve quota (idempotent), sign a short-lived URL and return `201` with `state=DOWNLOADING` and the URL. If signing must be deferred, return `202` with `state=RESERVED` and no URL.
+
+Step 4 must not use `v_catalog_downloadable`: a `PENDING_CACHE` blob is searchable but not downloadable, so checking downloadability first would make step 6 unreachable. Searchability is the eligibility gate; availability is evaluated separately after it.
 
 Error precedence is exactly the numbered order above: a request that fails an earlier step never reports a later error. Retrying the same `Idempotency-Key` returns the stored outcome (same `download_id`, no second reservation); it never re-charges.
 

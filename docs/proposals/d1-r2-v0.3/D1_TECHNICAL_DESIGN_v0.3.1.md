@@ -118,6 +118,8 @@ Both must be complete and must agree on destination, message, part key, SHA-256 
 
 Accepted evidence rows are append-only. Corrections are new reconciliation evidence rows referencing the old `source_ref`; an accepted row is never updated or deleted. Evidence state transitions are limited to `UNVERIFIED → VERIFIED | INCOMPLETE | CONFLICT` and are recorded by an ingestion service identity, never by an operator directly.
 
+SQL-level append-only guards (PROPOSED, trigger support on D1 unverified): publication evidence identity fields are immutable and only its state/verified fields may transition; mirror, validation and source-origin evidence reject every UPDATE and DELETE. If D1 cannot enforce triggers, the fallback boundary is a restricted writer interface plus audit, and the immutability claim must be marked GAP rather than PASS.
+
 ### 5.5 SQL binding (Phase 1.9C)
 
 `source_ref` is never the only proof. The SQL candidate stores the exact rc27 writer fields in branch mirror tables:
@@ -126,6 +128,8 @@ Accepted evidence rows are append-only. Corrections are new reconciliation evide
 - `evidence_legacy_upload` mirrors the upload receipt tuple and `upload_proofs`: destination, message, part key, proof SHA-256, proof size.
 
 `publication_evidence.publication_id` binds each evidence row to the private publication tuple. The composite foreign key `(version_id, verified_sha256, verified_size_bytes)` binds the verified evidence to the version SHA **and size**. The canonical view `v_evidence_valid` compares every branch field against the private tuple, the PRIMARY product part key, the version SHA and the version size; `v_publication_proof_status` accepts a version only when at least one branch is valid, no branch is invalid (unverified, incomplete or conflicting), and (when both kinds exist) all valid branches agree on SHA and size.
+
+Mirror tables are typed and guarded: triggers reject an ACK mirror on legacy evidence (and the reverse) and reject a dual mirror. Each mirror records the rc27 source predicates with CHECK constraints: receipt origin `upload`, publish state `posted`, attempt stage `posted`, candidate message equal to the mirror message, and publish output equal to the ACK output. Evidence without exactly one correctly typed mirror is invalid in the proof view.
 
 ### 5.6 What evidence proves
 
@@ -201,7 +205,7 @@ Views are the single source of truth (definitions in `d1/0002_catalog_schema_v0.
 7. `v_selection_candidates` / `v_product_current_selection` — trusted-timestamp candidates and a validated selection projection.
 8. `v_delta_batch_events` — batch membership by half-open event range.
 
-Quarantine scope: a quarantine row on any of the six entity types blocks the catalog record as follows: `artifact` and `metadata` block by artifact id; `publication` by publication id; `version` and `evidence` by version (evidence = any evidence row of that version); `product` by the PRIMARY product id. RELATED-product quarantine hides that relation only and is reported in the DTO, not silently dropped.
+Quarantine scope: a quarantine row on any of the six entity types blocks the catalog record as follows: `artifact` and `metadata` block by artifact id; `publication` by publication id; `version` by version id; `evidence` blocks when the id belongs to any row in `publication_evidence`, `validation_evidence` or `source_origin_evidence` of that version; `product` by the PRIMARY product id. RELATED-product quarantine hides that relation only and is reported in the DTO, not silently dropped.
 
 Rules: SEARCHABLE may be true with R2 `PENDING_CACHE`; DOWNLOADABLE requires `AVAILABLE` plus verified SHA/size; final authorization is still a License Server decision and is not implied by these views. There is no mutable boolean that can override quarantine.
 
@@ -220,7 +224,7 @@ Customer availability projection: `AVAILABLE` → `AVAILABLE`; `UPLOAD_PENDING|U
 - Manifest fields: `catalog_schema_version`, `snapshot_id`, `generated_at`, `record_count`, `previous_snapshot_id`, `data_watermark`, byte size, SHA-256, `minimum_client_version`, shard list.
 - **`minimum_client_version` is one canonical cross-platform format:** a normalized 4-part version string `MAJOR.MINOR.PATCH.BUILD` (e.g. `0.8.0.8`), compared numerically part by part after zero-padding. SQL, DTO, snapshot manifest and the Windows client must all use this string; no integer version remains.
 - Cursor: opaque, HMAC-signed token `{snapshot_id, watermark, schema_version, expiry}`; raw `event_seq` never exposed.
-- **Monotonic watermark under retention:** `catalog_sync_state.high_watermark_seq` is the only source of new event sequence numbers; old events may be pruned only from the low end (`pruned_through_seq`) and the newest event is never pruned, so a sequence number is never reused. `INTEGER PRIMARY KEY` rowid reuse alone is not a retention policy.
+- **Monotonic watermark under retention:** `catalog_sync_state.high_watermark_seq` is the only source of new event sequence numbers; an AFTER INSERT trigger advances it atomically in the same transaction as the event insert. Old events may be pruned only from the low end (`pruned_through_seq`), never the newest event, so a sequence number is never reused: a trigger rejects any insert at or below `pruned_through_seq` and any watermark regression. `INTEGER PRIMARY KEY` rowid reuse alone is not a retention policy.
 - **Delta membership:** a batch covers exactly the half-open event range `(from_seq, to_seq]` (`v_delta_batch_events`). Replaying a batch is idempotent because `UNIQUE(entity_type, entity_id, entity_revision)` rejects a duplicate revision; tombstone events carry a reason in the payload.
 - Delta expires when its base snapshot is retired or the cursor is older than the oldest retained delta; the API answers `410 SNAPSHOT_REQUIRED` with the latest snapshot manifest.
 - Retention policy (not arbitrary): keep every snapshot referenced by a supported client version; retain deltas while their base snapshot is retained and until all supported clients can catch up. Exact numeric retention stays a configuration parameter pending measured storage/cost data.
@@ -279,18 +283,18 @@ Status legend: PASS = addressed with source/SQL/test evidence at the SQLite-prot
 
 | Finding (Coordinator review) | Design | SQL object | API DTO | Test | Status |
 |---|---|---|---|---|---|
-| F-P0-1 Publication proof binding | §5.5 | `publication_evidence.publication_id`, composite FK `(version_id, verified_sha256, verified_size_bytes)`, `evidence_ack_v24`, `evidence_legacy_upload`, `v_evidence_branch_identity`, `v_evidence_valid`, `v_publication_proof_status` | §4-5 | T01, T02a, T02b, T03, T13 | PASS |
+| F-P0-1 Publication proof binding | §5.5 | `publication_evidence.publication_id`, composite FK `(version_id, verified_sha256, verified_size_bytes)`, `evidence_ack_v24`, `evidence_legacy_upload`, mirror-kind triggers, `v_evidence_branch_identity`, `v_evidence_valid`, `v_publication_proof_status` | §4-5 | T01, T02a, T02b, T03, T13, T19, T20, T21, T22 | PASS (SQLite prototype assertions above only) |
 | F-P0-2 SOURCE_ORIGINAL provenance | §6.0 | `source_origin_evidence`, `v_latest_source_origin`, `v_validation_level` | §3.1 | T04 | PASS |
-| F-P0-3 Quarantine enforcement (6 types) | §9 | `v_quarantine_blocking`, `v_catalog_searchable` | §5 | T05a-f | PASS |
+| F-P0-3 Quarantine enforcement (6 types) | §9 | `v_quarantine_blocking`, `v_catalog_searchable` | §5 | T05a-f, T23 | PASS (SQLite prototype assertions above only) |
 | F-P0-4 Product-current selection validation | §8 | `v_selection_candidates`, `v_product_current_selection` | §5 | T06, T07 | PASS |
 | F-P1-1 Trusted `published_at` | §8 | `catalog_publications.published_at_source` CHECK, `v_selection_candidates` | §8 | T15 | PASS |
 | F-P1-2 PASS/FAIL history, latest wins | §6.0 | `validation_evidence`, `v_latest_validation`, `v_validation_level` | §3.1 | T08 | PASS |
 | F-P1-3 Label policy versioning | §6.0 | `validation_label_policy` + unique active partial index | §3.1 | T09 | PASS |
 | F-P1-4 Validation writer path | §7.1 | `validation_evidence.writer_role` CHECKs | §3.1 | T16 | PASS |
-| F-P1-5 Snapshot shard retrieval | §11 | `catalog_snapshot_shards.object_key` internal only | §8 | T10 | PASS |
+| F-P1-5 Snapshot shard retrieval | §11 | `catalog_snapshot_shards.object_key` internal only | §8 | T10 | PASS (DTO document check only; no server retrieval implemented) |
 | F-P1-6 Client version format | §11 | `minimum_client_version TEXT` 4-part CHECK | §8-9 | T11 | PASS |
 | F-P1-7 Product-scoped current flag | §8 | removed `artifact_versions.is_current`; `product_current_selection` | §5 | T06 | PASS |
-| F-P1-8 Download reservation sequence | §12 | n/a (License Server boundary) | §6-7 | T17 | PASS (DTO), BLOCKED (License Server) |
+| F-P1-8 Download reservation sequence | §12 | n/a (License Server boundary) | §6-7 | T17 | GAP (DTO sequence documented; License Server not implemented) |
 | F-P2-1 Delta/event mapping + retention | §11 | `catalog_sync_state`, `v_delta_batch_events`, `catalog_delta_batches` | §9-10 | T12, T14 | PASS (logical contract) |
 | F-P2-2 Cursor expiry/recovery | §11 | `catalog_sync_state.pruned_through_seq` | §10 | T12 | PASS (logical contract) |
 | F-P2-3 Compression compatibility | §11 | n/a | §8 | NOT RUN | BLOCKED (Windows zstd capability) |
@@ -299,3 +303,17 @@ Status legend: PASS = addressed with source/SQL/test evidence at the SQLite-prot
 | R2 lifecycle / signed URL tests | §10 | n/a | §6-8 | NOT RUN | BLOCKED |
 | License Server existence/interface | §12 | n/a | §7 | NOT RUN | BLOCKED |
 | Image-to-source provenance | header | n/a | n/a | NOT RUN | BLOCKED |
+
+### 16.1 Phase 1.10 hardening rows (F1-F9)
+
+| Finding | Design | SQL object | API DTO | Test | Status |
+|---|---|---|---|---|---|
+| F1 Evidence kind ↔ exactly one typed mirror + rc27 predicates | §5.5 | `trg_ack_mirror_kind`, `trg_legacy_mirror_kind`, `source_*` CHECKs | §4 | T19, T20, T21, T22 | PASS (SQLite) |
+| F2 Quarantine on publication/validation/source-origin evidence | §9 | `v_catalog_searchable` evidence union | §5 | T23 | PASS (SQLite) |
+| F3 PASS evidence_ref + exact EPLAN target tuple | §6.0, §7 | `validation_evidence` CHECK + composite FK | §3.1 | T16, T27 | PASS (SQLite) |
+| F4 Strict four-part client version | §11 | version CHECK expression | §8-9 | T11 | PASS (SQLite) |
+| F5 Event watermark allocation/pruning/non-reuse | §11 | `trg_sync_event_watermark`, `trg_sync_event_no_reuse`, `trg_sync_state_monotonic` | §10 | T25, T26 | PASS (SQLite); D1 batch semantics BLOCKED |
+| F6 Delta event_count/range/watermark | §11 | `trg_delta_batch_valid` | §9 | T12/T14 | PASS (SQLite) |
+| F7 Download precedence | §9 | `v_catalog_searchable` vs `v_catalog_downloadable` | §6.1 | T18 | PASS (view logic only) |
+| F8 Append-only evidence guards | §5.4 | evidence triggers | n/a | T24 | PASS (SQLite triggers); D1 trigger support BLOCKED |
+| F9 Traceability honesty | §16 | n/a | n/a | n/a | PASS (this revision) |

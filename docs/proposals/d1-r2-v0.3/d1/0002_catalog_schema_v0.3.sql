@@ -174,7 +174,12 @@ CREATE TABLE evidence_ack_v24 (
   ack_local_sha256 TEXT NOT NULL CHECK(length(ack_local_sha256)=64 AND ack_local_sha256 NOT GLOB '*[^0-9a-f]*'),
   ack_size_bytes INTEGER NOT NULL CHECK(ack_size_bytes>0),
   ack_filename TEXT NOT NULL,
-  ack_at REAL NOT NULL
+  ack_at REAL NOT NULL,
+  source_publish_state TEXT NOT NULL CHECK(source_publish_state='posted'),
+  source_attempt_stage TEXT NOT NULL CHECK(source_attempt_stage='posted'),
+  source_candidate_message_id INTEGER NOT NULL CHECK(source_candidate_message_id=ack_message_id),
+  source_receipt_origin TEXT NOT NULL CHECK(source_receipt_origin='upload'),
+  source_publish_output_id INTEGER NOT NULL CHECK(source_publish_output_id=ack_output_id)
 );
 
 -- LEGACY_UPLOAD_PROOF branch: exact mirror of receipts + upload_proofs.
@@ -185,7 +190,11 @@ CREATE TABLE evidence_legacy_upload (
   receipt_part_key TEXT NOT NULL,
   proof_sha256 TEXT NOT NULL CHECK(length(proof_sha256)=64 AND proof_sha256 NOT GLOB '*[^0-9a-f]*'),
   proof_size_bytes INTEGER NOT NULL CHECK(proof_size_bytes>0),
-  proof_written_at TEXT
+  proof_written_at TEXT,
+  source_publish_state TEXT NOT NULL CHECK(source_publish_state='posted'),
+  source_attempt_stage TEXT NOT NULL CHECK(source_attempt_stage='posted'),
+  source_candidate_message_id INTEGER NOT NULL CHECK(source_candidate_message_id=receipt_message_id),
+  source_receipt_origin TEXT NOT NULL CHECK(source_receipt_origin='upload')
 );
 
 -- SOURCE_ORIGINAL provenance. A generic PASS validation row cannot grant it.
@@ -216,6 +225,7 @@ CREATE TABLE eplan_supported_targets (
   retired_at TEXT,
   notes TEXT,
   UNIQUE(eplan_version, eplan_build, environment_profile),
+  UNIQUE(target_id, eplan_version, eplan_build, environment_profile),
   CHECK(target_state<>'RETIRED' OR retired_at IS NOT NULL)
 );
 
@@ -233,12 +243,18 @@ CREATE TABLE validation_evidence (
   environment TEXT,
   evidence_ref TEXT,
   performed_by TEXT NOT NULL,
-  eplan_target_id TEXT REFERENCES eplan_supported_targets(target_id),
+  eplan_target_id TEXT,
+  eplan_version TEXT,
+  eplan_build TEXT,
   validated_at TEXT NOT NULL,
   FOREIGN KEY(version_id, sha256) REFERENCES artifact_versions(version_id, sha256),
+  FOREIGN KEY(eplan_target_id, eplan_version, eplan_build, environment)
+    REFERENCES eplan_supported_targets(target_id, eplan_version, eplan_build, environment_profile),
   CHECK(validation_type<>'STRUCTURAL' OR writer_role='RUNTIME_STRUCTURAL'),
   CHECK(validation_type<>'EPLAN_IMPORT' OR writer_role IN ('AUTHORIZED_OPERATOR','CONTROLLED_EPLAN_RUNNER')),
-  CHECK(validation_type<>'EPLAN_IMPORT' OR eplan_target_id IS NOT NULL)
+  CHECK(validation_type<>'EPLAN_IMPORT' OR (eplan_target_id IS NOT NULL AND eplan_version IS NOT NULL
+        AND eplan_build IS NOT NULL AND environment IS NOT NULL)),
+  CHECK(result<>'PASS' OR (evidence_ref IS NOT NULL AND length(trim(evidence_ref))>0))
 );
 CREATE INDEX idx_validation_version ON validation_evidence(version_id, validation_type, validated_at);
 CREATE INDEX idx_validation_result ON validation_evidence(result);
@@ -388,7 +404,7 @@ CREATE TABLE catalog_sync_state (
   id INTEGER PRIMARY KEY CHECK(id=1),
   high_watermark_seq INTEGER NOT NULL DEFAULT 0 CHECK(high_watermark_seq>=0),
   pruned_through_seq INTEGER NOT NULL DEFAULT 0
-    CHECK(pruned_through_seq>=0 AND pruned_through_seq<=high_watermark_seq)
+    CHECK(pruned_through_seq>=0 AND ((high_watermark_seq=0 AND pruned_through_seq=0) OR pruned_through_seq<high_watermark_seq))
 );
 INSERT OR IGNORE INTO catalog_sync_state(id) VALUES(1);
 
@@ -402,7 +418,9 @@ CREATE TABLE catalog_snapshots (
   total_bytes INTEGER NOT NULL CHECK(total_bytes>=0),
   manifest_sha256 TEXT NOT NULL CHECK(length(manifest_sha256)=64),
   -- canonical cross-platform version: MAJOR.MINOR.PATCH.BUILD
-  minimum_client_version TEXT NOT NULL CHECK(minimum_client_version GLOB '[0-9]*.[0-9]*.[0-9]*.[0-9]*'),
+  minimum_client_version TEXT NOT NULL CHECK(minimum_client_version NOT GLOB '*[^0-9.]*' AND minimum_client_version GLOB '[0-9]*'
+      AND minimum_client_version GLOB '*[0-9]' AND minimum_client_version NOT GLOB '*..*'
+      AND length(minimum_client_version)-length(replace(minimum_client_version,'.',''))=3),
   snapshot_state TEXT NOT NULL CHECK(snapshot_state IN ('BUILDING','READY','RETIRED','FAILED'))
 );
 
@@ -422,7 +440,9 @@ CREATE TABLE catalog_delta_batches (
   from_seq INTEGER NOT NULL,
   to_seq INTEGER NOT NULL,
   schema_version INTEGER NOT NULL,
-  minimum_client_version TEXT NOT NULL CHECK(minimum_client_version GLOB '[0-9]*.[0-9]*.[0-9]*.[0-9]*'),
+  minimum_client_version TEXT NOT NULL CHECK(minimum_client_version NOT GLOB '*[^0-9.]*' AND minimum_client_version GLOB '[0-9]*'
+      AND minimum_client_version GLOB '*[0-9]' AND minimum_client_version NOT GLOB '*..*'
+      AND length(minimum_client_version)-length(replace(minimum_client_version,'.',''))=3),
   event_count INTEGER NOT NULL CHECK(event_count>=0),
   total_bytes INTEGER NOT NULL CHECK(total_bytes>=0),
   manifest_sha256 TEXT NOT NULL CHECK(length(manifest_sha256)=64),
@@ -447,7 +467,10 @@ SELECT e.evidence_id, e.version_id, e.publication_id, e.evidence_kind, e.evidenc
   COALESCE(ka.ack_message_id, ku.receipt_message_id) AS branch_message_id,
   COALESCE(ka.ack_part_key, ku.receipt_part_key) AS branch_part_key,
   COALESCE(ka.ack_local_sha256, ku.proof_sha256) AS branch_sha256,
-  COALESCE(ka.ack_size_bytes, ku.proof_size_bytes) AS branch_size
+  COALESCE(ka.ack_size_bytes, ku.proof_size_bytes) AS branch_size,
+  CASE WHEN e.evidence_kind='ACK_V24' AND ka.evidence_id IS NOT NULL AND ku.evidence_id IS NULL THEN 1
+       WHEN e.evidence_kind='LEGACY_UPLOAD_PROOF' AND ku.evidence_id IS NOT NULL AND ka.evidence_id IS NULL THEN 1
+       ELSE 0 END AS mirror_ok
 FROM publication_evidence e
 JOIN catalog_publications cp ON cp.publication_id=e.publication_id
 JOIN artifact_versions av ON av.version_id=e.version_id AND av.catalog_artifact_id=cp.catalog_artifact_id
@@ -457,6 +480,7 @@ LEFT JOIN evidence_legacy_upload ku ON ku.evidence_id=e.evidence_id;
 CREATE VIEW v_evidence_valid AS
 SELECT * FROM v_evidence_branch_identity
 WHERE evidence_state='VERIFIED'
+  AND mirror_ok=1
   AND branch_destination_id=pub_destination_id
   AND branch_message_id=pub_message_id
   AND branch_part_key=primary_part_key
@@ -542,7 +566,10 @@ WHERE ca.lifecycle_state='ACTIVE'
     WHERE (q.entity_type='artifact' AND q.entity_id=ca.catalog_artifact_id)
        OR (q.entity_type='publication' AND q.entity_id=cp.publication_id)
        OR (q.entity_type='version' AND q.entity_id=av.version_id)
-       OR (q.entity_type='evidence' AND q.entity_id IN (SELECT evidence_id FROM publication_evidence WHERE version_id=av.version_id))
+       OR (q.entity_type='evidence' AND q.entity_id IN (
+             SELECT evidence_id FROM publication_evidence WHERE version_id=av.version_id
+             UNION SELECT evidence_id FROM validation_evidence WHERE version_id=av.version_id
+             UNION SELECT evidence_id FROM source_origin_evidence WHERE version_id=av.version_id))
        OR (q.entity_type='product' AND q.entity_id=l.product_id)
        OR (q.entity_type='metadata' AND q.entity_id=ca.catalog_artifact_id));
 
@@ -590,3 +617,77 @@ CREATE VIEW v_delta_batch_events AS
 SELECT b.batch_id, e.event_seq, e.event_id
 FROM catalog_delta_batches b
 JOIN catalog_sync_events e ON e.event_seq>b.from_seq AND e.event_seq<=b.to_seq;
+
+-- ---------------------------------------------------------------- guards
+-- F1: evidence kind <-> exactly one correctly typed mirror.
+CREATE TRIGGER trg_ack_mirror_kind BEFORE INSERT ON evidence_ack_v24
+BEGIN
+  SELECT CASE WHEN (SELECT evidence_kind FROM publication_evidence WHERE evidence_id=NEW.evidence_id)<>'ACK_V24'
+    THEN RAISE(ABORT,'ACK mirror requires ACK_V24 evidence') END;
+  SELECT CASE WHEN EXISTS(SELECT 1 FROM evidence_legacy_upload WHERE evidence_id=NEW.evidence_id)
+    THEN RAISE(ABORT,'dual evidence mirror not allowed') END;
+END;
+CREATE TRIGGER trg_legacy_mirror_kind BEFORE INSERT ON evidence_legacy_upload
+BEGIN
+  SELECT CASE WHEN (SELECT evidence_kind FROM publication_evidence WHERE evidence_id=NEW.evidence_id)<>'LEGACY_UPLOAD_PROOF'
+    THEN RAISE(ABORT,'legacy mirror requires LEGACY_UPLOAD_PROOF evidence') END;
+  SELECT CASE WHEN EXISTS(SELECT 1 FROM evidence_ack_v24 WHERE evidence_id=NEW.evidence_id)
+    THEN RAISE(ABORT,'dual evidence mirror not allowed') END;
+END;
+
+-- F5: watermark advances atomically with event insert; no regression or reuse.
+CREATE TRIGGER trg_sync_event_watermark AFTER INSERT ON catalog_sync_events
+BEGIN
+  UPDATE catalog_sync_state SET high_watermark_seq=MAX(high_watermark_seq,NEW.event_seq) WHERE id=1;
+END;
+CREATE TRIGGER trg_sync_event_no_reuse BEFORE INSERT ON catalog_sync_events
+WHEN NEW.event_seq>0 AND NEW.event_seq<=(SELECT pruned_through_seq FROM catalog_sync_state WHERE id=1)
+BEGIN
+  SELECT RAISE(ABORT,'event_seq at or below pruned watermark');
+END;
+CREATE TRIGGER trg_sync_state_monotonic BEFORE UPDATE ON catalog_sync_state
+WHEN NEW.high_watermark_seq<OLD.high_watermark_seq OR NEW.pruned_through_seq<OLD.pruned_through_seq
+BEGIN
+  SELECT RAISE(ABORT,'sync watermark regression');
+END;
+
+-- F6: delta batch must match its event range, snapshot watermark and retained window.
+CREATE TRIGGER trg_delta_batch_valid BEFORE INSERT ON catalog_delta_batches
+BEGIN
+  SELECT CASE WHEN NEW.from_seq>=NEW.to_seq THEN RAISE(ABORT,'invalid delta range') END;
+  SELECT CASE WHEN NEW.to_seq>(SELECT data_watermark_seq FROM catalog_snapshots WHERE snapshot_id=NEW.base_snapshot_id)
+    THEN RAISE(ABORT,'delta beyond snapshot watermark') END;
+  SELECT CASE WHEN NEW.from_seq<(SELECT pruned_through_seq FROM catalog_sync_state WHERE id=1)
+    THEN RAISE(ABORT,'delta range pruned') END;
+  SELECT CASE WHEN NEW.event_count<>(SELECT count(*) FROM catalog_sync_events WHERE event_seq>NEW.from_seq AND event_seq<=NEW.to_seq)
+    THEN RAISE(ABORT,'event_count mismatch') END;
+END;
+
+-- F8: evidence is append-only. Publication evidence identity is immutable and
+-- only its evidence_state / verified fields may transition; mirrors,
+-- validation and source-origin evidence reject all UPDATE/DELETE.
+CREATE TRIGGER trg_publication_evidence_no_delete BEFORE DELETE ON publication_evidence
+BEGIN SELECT RAISE(ABORT,'append-only evidence'); END;
+CREATE TRIGGER trg_publication_evidence_identity BEFORE UPDATE ON publication_evidence
+WHEN NEW.evidence_id<>OLD.evidence_id OR NEW.version_id<>OLD.version_id OR NEW.publication_id<>OLD.publication_id
+  OR NEW.evidence_kind<>OLD.evidence_kind OR NEW.source_ref<>OLD.source_ref OR NEW.created_at<>OLD.created_at
+  OR NEW.observed_destination_id IS NOT OLD.observed_destination_id
+  OR NEW.observed_message_id IS NOT OLD.observed_message_id
+  OR NEW.observed_part_key IS NOT OLD.observed_part_key
+BEGIN SELECT RAISE(ABORT,'publication evidence identity is immutable'); END;
+CREATE TRIGGER trg_ack_mirror_no_update BEFORE UPDATE ON evidence_ack_v24
+BEGIN SELECT RAISE(ABORT,'append-only evidence'); END;
+CREATE TRIGGER trg_ack_mirror_no_delete BEFORE DELETE ON evidence_ack_v24
+BEGIN SELECT RAISE(ABORT,'append-only evidence'); END;
+CREATE TRIGGER trg_legacy_mirror_no_update BEFORE UPDATE ON evidence_legacy_upload
+BEGIN SELECT RAISE(ABORT,'append-only evidence'); END;
+CREATE TRIGGER trg_legacy_mirror_no_delete BEFORE DELETE ON evidence_legacy_upload
+BEGIN SELECT RAISE(ABORT,'append-only evidence'); END;
+CREATE TRIGGER trg_validation_no_update BEFORE UPDATE ON validation_evidence
+BEGIN SELECT RAISE(ABORT,'append-only evidence'); END;
+CREATE TRIGGER trg_validation_no_delete BEFORE DELETE ON validation_evidence
+BEGIN SELECT RAISE(ABORT,'append-only evidence'); END;
+CREATE TRIGGER trg_source_origin_no_update BEFORE UPDATE ON source_origin_evidence
+BEGIN SELECT RAISE(ABORT,'append-only evidence'); END;
+CREATE TRIGGER trg_source_origin_no_delete BEFORE DELETE ON source_origin_evidence
+BEGIN SELECT RAISE(ABORT,'append-only evidence'); END;
