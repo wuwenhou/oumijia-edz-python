@@ -71,7 +71,9 @@ The linked dashboard was inspected in read-only mode:
 - R2: subscription not active; no buckets.
 - `oumijia.eu.org` exists on Free Plan.
 
-The M2 SQLite prototype is 6.56 GiB for the full 3M catalogue (without the benchmark-only trigram addition). This is larger than the observed D1 Free storage allowance, but SQLite local bytes are not an exact prediction of D1 storage. No remote database sizing result exists. A remote 3M load must not be attempted on Free without a new measured storage/usage plan and explicit owner approval.
+The owner clarified that 3 million EDZ is an upper planning scenario, not an observed catalogue count. Do not size production or select a plan from that number. The M2 SQLite 3M prototype measured 6.56 GiB for its normalized synthetic schema; this is stress evidence, not a D1 forecast.
+
+Current documented Free limit is 500 MB per D1 database and 5 GB total account storage. Workers Paid documents a 10 GB max per D1 database and up to 1 TB total account storage (first 5 GB included). Measure a privacy-reviewed real metadata sample and project 1x/2x/5x before choosing a plan. The D1 docs explain that each database is single-threaded, so query duration and concurrency are also sizing factors. Source: https://developers.cloudflare.com/d1/platform/limits/ and https://developers.cloudflare.com/d1/platform/pricing/.
 
 ## 7. Safety and deployment gates
 

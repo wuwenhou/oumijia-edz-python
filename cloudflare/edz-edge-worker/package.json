@@ -4,13 +4,20 @@
   "version": "0.1.0",
   "description": "Local-first Cloudflare Worker for OUMIJIA EDZ Library v2",
   "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "dev": "wrangler dev --local",
     "db:migrate:local": "wrangler d1 migrations apply oumijia-edz-local --local",
     "verify:migration": "node scripts/verify-migration-copy.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "check": "npm run verify:migration && npm run typecheck && npm test"
+    "check": "npm run verify:migration && npm run typecheck && npm test",
+    "check:local": "npm run check && npm run db:migrate:local"
+  },
+  "dependencies": {
+    "aws4fetch": "1.0.20"
   },
   "devDependencies": {
     "typescript": "5.7.3",

@@ -113,12 +113,13 @@ export async function createBlobPresignedUrl(
     aws: { signQuery: true, allHeaders: method === "PUT" },
   });
 
-  if (signed.url.protocol !== "https:" ||
-      signed.url.hostname !== `${accountId}.r2.cloudflarestorage.com`) {
+  const signedUrl = new URL(signed.url);
+  if (signedUrl.protocol !== "https:" ||
+      signedUrl.hostname !== `${accountId}.r2.cloudflarestorage.com`) {
     throw new R2ConfigurationError("Generated URL did not match the expected HTTPS R2 endpoint.");
   }
   return {
-    url: signed.url.toString(),
+    url: signedUrl.toString(),
     method,
     expires_at: new Date(Date.now() + expiresInSeconds * 1000).toISOString(),
     required_headers: requiredHeaders,

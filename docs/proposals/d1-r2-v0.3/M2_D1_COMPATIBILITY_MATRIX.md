@@ -4,7 +4,7 @@
 - **Branch:** `agent/m2-d1-3m-foundation-validation`
 - **Base:** `beaf8946041aaa2406d5e52f5651cc25c660148c`
 - **Scope:** audit of the accepted M1 SQL (`docs/proposals/d1-r2-v0.3/d1/0002_catalog_schema_v0.3.sql`) against Cloudflare D1 SQL behavior.
-- **Evidence boundary:** this matrix is a static audit plus SQLite prototype evidence. Remote D1 execution is **BLOCKED** in this environment (no Cloudflare credentials, no `wrangler`). Nothing here is a D1 PASS.
+- **Evidence boundary:** M2 final includes Wrangler 4.173.1 / Miniflare local D1 emulator evidence. The local emulator checks listed in §5 are PASS only for that local layer. Remote Cloudflare D1 remains BLOCKED / NOT PROVEN.
 
 ## 1. D1 characteristics that change the M1 SQL
 
@@ -57,5 +57,22 @@ Legend: **DOC** = documented/standard SQLite behavior D1 inherits; **VERIFY** = 
 ## 4. Local results in this environment
 
 - Local SQLite prototype suite: see the M2 validation report.
-- Local D1/Workers emulator: **NOT RUN** (`wrangler` not installed; installing it is a local dev-tool step that was not part of the authorized scope and no Cloudflare account is available).
-- Remote D1: **BLOCKED** (no Cloudflare credentials or account access in this environment).
+- Local D1/Workers emulator: **PASS for the exact M2 checks listed below** using Wrangler 4.173.1 / Miniflare; not a remote D1 result.
+- Remote D1: **BLOCKED / NOT PROVEN**. No remote database was created or queried.
+
+## 5. M2 final local D1 emulator evidence
+
+The D1-safe migration was applied locally (122 commands for the base migration and 2 for benchmark-only FTS test migration). The following exact checks passed in the local emulator:
+
+| Check | Local emulator result | Boundary |
+|---|---|---|
+| R1 fractional client version component | Rejected by CHECK | Local only |
+| R1 maximum integer boundary | Accepted | Local only |
+| R7 delta schema cohort FK declaration | Present in foreign_key_list | Local only |
+| R7 FK enforcement | Orphan schema_version=9 rejected with SQLITE_CONSTRAINT_FOREIGNKEY; valid schema_version=3 accepted | Local only |
+| R8 reversed cohort version range | Rejected by trigger | Local only |
+| R8 valid cohort range | Accepted | Local only |
+| FTS5 create + MATCH | PASS in the benchmark-only migration | Local only; not a production FTS migration |
+| Batch atomicity | Second statement failure rolled back the first statement | Local only |
+
+The full evidence and command output are in docs/proposals/d1-r2-v0.3/M2_VALIDATION_REPORT.md and tools/catalog_benchmark/d1_local/d1_local_checks_final.json. No result above proves remote D1 semantics for the full schema/workload. R2 operations, License Server, remote 3M load, and Worker deployment remain untested.
