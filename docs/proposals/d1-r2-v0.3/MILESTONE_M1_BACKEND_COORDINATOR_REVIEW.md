@@ -1,8 +1,8 @@
 # MILESTONE M1 — Cross-Repository Coordinator Review (Final Reconciliation)
 
-## Verdict: PARTIALLY ACCEPTED — Windows accepted; Backend needs one final P2 schema-cohort constraint
+## Verdict: ACCEPTED — Combined M1 complete at design/prototype level; production enablement is NOT authorized
 
-The two Agent workstreams now exist on their expected branches, use the same fixture, and implement the approved version grammar. All six previously reported Backend corrections M1-R1..R6 are present in the corrective commit. Static review identified one remaining P2 issue in how delta batches reference the immutable schema-cohort registry.
+Both Agent workstreams are delivered on their expected branches, use the same byte-identical fixture, and implement the approved version grammar. Backend corrections M1-R1..R8 are present in the final branch head. Coordinator static review confirms the final R7 delta-cohort FK and R8 numeric range constraint. Windows was already accepted in the prior cross-repository review; the combined M1 is now accepted and is not waiting for another Windows delivery.
 
 ## 1. Final refs and scope
 
@@ -12,9 +12,10 @@ The two Agent workstreams now exist on their expected branches, use the same fix
 - Branch: `agent/m1-cross-platform-version-compatibility`
 - Base: `c3fa7e7ccf1257d13bc7306187ea9e63484507da`
 - Initial M1 commit: `d749757b4ad014dea52f45f7e26fa29967761639`
-- Consolidated correction commit / final HEAD: `f5cdad20c17c81652fd4407ad6538cf389517dc5`
-- GitHub compare from base: 2 commits ahead / 0 behind; 10 distinct files changed.
-- Agent reports `git ls-remote` returned the final SHA. Coordinator verified ancestry and diffs on GitHub but did not independently run `git ls-remote`.
+- Consolidated correction commit: `f5cdad20c17c81652fd4407ad6538cf389517dc5`
+- Final cohort-registry correction / final HEAD: `beaf8946041aaa2406d5e52f5651cc25c660148c`
+- GitHub compare from base: 3 commits ahead / 0 behind; 10 distinct files changed. The final correction is one commit ahead of `f5cdad2` and changes 5 files.
+- Agent reports `git ls-remote` returned `beaf894`. Coordinator verified the GitHub commit and branch compare but did not independently run `git ls-remote`.
 
 ### Windows — AGENT-01
 
@@ -55,38 +56,34 @@ Static inspection of the final report and implementation confirms:
 
 No Windows HTTP/backend integration was added. This is consistent with the milestone boundary.
 
-## 4. Backend corrections M1-R1..R6 — ACCEPTED AT SQLITE PROTOTYPE LEVEL
+## 4. Backend corrections M1-R1..R8 — ACCEPTED AT SQLITE PROTOTYPE LEVEL
 
-The consolidated correction commit `f5cdad20c17c81652fd4407ad6538cf389517dc5` includes:
+The final Backend branch head `beaf8946041aaa2406d5e52f5651cc25c660148c` includes:
 
 1. **R1 integer semantics:** all four `client_versions` components use `typeof(component)='integer'`, bounds and canonical text; fractional-value and boundary tests added.
 2. **R2 delta-retirement bypass:** a RETIRED base no longer authorizes retirement by itself; a different READY snapshot must cover the delta's schema, numeric minimum and watermark. T48 exercises the schema-4 delta/schema-3 base sequence and its valid/invalid cover cases.
 3. **R3 DRAFT matrix fail-closed:** authorization requires top-level `APPROVED` and an `ACTIVE` entry; DRAFT+ACTIVE is denied. The repository manifest remains DRAFT, default DENY and empty.
-4. **R4 cohort immutability (partial):** `catalog_schema_cohorts` defines one immutable cohort per schema, and snapshots reference that registry. T47 covers immutability.
+4. **R4 cohort immutability:** `catalog_schema_cohorts` defines one immutable cohort per schema, snapshots reference that registry, and UPDATE/DELETE are blocked. T47 covers immutability.
 5. **R5 oversized parser input:** component length/lexical bounds are checked before `int()`; multi-thousand-digit components return `COMPONENT_OVERFLOW`.
 6. **R6 SQL comments:** snapshot/delta retirement comments now describe numeric lower-or-equal coverage and schema-cohort rules.
 
 Agent-reported tests after corrections: catalog **48/48 PASS** and version policy **14/14 PASS**. Coordinator inspected the changed parser, SQL, tests and reports statically; did not independently rerun the suite.
 
-## 5. Remaining Backend issue — M1-R7 (P2): delta schema is not pinned to cohort registry
+## 5. Final Backend correction M1-R7/R8 — ACCEPTED
 
-File: `docs/proposals/d1-r2-v0.3/d1/0002_catalog_schema_v0.3.sql`
+Coordinator inspected the final commit diff, SQL DDL, test setup and regression cases:
 
-The new `catalog_schema_cohorts` registry is referenced by `catalog_snapshots.schema_version`, but `catalog_delta_batches.schema_version` remains a plain `INTEGER NOT NULL` with no FK to `catalog_schema_cohorts(catalog_schema_version)`.
+- **R7 — Delta schema cohort FK:** `catalog_delta_batches.schema_version` now references `catalog_schema_cohorts(catalog_schema_version)`. The test harness explicitly enables `PRAGMA foreign_keys=ON`; T48 proves an unregistered schema-5 delta is rejected with `sqlite3.IntegrityError`.
+- **R8 — Numeric cohort range:** `trg_schema_cohort_range` accepts only a pair present in `v_client_version_order`, which is built from numeric component comparisons. T47 tests increasing, equal and reversed endpoints.
+- **T48 compatibility regression preserved:** a registered schema-4 delta on a schema-3 READY base remains valid; a schema-3 replacement does not cover it, while a schema-4 READY replacement with adequate minimum/watermark does.
+- Backend commit `beaf8946041aaa2406d5e52f5651cc25c660148c` changes 5 files, is one commit after `f5cdad2`, and the branch compare from the M1 base is 3 ahead / 0 behind with 10 total changed files.
+- Agent-reported suite remains catalog **48/48 PASS** and version policy **14/14 PASS**. Coordinator reviewed the schema/test code statically; did not independently rerun the suite.
 
-Consequences:
-- A delta can be inserted with a schema version for which no immutable cohort exists.
-- `v_delta_batch_serving` classifies batches using base snapshot state and retirement rows; it does not join the cohort registry.
-- Such a delta may therefore appear ACTIVE in the SQLite serving view even though its schema cohort is not registered. It cannot pass the later covering-snapshot retirement check, but the cohort identity is not enforced at delta creation/serving.
+## 6. Combined M1 disposition
 
-Required final correction:
-1. Add a foreign key from `catalog_delta_batches.schema_version` to `catalog_schema_cohorts(catalog_schema_version)`.
-2. Add a negative test proving a delta cannot be inserted with an unregistered schema version.
-3. Preserve the T48 positive case where schema-4 delta uses a registered schema-4 cohort despite a schema-3 base snapshot, unless the owner separately changes that schema relationship.
-4. The cohort table stores a `[supported_client_min, supported_client_max)` range but currently only checks that the endpoints differ. Add a numeric-order check (`min < max`) at cohort insertion, using the numeric ordering relation, and test inverted/equal ranges are rejected.
-5. Update design/traceability/report.
+**M1 is ACCEPTED / COMPLETE at design and prototype level.** The Windows half was already accepted in the previous cross-repository review and remains accepted; it is not a pending delivery. The Windows branch compare remains 2 ahead / 0 behind with 14 changed files. Agent-reported evidence remains 124/124 tests PASS, net48 EdzReader/UI/AddIn builds PASS, net481 EdzReader PASS, and net481 UI/AddIn SKIP because the EPLAN 2026 API is absent from the VM.
 
-This is a focused correction to the M1 cohort model, not a new milestone or a request to change API behavior.
+The phrase in the latest AGENT-02 DONE comment saying that combined M1 is still OPEN until Windows is delivered is stale. Windows had already been delivered and accepted before the Backend R7/R8 correction. The only actual blocker after the prior review was Backend R7/R8, now resolved.
 
 ## 6. Evidence boundary and restrictions
 
