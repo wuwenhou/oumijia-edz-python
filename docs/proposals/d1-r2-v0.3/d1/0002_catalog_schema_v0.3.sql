@@ -641,8 +641,8 @@ JOIN catalog_sync_events e ON e.event_seq>b.from_seq AND e.event_seq<=b.to_seq;
 -- EXPIRED batches keep their history/manifest but are no longer served.
 CREATE VIEW v_delta_batch_serving AS
 SELECT b.batch_id, b.base_snapshot_id, b.from_seq, b.to_seq, b.minimum_client_version,
-  CASE WHEN r.batch_id IS NOT NULL OR s.snapshot_state IN ('RETIRED','FAILED')
-       THEN 'EXPIRED' ELSE 'ACTIVE' END AS serving_state
+  CASE WHEN r.batch_id IS NULL AND s.snapshot_state='READY'
+       THEN 'ACTIVE' ELSE 'EXPIRED' END AS serving_state
 FROM catalog_delta_batches b
 JOIN catalog_snapshots s ON s.snapshot_id=b.base_snapshot_id
 LEFT JOIN delta_batch_retirement r ON r.batch_id=b.batch_id;
@@ -728,6 +728,8 @@ END;
 CREATE TRIGGER trg_delta_batch_valid BEFORE INSERT ON catalog_delta_batches
 BEGIN
   SELECT CASE WHEN NEW.from_seq>=NEW.to_seq THEN RAISE(ABORT,'invalid delta range') END;
+  SELECT CASE WHEN (SELECT snapshot_state FROM catalog_snapshots WHERE snapshot_id=NEW.base_snapshot_id)<>'READY'
+    THEN RAISE(ABORT,'delta base snapshot must be READY') END;
   SELECT CASE WHEN NEW.to_seq>(SELECT data_watermark_seq FROM catalog_snapshots WHERE snapshot_id=NEW.base_snapshot_id)
     THEN RAISE(ABORT,'delta beyond snapshot watermark') END;
   SELECT CASE WHEN NEW.to_seq>(SELECT high_watermark_seq FROM catalog_sync_state WHERE id=1)
@@ -795,6 +797,24 @@ WHEN NEW.snapshot_state='RETIRED' AND OLD.snapshot_state<>'RETIRED'
         AND n.data_watermark_seq>=NEW.data_watermark_seq
         AND n.minimum_client_version=NEW.minimum_client_version)
 BEGIN SELECT RAISE(ABORT,'snapshot retirement requires a covering READY snapshot'); END;
+-- Snapshot state machine: BUILDING -> READY|FAILED; READY -> RETIRED only.
+-- READY can never go directly to FAILED (that would disable delta protection),
+-- and RETIRED/FAILED are terminal.
+CREATE TRIGGER trg_snapshot_state_transition BEFORE UPDATE OF snapshot_state ON catalog_snapshots
+WHEN NEW.snapshot_state<>OLD.snapshot_state AND NOT (
+  (OLD.snapshot_state='BUILDING' AND NEW.snapshot_state IN ('READY','FAILED'))
+  OR (OLD.snapshot_state='READY' AND NEW.snapshot_state='RETIRED'))
+BEGIN SELECT RAISE(ABORT,'invalid snapshot state transition'); END;
+-- Once READY or terminal, manifest identity, watermark and immutable fields cannot change.
+CREATE TRIGGER trg_snapshot_immutable_after_ready BEFORE UPDATE ON catalog_snapshots
+WHEN OLD.snapshot_state IN ('READY','RETIRED','FAILED') AND (
+  NEW.snapshot_id<>OLD.snapshot_id OR NEW.schema_version<>OLD.schema_version
+  OR NEW.generated_at<>OLD.generated_at OR NEW.record_count<>OLD.record_count
+  OR NEW.previous_snapshot_id IS NOT OLD.previous_snapshot_id
+  OR NEW.data_watermark_seq<>OLD.data_watermark_seq OR NEW.total_bytes<>OLD.total_bytes
+  OR NEW.manifest_sha256<>OLD.manifest_sha256
+  OR NEW.minimum_client_version<>OLD.minimum_client_version)
+BEGIN SELECT RAISE(ABORT,'snapshot is immutable after READY'); END;
 
 -- Delta retention: append-only retirement records; a batch may be retired only
 -- when its base snapshot is retired or a covering READY snapshot serves every

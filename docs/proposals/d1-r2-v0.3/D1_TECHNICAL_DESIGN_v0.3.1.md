@@ -9,6 +9,7 @@
 - **Revision 3 (Phase 1.11):** reconciled against `PHASE1_10_BACKEND_COORDINATOR_REVIEW.md` (F1, F5-F9). PASS in §16 means only the exact assertions listed; D1-specific behavior stays BLOCKED.
 - **Revision 4 (Phase 1.12):** sync-watermark invariants (F5-R1, F5-R2, F6-R1); see §17.
 - **Revision 5 (Phase 1.13):** delta retention lifecycle (F5-R1-Retention) and completed T29; see §17.5.
+- **Revision 6 (Phase 1.14):** snapshot state machine and READY-only delta serving; see §17.6.
 - **Deployment status:** No D1 database, Worker, R2 bucket, paid Cloudflare resource, production service or live data created or changed.
 
 This revision resolves the ten Coordinator review items C1-C10 and re-checks every GAP from the v0.2 schema audit and the Phase 1.7 review. Items that require disposable D1 testing remain **BLOCKED** and are not claimed as resolved.
@@ -377,3 +378,17 @@ Rules enforced by SQL:
 | F5-R1-Retention Delta retention lifecycle | §17.5 | `delta_batch_retirement`, `v_delta_batch_serving`, `trg_delta_retirement_*`, `trg_snapshot_retire_requires_replacement` | §10 | T34 | PASS (SQLite) |
 | T29 completion (rollback, reverse order, post-prune delta) | §17.1 | prune guards | n/a | T29 | PASS (SQLite) |
 | F1 source verifier integration | §5.5 | n/a | n/a | NOT RUN | BLOCKED (requires private source database test) |
+
+### 17.6 Snapshot state machine and READY-only serving (Phase 1.14)
+
+- **READY-only serving:** `v_delta_batch_serving` is ACTIVE only when the base snapshot is `READY` and no retirement record exists. `BUILDING`, `FAILED` and `RETIRED` snapshots never serve replay.
+- **Delta creation:** a batch may be inserted only when its base snapshot is `READY` (`trg_delta_batch_valid`).
+- **Allowed snapshot transitions:** `BUILDING → READY | FAILED`; `READY → RETIRED` only with a covering `READY` snapshot. `READY → FAILED` is rejected so a snapshot cannot be used to disable delta protection. `RETIRED` and `FAILED` are terminal (no recovery transition is designed or tested).
+- **Immutability after READY:** manifest SHA-256, data watermark, minimum client version, record count, previous snapshot and totals cannot change once the snapshot is READY (or terminal). Only the `READY → RETIRED` state change is allowed.
+- **Interaction:** retiring a snapshot makes its deltas EXPIRED in the serving view, which releases their prune protection; a failed snapshot cannot be forged by flipping READY to FAILED.
+
+| Finding | Design | SQL object | API DTO | Test | Status |
+|---|---|---|---|---|---|
+| P1-A READY-only delta serving | §17.6 | `v_delta_batch_serving`, `trg_delta_batch_valid` | §9 | T36 | PASS (SQLite) |
+| P1-B Snapshot state machine | §17.6 | `trg_snapshot_state_transition`, `trg_snapshot_immutable_after_ready`, `trg_snapshot_retire_requires_replacement` | n/a | T35 | PASS (SQLite) |
+| P2 T29 reverse-order prefix deletion | §17.1 | prune guards | n/a | T29b | PASS (SQLite) |
