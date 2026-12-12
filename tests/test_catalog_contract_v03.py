@@ -33,6 +33,11 @@ class Base(unittest.TestCase):
         self.db = sqlite3.connect(":memory:")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SQL_PATH.read_text(encoding="utf-8"))
+        self.db.execute("INSERT INTO client_versions VALUES('0.8.0.8',0,8,0,8)")
+
+    def register_version(self, version):
+        parts = [int(x) for x in version.split(".")]
+        self.db.execute("INSERT INTO client_versions VALUES(?,?,?,?,?)", (version, *parts))
 
     def tearDown(self):
         self.db.close()
@@ -102,11 +107,11 @@ class Base(unittest.TestCase):
                         (evidence, version, sha, vtype, result, role, "tool", "1", env, ref, "runner",
                          target, eplan_ver, eplan_build, at))
 
-    def snapshot(self, sid, *, watermark=0, minver=VER, state="READY", generated_at=None):
+    def snapshot(self, sid, *, watermark=0, minver=VER, state="READY", generated_at=None, schema=3):
         """Default fixture flow: INSERT BUILDING, then UPDATE to the requested state."""
         ts = generated_at or ("2026-01-01 " + sid)
-        self.db.execute("INSERT INTO catalog_snapshots VALUES(?,3,?,0,NULL,?,0,?,?,'BUILDING')",
-                        (sid, ts, watermark, "0" * 64, minver))
+        self.db.execute("INSERT INTO catalog_snapshots VALUES(?,?,?,0,NULL,?,0,?,?,'BUILDING')",
+                        (sid, schema, ts, watermark, "0" * 64, minver))
         if state and state != "BUILDING":
             self.db.execute("UPDATE catalog_snapshots SET snapshot_state=? WHERE snapshot_id=?", (state, sid))
 
@@ -684,6 +689,75 @@ class Sync(Base):
                                 (f"b{i}", seqs[0], seqs[1], VER, value))
         self.db.execute("INSERT INTO catalog_delta_batches VALUES('b-ok','s1',?,?,3,?,1,0,?,'2026-01-01')",
                         (seqs[0], seqs[1], VER, "a" * 64))
+
+    def test_T43_client_version_registry(self):
+        self.register_version("1.2.0.0")
+        cases = [("01.2.0.0", (1, 2, 0, 0)), ("1.3.0.0", (1, 2, 0, 0)),
+                 ("1.2.0.0", (1, 2, 0, 2147483648))]
+        for version, comps in cases:
+            with self.subTest(version=version, comps=comps), self.assertRaises(sqlite3.IntegrityError):
+                self.db.execute("INSERT INTO client_versions VALUES(?,?,?,?,?)", (version, *comps))
+        # A snapshot cannot reference a version that is not in the canonical registry.
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO catalog_snapshots VALUES('sfk',3,'t',0,NULL,0,0,?,?,'BUILDING')", ("0" * 64, "9.9.9.9"))
+
+    def test_T44_delta_minimum_not_below_snapshot(self):
+        self.register_version("0.9.0.0")
+        self.register_version("0.7.0.0")
+        ins = """INSERT INTO catalog_sync_events(event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
+                 VALUES(?, 'catalog_artifact','a1',?,'UPSERT','{}',3,'2026-01-01')"""
+        self.db.execute(ins, ("ev1", 1))
+        self.db.execute(ins, ("ev2", 2))
+        self.snapshot("s1", watermark=2)
+        self.db.execute("INSERT INTO catalog_delta_batches VALUES('b-eq','s1',1,2,3,?,1,0,?,'2026-01-01')", (VER, "0" * 64))
+        self.db.execute("INSERT INTO catalog_delta_batches VALUES('b-hi','s1',1,2,3,'0.9.0.0',1,0,?,'2026-01-01')", ("0" * 64,))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO catalog_delta_batches VALUES('b-lo','s1',1,2,3,'0.7.0.0',1,0,?,'2026-01-01')", ("0" * 64,))
+
+    def test_T45_snapshot_coverage_numeric(self):
+        for v in ("0.9.0.0", "1.0.0.0", "0.0.0.1"):
+            self.register_version(v)
+        self.snapshot("s1", minver="0.9.0.0", generated_at="t1")
+        # A numerically higher minimum does not cover.
+        self.snapshot("s3", minver="1.0.0.0", generated_at="t3")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE catalog_snapshots SET snapshot_state='RETIRED' WHERE snapshot_id='s1'")
+        # A different schema cohort does not cover.
+        self.snapshot("s6", minver=VER, schema=4, generated_at="t6")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE catalog_snapshots SET snapshot_state='RETIRED' WHERE snapshot_id='s1'")
+        # The lowest version cannot be retired without a lower-or-equal cover.
+        self.snapshot("s5", minver="0.0.0.1", generated_at="t5")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE catalog_snapshots SET snapshot_state='RETIRED' WHERE snapshot_id='s5'")
+        # A lower minimum on the same schema covers the snapshot.
+        self.snapshot("s2", minver=VER, generated_at="t2")
+        self.db.execute("UPDATE catalog_snapshots SET snapshot_state='RETIRED' WHERE snapshot_id='s1'")
+
+    def test_T46_delta_retirement_coverage(self):
+        for v in ("0.9.0.0", "1.0.0.0"):
+            self.register_version(v)
+        ins = """INSERT INTO catalog_sync_events(event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
+                 VALUES(?, 'catalog_artifact','a1',?,'UPSERT','{}',3,'2026-01-01')"""
+        self.db.execute(ins, ("ev1", 1))
+        self.db.execute(ins, ("ev2", 2))
+        self.snapshot("s1", watermark=2, minver="0.9.0.0", generated_at="t1")
+        self.db.execute("INSERT INTO catalog_delta_batches VALUES('b1','s1',1,2,3,'0.9.0.0',1,0,?,'2026-01-01')", ("0" * 64,))
+        # Higher minimum does not cover.
+        self.snapshot("s2", watermark=2, minver="1.0.0.0", generated_at="t2")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO delta_batch_retirement VALUES('r1','b1','t','op','SUPERSEDED_BY_SNAPSHOT',1,NULL)")
+        # Insufficient watermark does not cover.
+        self.snapshot("s3", watermark=1, minver=VER, generated_at="t3")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO delta_batch_retirement VALUES('r2','b1','t','op','SUPERSEDED_BY_SNAPSHOT',1,NULL)")
+        # Lower minimum with sufficient watermark covers.
+        self.snapshot("s4", watermark=2, minver=VER, generated_at="t4")
+        self.db.execute("INSERT INTO delta_batch_retirement VALUES('r3','b1','t','op','SUPERSEDED_BY_SNAPSHOT',1,NULL)")
+        # Same schema cohort is required: a schema-4 batch is not covered by schema-3 snapshots.
+        self.db.execute("INSERT INTO catalog_delta_batches VALUES('b2','s1',1,2,4,'0.9.0.0',1,0,?,'2026-01-02')", ("0" * 64,))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO delta_batch_retirement VALUES('r4','b2','t','op','SUPERSEDED_BY_SNAPSHOT',1,NULL)")
 
     def test_T26_concurrent_event_allocation(self):
         with tempfile.TemporaryDirectory() as tmp:

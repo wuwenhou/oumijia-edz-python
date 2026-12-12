@@ -12,6 +12,7 @@
 - Base path: `/api/v1`.
 - JSON, UTF-8. Timestamps are ISO-8601 UTC strings.
 - Every request carries `Authorization: Bearer <api-key>` (customer key, distinct from the Telegram bot tokens).
+- Once catalog integration exists, every catalog API request also carries `X-OUMIJIA-Catalog-Client-Version: MAJOR.MINOR.PATCH.BUILD` in canonical form. No client or Worker implements this header yet; it is a proposal.
 - Idempotency: mutating calls accept `Idempotency-Key` header (required for download creation).
 - Envelope:
 ```json
@@ -136,6 +137,26 @@ The client report is an assertion, not independent proof of retention or EPLAN i
 
 `DELETE /api/v1/downloads/{id}` releases the reservation.
 
+### 6.4 Client version validation sequence (proposed Worker behavior)
+
+This sequence is a proposal; no Worker exists in the repository. It applies to catalog API requests that reference an artifact/version.
+
+1. Authenticate and authorize (§6.1 steps 1-2).
+2. Validate the header syntax: missing → `400 CLIENT_VERSION_REQUIRED`; non-canonical (wrong component count, leading zero, non-ASCII digit, overflow) → `400 INVALID_CLIENT_VERSION`.
+3. Resolve the requested version → `404 NOT_FOUND` when unknown.
+4. Compare the numeric tuple with the artifact's `minimum_client_version`: lower → `400 CLIENT_VERSION_TOO_OLD`.
+5. Check the compatibility matrix for the artifact's catalog schema: not allowed → `400 CLIENT_VERSION_UNSUPPORTED`.
+6. Continue with eligibility (§6.1 step 3), availability (steps 4-6), License Server reserve (step 7) and URL issuance (step 8).
+
+A numerically newer major version is never accepted just because it is numerically greater: step 5 must authorize it. The application-version failures always use HTTP `400` (never `426`).
+
+Error body example:
+```json
+{ "api_version": 1, "request_id": "...", "data": null,
+  "error": { "code": "CLIENT_VERSION_TOO_OLD", "message": "minimum catalog client version is 1.2.0.0",
+             "retryable": false, "details": { "client_version": "1.1.9.9", "minimum_client_version": "1.2.0.0" } } }
+```
+
 ## 7. License/quota boundary (internal, server-to-server)
 
 Not exposed to customers. Draft interface (see D1 design §12): reserve / commit / release with idempotency key, states `RESERVED → DOWNLOADING → VERIFIED → COMMITTED` and `RESERVED → EXPIRED | RELEASED | FAILED`. The Worker never issues a presigned URL before a successful reserve. No license secret or device secret appears in D1, snapshots or customer DTOs.
@@ -185,6 +206,10 @@ Expiry and recovery: a cursor is invalid when it is expired, unknown, bound to a
 | Code | HTTP | Retryable |
 |---|---|---|
 | INVALID_REQUEST | 400 | no |
+| INVALID_CLIENT_VERSION | 400 | no |
+| CLIENT_VERSION_REQUIRED | 400 | no |
+| CLIENT_VERSION_TOO_OLD | 400 | no |
+| CLIENT_VERSION_UNSUPPORTED | 400 | no |
 | UNAUTHORIZED | 401 | no |
 | FORBIDDEN | 403 | no |
 | LICENSE_REQUIRED | 403 | no |

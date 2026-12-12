@@ -14,6 +14,7 @@
 - **Revision 8 (Phase 1.16):** snapshot shard immutability; see §17.8.
 - **Revision 9 (Phase 1.17):** shard aggregate validation and canonical shard SHA-256; see §17.9.
 - **Revision 10 (Phase 1.18):** canonical manifest SHA-256 for snapshots and delta batches; see §17.10.
+- **Revision 11 (M1):** cross-platform client version policy, parser, registry and coverage rules; see §17.11.
 - **Deployment status:** No D1 database, Worker, R2 bucket, paid Cloudflare resource, production service or live data created or changed.
 
 This revision resolves the ten Coordinator review items C1-C10 and re-checks every GAP from the v0.2 schema audit and the Phase 1.7 review. Items that require disposable D1 testing remain **BLOCKED** and are not claimed as resolved.
@@ -441,3 +442,21 @@ Rules enforced by SQL:
 |---|---|---|---|---|---|
 | P1 Canonical manifest SHA-256 (snapshots + delta batches) | §17.10 | `catalog_snapshots.manifest_sha256`, `catalog_delta_batches.manifest_sha256` CHECK | n/a | T42 | PASS (SQLite) |
 | P2 T39 completion | §17.10 | shard guards | n/a | T39 | PASS (SQLite) |
+
+### 17.11 Milestone M1 - cross-platform client version policy (DRAFT)
+
+- **Grammar:** `MAJOR.MINOR.PATCH.BUILD`, exactly four components, ASCII digits, each `0..2147483647`, no leading zeros except `0`; parse before compare, compare numeric tuples, fail closed. Reference implementation `edzbot/version_policy.py` (pure, not wired into the runtime); shared fixture `tests/fixtures/catalog_client_version_fixtures.v1.json`.
+- **Matrix:** `version_policy/SUPPORTED_CLIENT_MATRIX_v1.json`, status DRAFT, default DENY, empty active list; explicit `[min, max)` ranges bound to `catalog_schema_version`; owner approval required.
+- **SQL canonicality:** `client_versions` registry with `CHECK(version = major || '.' || minor || '.' || patch || '.' || build)` and per-component `0..2147483647`; snapshot and delta `minimum_client_version` are foreign keys to it. `v_client_version_order` provides strict numeric ordering.
+- **Semantics:** delta minimum must be numerically `>=` its base snapshot minimum (`trg_delta_minimum_version`); snapshot retirement requires a covering READY snapshot with numerically lower-or-equal minimum and the same schema cohort; delta retirement requires a covering snapshot with lower-or-equal minimum, watermark `>= to_seq` and the same cohort.
+- **API (proposed):** header `X-OUMIJIA-Catalog-Client-Version`, error codes `INVALID_CLIENT_VERSION`, `CLIENT_VERSION_REQUIRED`, `CLIENT_VERSION_TOO_OLD`, `CLIENT_VERSION_UNSUPPORTED` with HTTP 400 (never 426). No Worker or HTTP integration exists in this repository.
+- **Evidence boundary:** Python/SQLite prototype only. D1 semantics remain BLOCKED. Windows parser is AGENT-01 scope.
+
+| Finding | Design | SQL object | API DTO | Test | Status |
+|---|---|---|---|---|---|
+| M1-A Canonical grammar + shared fixture | §17.11 | `client_versions`, FK on both version columns | §1 | T43, FixtureTests | PASS (SQLite/Python prototype) |
+| M1-B Compatibility matrix | §17.11 | n/a | §1 | MatrixTests | PASS (synthetic entries only; active list empty) |
+| M1-C Delta minimum >= snapshot minimum | §17.11 | `trg_delta_minimum_version` | §9 | T44 | PASS (SQLite) |
+| M1-D Snapshot coverage numeric | §17.11 | `trg_snapshot_retire_requires_replacement` | n/a | T45 | PASS (SQLite) |
+| M1-E Delta retirement coverage | §17.11 | `trg_delta_retirement_eligible` | §10 | T46 | PASS (SQLite) |
+| M1-F API header and error codes | §17.11 | n/a | §1, §6, §11 | doc checks | PASS (DTO proposal only; no Worker) |

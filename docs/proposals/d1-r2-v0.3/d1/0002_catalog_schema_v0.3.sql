@@ -9,6 +9,28 @@
 PRAGMA foreign_keys = ON;
 
 -- ---------------------------------------------------------------- reference
+-- Canonical client-version registry. The text must equal the canonical
+-- rendering of the four bounded integer components (no leading zeros,
+-- exactly four components). This is the single source of canonicality for
+-- snapshot/delta minimum_client_version.
+CREATE TABLE client_versions (
+  version TEXT PRIMARY KEY,
+  major INTEGER NOT NULL CHECK(major BETWEEN 0 AND 2147483647),
+  minor INTEGER NOT NULL CHECK(minor BETWEEN 0 AND 2147483647),
+  patch INTEGER NOT NULL CHECK(patch BETWEEN 0 AND 2147483647),
+  build INTEGER NOT NULL CHECK(build BETWEEN 0 AND 2147483647),
+  CHECK(version = major || '.' || minor || '.' || patch || '.' || build)
+);
+-- Strict numeric order over the registry (pair rows; small registry expected).
+CREATE VIEW v_client_version_order AS
+SELECT a.version AS lower_version, b.version AS higher_version
+FROM client_versions a JOIN client_versions b
+WHERE a.major < b.major
+   OR (a.major = b.major AND (a.minor < b.minor
+   OR (a.minor = b.minor AND (a.patch < b.patch
+   OR (a.patch = b.patch AND a.build < b.build)))));
+
+-- ---------------------------------------------------------------- reference
 CREATE TABLE manufacturers (
   manufacturer_id TEXT PRIMARY KEY,
   canonical_name TEXT NOT NULL,
@@ -425,7 +447,8 @@ CREATE TABLE catalog_snapshots (
   total_bytes INTEGER NOT NULL CHECK(total_bytes>=0),
   manifest_sha256 TEXT NOT NULL CHECK(length(manifest_sha256)=64 AND manifest_sha256 NOT GLOB '*[^0-9a-f]*'),
   -- canonical cross-platform version: MAJOR.MINOR.PATCH.BUILD
-  minimum_client_version TEXT NOT NULL CHECK(minimum_client_version NOT GLOB '*[^0-9.]*' AND minimum_client_version GLOB '[0-9]*'
+  minimum_client_version TEXT NOT NULL REFERENCES client_versions(version)
+    CHECK(minimum_client_version NOT GLOB '*[^0-9.]*' AND minimum_client_version GLOB '[0-9]*'
       AND minimum_client_version GLOB '*[0-9]' AND minimum_client_version NOT GLOB '*..*'
       AND length(minimum_client_version)-length(replace(minimum_client_version,'.',''))=3),
   snapshot_state TEXT NOT NULL CHECK(snapshot_state IN ('BUILDING','READY','RETIRED','FAILED'))
@@ -447,7 +470,8 @@ CREATE TABLE catalog_delta_batches (
   from_seq INTEGER NOT NULL,
   to_seq INTEGER NOT NULL,
   schema_version INTEGER NOT NULL,
-  minimum_client_version TEXT NOT NULL CHECK(minimum_client_version NOT GLOB '*[^0-9.]*' AND minimum_client_version GLOB '[0-9]*'
+  minimum_client_version TEXT NOT NULL REFERENCES client_versions(version)
+    CHECK(minimum_client_version NOT GLOB '*[^0-9.]*' AND minimum_client_version GLOB '[0-9]*'
       AND minimum_client_version GLOB '*[0-9]' AND minimum_client_version NOT GLOB '*..*'
       AND length(minimum_client_version)-length(replace(minimum_client_version,'.',''))=3),
   event_count INTEGER NOT NULL CHECK(event_count>=0),
@@ -743,6 +767,18 @@ CREATE TRIGGER trg_delta_batch_immutable_update BEFORE UPDATE ON catalog_delta_b
 BEGIN SELECT RAISE(ABORT,'published delta batch is immutable'); END;
 CREATE TRIGGER trg_delta_batch_immutable_delete BEFORE DELETE ON catalog_delta_batches
 BEGIN SELECT RAISE(ABORT,'published delta batch is immutable'); END;
+-- A delta's minimum client version must be numerically >= its base snapshot's.
+CREATE TRIGGER trg_delta_minimum_version BEFORE INSERT ON catalog_delta_batches
+BEGIN
+  SELECT CASE WHEN NOT EXISTS (
+    SELECT 1 FROM catalog_snapshots s
+    WHERE s.snapshot_id=NEW.base_snapshot_id
+      AND (s.minimum_client_version=NEW.minimum_client_version
+           OR EXISTS(SELECT 1 FROM v_client_version_order o
+                     WHERE o.lower_version=s.minimum_client_version
+                       AND o.higher_version=NEW.minimum_client_version)))
+  THEN RAISE(ABORT,'delta minimum below base snapshot minimum') END;
+END;
 
 -- F8: evidence is append-only. Publication evidence identity is immutable and
 -- only its evidence_state / verified fields may transition; mirrors,
@@ -795,7 +831,11 @@ WHEN NEW.snapshot_state='RETIRED' AND OLD.snapshot_state<>'RETIRED'
  AND NOT EXISTS(SELECT 1 FROM catalog_snapshots n
       WHERE n.snapshot_id<>NEW.snapshot_id AND n.snapshot_state='READY'
         AND n.data_watermark_seq>=NEW.data_watermark_seq
-        AND n.minimum_client_version=NEW.minimum_client_version)
+        AND n.schema_version=NEW.schema_version
+        AND (n.minimum_client_version=NEW.minimum_client_version
+             OR EXISTS(SELECT 1 FROM v_client_version_order o
+                       WHERE o.lower_version=n.minimum_client_version
+                         AND o.higher_version=NEW.minimum_client_version)))
 BEGIN SELECT RAISE(ABORT,'snapshot retirement requires a covering READY snapshot'); END;
 -- Snapshot state machine: BUILDING -> READY|FAILED; READY -> RETIRED only.
 -- READY can never go directly to FAILED (that would disable delta protection),
@@ -854,6 +894,10 @@ BEGIN
       OR EXISTS(SELECT 1 FROM catalog_snapshots n
            WHERE n.snapshot_id<>s.snapshot_id AND n.snapshot_state='READY'
              AND n.data_watermark_seq>=b.to_seq
-             AND n.minimum_client_version=b.minimum_client_version)))
+             AND n.schema_version=b.schema_version
+             AND (n.minimum_client_version=b.minimum_client_version
+                  OR EXISTS(SELECT 1 FROM v_client_version_order o
+                            WHERE o.lower_version=n.minimum_client_version
+                              AND o.higher_version=b.minimum_client_version)))))
   THEN RAISE(ABORT,'delta batch is not eligible for retirement') END;
 END;

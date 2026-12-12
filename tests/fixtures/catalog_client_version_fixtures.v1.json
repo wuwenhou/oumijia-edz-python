@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "format": "MAJOR.MINOR.PATCH.BUILD",
+  "component_count": 4,
+  "component_min": 0,
+  "component_max": 2147483647,
+  "leading_zero_policy": "REJECT",
+  "valid": [
+    {
+      "id": "zero",
+      "value": "0.0.0.0",
+      "components": [0, 0, 0, 0]
+    },
+    {
+      "id": "baseline",
+      "value": "0.8.0.8",
+      "components": [0, 8, 0, 8]
+    },
+    {
+      "id": "ten_minor",
+      "value": "0.10.0.0",
+      "components": [0, 10, 0, 0]
+    },
+    {
+      "id": "maximum_components",
+      "value": "2147483647.2147483647.2147483647.2147483647",
+      "components": [2147483647, 2147483647, 2147483647, 2147483647]
+    }
+  ],
+  "invalid": [
+    {"id": "null_input", "value": null, "reason": "NULL_INPUT"},
+    {"id": "empty", "value": "", "reason": "EMPTY"},
+    {"id": "leading_zero_major", "value": "01.2.0.0", "reason": "LEADING_ZERO"},
+    {"id": "leading_zero_minor", "value": "1.02.0.0", "reason": "LEADING_ZERO"},
+    {"id": "one_component", "value": "1", "reason": "COMPONENT_COUNT"},
+    {"id": "two_components", "value": "1.2", "reason": "COMPONENT_COUNT"},
+    {"id": "three_components", "value": "1.2.0", "reason": "COMPONENT_COUNT"},
+    {"id": "five_components", "value": "1.2.3.4.5", "reason": "COMPONENT_COUNT"},
+    {"id": "empty_middle", "value": "1..2.0", "reason": "EMPTY_COMPONENT"},
+    {"id": "empty_first", "value": ".1.2.3", "reason": "EMPTY_COMPONENT"},
+    {"id": "empty_last", "value": "1.2.3.", "reason": "EMPTY_COMPONENT"},
+    {"id": "alphabetic", "value": "x.y.z.w", "reason": "NON_NUMERIC"},
+    {"id": "negative", "value": "-1.0.0.0", "reason": "INVALID_CHARACTER"},
+    {"id": "positive_sign", "value": "+1.0.0.0", "reason": "INVALID_CHARACTER"},
+    {"id": "leading_space", "value": " 1.2.0.0", "reason": "INVALID_CHARACTER"},
+    {"id": "trailing_space", "value": "1.2.0.0 ", "reason": "INVALID_CHARACTER"},
+    {"id": "overflow_major", "value": "2147483648.0.0.0", "reason": "COMPONENT_OVERFLOW"},
+    {"id": "overflow_patch", "value": "1.2.2147483648.0", "reason": "COMPONENT_OVERFLOW"},
+    {"id": "non_ascii_digits", "value": "١.2.0.0", "reason": "NON_ASCII_DIGIT"}
+  ],
+  "comparisons": [
+    {
+      "id": "numeric_not_lexical",
+      "left": "0.10.0.0",
+      "right": "0.8.0.8",
+      "expected_order": 1
+    },
+    {
+      "id": "equal",
+      "left": "1.2.0.0",
+      "right": "1.2.0.0",
+      "expected_order": 0
+    },
+    {
+      "id": "build_increment",
+      "left": "1.2.0.1",
+      "right": "1.2.0.0",
+      "expected_order": 1
+    },
+    {
+      "id": "older_patch",
+      "left": "1.1.9.9",
+      "right": "1.2.0.0",
+      "expected_order": -1
+    },
+    {
+      "id": "max_component_order",
+      "left": "2147483647.2147483647.2147483647.2147483647",
+      "right": "2147483647.2147483647.2147483647.2147483646",
+      "expected_order": 1
+    }
+  ]
+}
