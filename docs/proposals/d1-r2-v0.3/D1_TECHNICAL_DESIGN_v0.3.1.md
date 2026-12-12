@@ -13,6 +13,7 @@
 - **Revision 7 (Phase 1.15):** snapshot initialization guard (INSERT as BUILDING) and READY completion checks; see §17.7.
 - **Revision 8 (Phase 1.16):** snapshot shard immutability; see §17.8.
 - **Revision 9 (Phase 1.17):** shard aggregate validation and canonical shard SHA-256; see §17.9.
+- **Revision 10 (Phase 1.18):** canonical manifest SHA-256 for snapshots and delta batches; see §17.10.
 - **Deployment status:** No D1 database, Worker, R2 bucket, paid Cloudflare resource, production service or live data created or changed.
 
 This revision resolves the ten Coordinator review items C1-C10 and re-checks every GAP from the v0.2 schema audit and the Phase 1.7 review. Items that require disposable D1 testing remain **BLOCKED** and are not claimed as resolved.
@@ -429,3 +430,14 @@ Rules enforced by SQL:
 | P1 Shard aggregate validation | §17.9 | `trg_snapshot_ready_requires_shard_totals` | n/a | T40 | PASS (SQLite) |
 | P2 Canonical shard SHA-256 format | §17.9 | `catalog_snapshot_shards.sha256` CHECK | n/a | T41 | PASS (SQLite) |
 | P2-R Manifest SHA-256 format (reported) | §17.9 | `catalog_snapshots.manifest_sha256`, `catalog_delta_batches.manifest_sha256` | n/a | NOT RUN | GAP (reported, unchanged) |
+
+### 17.10 Manifest hash integrity (Phase 1.18)
+
+- `catalog_snapshots.manifest_sha256` and `catalog_delta_batches.manifest_sha256` are NOT NULL and exactly 64 lowercase hexadecimal characters, identical to `blob_objects.sha256` and `catalog_snapshot_shards.sha256`. Uppercase, non-hex and 63/65-character values are rejected.
+- The earlier P2-R GAP (§17.9) is closed by this CHECK; valid existing values are unchanged.
+- T39 completion: READY/RETIRED/FAILED parents reject INSERT/UPDATE/DELETE; shard moves out of a published snapshot and into a published snapshot are rejected; BUILDING positives remain.
+
+| Finding | Design | SQL object | API DTO | Test | Status |
+|---|---|---|---|---|---|
+| P1 Canonical manifest SHA-256 (snapshots + delta batches) | §17.10 | `catalog_snapshots.manifest_sha256`, `catalog_delta_batches.manifest_sha256` CHECK | n/a | T42 | PASS (SQLite) |
+| P2 T39 completion | §17.10 | shard guards | n/a | T39 | PASS (SQLite) |

@@ -575,22 +575,8 @@ class Sync(Base):
             self.db.execute("INSERT INTO catalog_snapshots VALUES(?,3,?,0,NULL,0,0,?,?,'BUILDING')", (sid, "t " + sid, "0" * 64, VER))
             if state != "BUILDING":
                 self.db.execute("UPDATE catalog_snapshots SET snapshot_state=? WHERE snapshot_id=?", (state, sid))
-        # BUILDING allows INSERT/UPDATE/DELETE.
-        snap("s1")
-        self.db.execute("INSERT INTO catalog_snapshot_shards VALUES('s1',0,'k0',?,10,1)", ("0" * 64,))
-        self.db.execute("UPDATE catalog_snapshot_shards SET sha256=?, size_bytes=11 WHERE snapshot_id='s1' AND shard_number=0", ("1" * 64,))
-        self.db.execute("DELETE FROM catalog_snapshot_shards WHERE snapshot_id='s1' AND shard_number=0")
-        # READY snapshot with one shard, FAILED snapshot with one shard, covering READY.
-        self.db.execute("INSERT INTO catalog_snapshots VALUES('s2',3,'t2',1,NULL,0,10,?,?,'BUILDING')", ("0" * 64, VER))
-        self.db.execute("INSERT INTO catalog_snapshot_shards VALUES('s2',0,'k',?,10,1)", ("0" * 64,))
-        self.db.execute("UPDATE catalog_snapshots SET snapshot_state='READY' WHERE snapshot_id='s2'")
-        snap("s3")
-        self.db.execute("INSERT INTO catalog_snapshot_shards VALUES('s3',0,'k3',?,10,1)", ("0" * 64,))
-        self.db.execute("UPDATE catalog_snapshots SET snapshot_state='FAILED' WHERE snapshot_id='s3'")
-        snap("s4", "READY")
-        self.db.execute("UPDATE catalog_snapshots SET snapshot_state='RETIRED' WHERE snapshot_id='s2'")
-        # Every mutation on a non-BUILDING parent is rejected (READY s4: insert only, no rows).
-        for parent in ("s2", "s3"):
+
+        def assert_mutations_blocked(parent):
             for op in ("insert", "update", "delete"):
                 with self.subTest(parent=parent, op=op), self.assertRaises(sqlite3.IntegrityError):
                     if op == "insert":
@@ -599,19 +585,42 @@ class Sync(Base):
                         self.db.execute("UPDATE catalog_snapshot_shards SET size_bytes=5 WHERE snapshot_id=? AND shard_number=0", (parent,))
                     else:
                         self.db.execute("DELETE FROM catalog_snapshot_shards WHERE snapshot_id=? AND shard_number=0", (parent,))
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.db.execute("INSERT INTO catalog_snapshot_shards VALUES('s4',0,'k4',?,5,0)", ("0" * 64,))
-        # Moving out of a published snapshot is blocked; moving in is blocked too.
+
+        # BUILDING: positive INSERT/UPDATE/DELETE.
+        snap("s1")
+        self.db.execute("INSERT INTO catalog_snapshot_shards VALUES('s1',0,'k0',?,10,1)", ("0" * 64,))
+        self.db.execute("UPDATE catalog_snapshot_shards SET sha256=?, size_bytes=11 WHERE snapshot_id='s1' AND shard_number=0", ("1" * 64,))
+        self.db.execute("DELETE FROM catalog_snapshot_shards WHERE snapshot_id='s1' AND shard_number=0")
+        # One shard each for READY s2, FAILED s3, BUILDING s5; s4 is a covering READY; s7 is BUILDING.
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('s2',3,'t2',1,NULL,0,10,?,?,'BUILDING')", ("0" * 64, VER))
+        self.db.execute("INSERT INTO catalog_snapshot_shards VALUES('s2',0,'k',?,10,1)", ("0" * 64,))
+        self.db.execute("UPDATE catalog_snapshots SET snapshot_state='READY' WHERE snapshot_id='s2'")
+        snap("s3")
+        self.db.execute("INSERT INTO catalog_snapshot_shards VALUES('s3',0,'k3',?,10,1)", ("0" * 64,))
+        self.db.execute("UPDATE catalog_snapshots SET snapshot_state='FAILED' WHERE snapshot_id='s3'")
+        snap("s4", "READY")
         snap("s5")
         self.db.execute("INSERT INTO catalog_snapshot_shards VALUES('s5',0,'k5',?,10,1)", ("0" * 64,))
+        snap("s7")
+        # READY rejects INSERT/UPDATE/DELETE and any move out of it.
+        assert_mutations_blocked("s2")
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("UPDATE catalog_snapshot_shards SET snapshot_id='s5' WHERE snapshot_id='s2' AND shard_number=0")
+        # FAILED rejects INSERT/UPDATE/DELETE and any move out of it.
+        assert_mutations_blocked("s3")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE catalog_snapshot_shards SET snapshot_id='s5' WHERE snapshot_id='s3' AND shard_number=0")
+        # BUILDING shard cannot move into READY or FAILED.
         for target in ("s2", "s3", "s4"):
             with self.subTest(target=target), self.assertRaises(sqlite3.IntegrityError):
                 self.db.execute("UPDATE catalog_snapshot_shards SET snapshot_id=? WHERE snapshot_id='s5' AND shard_number=0", (target,))
         # Moving between two BUILDING snapshots is allowed.
-        snap("s7")
         self.db.execute("UPDATE catalog_snapshot_shards SET snapshot_id='s7' WHERE snapshot_id='s5' AND shard_number=0")
+        # RETIRED rejects INSERT/UPDATE/DELETE and moves out of it.
+        self.db.execute("UPDATE catalog_snapshots SET snapshot_state='RETIRED' WHERE snapshot_id='s2'")
+        assert_mutations_blocked("s2")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE catalog_snapshot_shards SET snapshot_id='s7' WHERE snapshot_id='s2' AND shard_number=0")
         # Published shard inventory and aggregate remain consistent.
         self.assertEqual(self.q("SELECT count(*) FROM catalog_snapshot_shards WHERE snapshot_id='s2'")[0][0], 1)
         row = self.q("""SELECT s.total_bytes, s.record_count,
@@ -647,6 +656,27 @@ class Sync(Base):
         for i, bad in enumerate(("A" * 64, "g" * 64, "a" * 63, "a" * 65)):
             with self.subTest(length=len(bad)), self.assertRaises(sqlite3.IntegrityError):
                 self.db.execute("INSERT INTO catalog_snapshot_shards VALUES('s1',?,?,?,1,0)", (i + 1, f"k{i}", bad))
+
+    def test_T42_manifest_sha_format(self):
+        bad = ("A" * 64, "g" * 64, "a" * 63, "a" * 65)
+        for i, value in enumerate(bad):
+            with self.subTest(column="catalog_snapshots", value=value[:5]), self.assertRaises(sqlite3.IntegrityError):
+                self.db.execute("INSERT INTO catalog_snapshots VALUES(?,3,'t',0,NULL,0,0,?,?,'BUILDING')",
+                                (f"m{i}", value, VER))
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('m-ok',3,'t',0,NULL,0,0,?,?,'BUILDING')", ("a" * 64, VER))
+        ins = """INSERT INTO catalog_sync_events(event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
+                 VALUES(?, 'catalog_artifact','a1',?,'UPSERT','{}',3,'2026-01-01')"""
+        self.db.execute(ins, ("ev1", 1))
+        self.db.execute(ins, ("ev2", 2))
+        seqs = [r[0] for r in self.q("SELECT event_seq FROM catalog_sync_events ORDER BY event_seq")]
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('s1',3,'t',0,NULL,?,0,?,?,'BUILDING')", (seqs[1], "a" * 64, VER))
+        self.db.execute("UPDATE catalog_snapshots SET snapshot_state='READY' WHERE snapshot_id='s1'")
+        for i, value in enumerate(bad):
+            with self.subTest(column="catalog_delta_batches", value=value[:5]), self.assertRaises(sqlite3.IntegrityError):
+                self.db.execute("INSERT INTO catalog_delta_batches VALUES(?,'s1',?,?,3,?,1,0,?,'2026-01-01')",
+                                (f"b{i}", seqs[0], seqs[1], VER, value))
+        self.db.execute("INSERT INTO catalog_delta_batches VALUES('b-ok','s1',?,?,3,?,1,0,?,'2026-01-01')",
+                        (seqs[0], seqs[1], VER, "a" * 64))
 
     def test_T26_concurrent_event_allocation(self):
         with tempfile.TemporaryDirectory() as tmp:

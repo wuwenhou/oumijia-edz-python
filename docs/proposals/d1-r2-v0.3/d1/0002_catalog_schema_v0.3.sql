@@ -423,7 +423,7 @@ CREATE TABLE catalog_snapshots (
   previous_snapshot_id TEXT REFERENCES catalog_snapshots(snapshot_id),
   data_watermark_seq INTEGER NOT NULL,
   total_bytes INTEGER NOT NULL CHECK(total_bytes>=0),
-  manifest_sha256 TEXT NOT NULL CHECK(length(manifest_sha256)=64),
+  manifest_sha256 TEXT NOT NULL CHECK(length(manifest_sha256)=64 AND manifest_sha256 NOT GLOB '*[^0-9a-f]*'),
   -- canonical cross-platform version: MAJOR.MINOR.PATCH.BUILD
   minimum_client_version TEXT NOT NULL CHECK(minimum_client_version NOT GLOB '*[^0-9.]*' AND minimum_client_version GLOB '[0-9]*'
       AND minimum_client_version GLOB '*[0-9]' AND minimum_client_version NOT GLOB '*..*'
@@ -452,7 +452,7 @@ CREATE TABLE catalog_delta_batches (
       AND length(minimum_client_version)-length(replace(minimum_client_version,'.',''))=3),
   event_count INTEGER NOT NULL CHECK(event_count>=0),
   total_bytes INTEGER NOT NULL CHECK(total_bytes>=0),
-  manifest_sha256 TEXT NOT NULL CHECK(length(manifest_sha256)=64),
+  manifest_sha256 TEXT NOT NULL CHECK(length(manifest_sha256)=64 AND manifest_sha256 NOT GLOB '*[^0-9a-f]*'),
   created_at TEXT NOT NULL,
   CHECK(from_seq<to_seq)
 );
