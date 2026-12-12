@@ -255,8 +255,8 @@ export async function completeR2FillJob(
     "WHERE fill_job_id = ? AND lease_owner = ? AND job_state = 'VERIFYING' AND lease_expires_at > ? " +
     "AND EXISTS (SELECT 1 FROM blob_objects b WHERE b.blob_id = r2_fill_jobs.blob_id " +
       "AND b.sha256 = ? AND b.size_bytes = ? AND b.object_state = 'AVAILABLE' " +
-      "AND EXISTS (SELECT 1 FROM blob_leases l WHERE l.lease_id = j.fill_job_id " +
-        "AND l.holder_ref = j.lease_owner AND l.lease_type = 'UPLOAD' AND l.expires_at > ?)) " +
+      "AND EXISTS (SELECT 1 FROM blob_leases l WHERE l.lease_id = r2_fill_jobs.fill_job_id " +
+        "AND l.holder_ref = r2_fill_jobs.lease_owner AND l.lease_type = 'UPLOAD' AND l.expires_at > ?)) " +
     "RETURNING blob_id",
   ).bind(now, input.fillJobId, input.leaseOwner, now, verified.sha256, verified.size, now);
 
