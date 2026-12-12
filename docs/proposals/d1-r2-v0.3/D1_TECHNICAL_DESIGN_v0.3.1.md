@@ -12,6 +12,7 @@
 - **Revision 6 (Phase 1.14):** snapshot state machine and READY-only delta serving; see §17.6.
 - **Revision 7 (Phase 1.15):** snapshot initialization guard (INSERT as BUILDING) and READY completion checks; see §17.7.
 - **Revision 8 (Phase 1.16):** snapshot shard immutability; see §17.8.
+- **Revision 9 (Phase 1.17):** shard aggregate validation and canonical shard SHA-256; see §17.9.
 - **Deployment status:** No D1 database, Worker, R2 bucket, paid Cloudflare resource, production service or live data created or changed.
 
 This revision resolves the ten Coordinator review items C1-C10 and re-checks every GAP from the v0.2 schema audit and the Phase 1.7 review. Items that require disposable D1 testing remain **BLOCKED** and are not claimed as resolved.
@@ -416,3 +417,15 @@ Rules enforced by SQL:
 | Finding | Design | SQL object | API DTO | Test | Status |
 |---|---|---|---|---|---|
 | P1 Shard mutability only under BUILDING | §17.8 | `trg_shard_insert_building`, `trg_shard_update_building`, `trg_shard_delete_building` | n/a | T39 | PASS (SQLite) |
+
+### 17.9 Shard validation hardening (Phase 1.17)
+
+- **Aggregate validation in every case:** `BUILDING → READY` compares the manifest `total_bytes`/`record_count` with `COALESCE(SUM(shard size),0)` and `COALESCE(SUM(shard rows),0)` even when no shard rows exist. A manifest with data but an empty shard inventory is rejected; an empty snapshot is READY only when both manifest values are zero.
+- **Canonical shard SHA-256:** `catalog_snapshot_shards.sha256` is exactly 64 lowercase hexadecimal characters (`[0-9a-f]`), rejecting uppercase, non-hex and wrong lengths.
+- **Reported separately (not changed in this phase):** `catalog_snapshots.manifest_sha256` and `catalog_delta_batches.manifest_sha256` still validate length only. Proposed controlled fix: apply the same canonical lowercase-hex CHECK together with regression tests and a traceability update. It is deliberately left unchanged here to keep this phase's scope controlled.
+
+| Finding | Design | SQL object | API DTO | Test | Status |
+|---|---|---|---|---|---|
+| P1 Shard aggregate validation | §17.9 | `trg_snapshot_ready_requires_shard_totals` | n/a | T40 | PASS (SQLite) |
+| P2 Canonical shard SHA-256 format | §17.9 | `catalog_snapshot_shards.sha256` CHECK | n/a | T41 | PASS (SQLite) |
+| P2-R Manifest SHA-256 format (reported) | §17.9 | `catalog_snapshots.manifest_sha256`, `catalog_delta_batches.manifest_sha256` | n/a | NOT RUN | GAP (reported, unchanged) |

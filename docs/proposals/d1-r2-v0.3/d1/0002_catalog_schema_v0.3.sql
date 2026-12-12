@@ -435,7 +435,7 @@ CREATE TABLE catalog_snapshot_shards (
   snapshot_id TEXT NOT NULL REFERENCES catalog_snapshots(snapshot_id),
   shard_number INTEGER NOT NULL CHECK(shard_number>=0),
   object_key TEXT NOT NULL,                     -- INTERNAL only, never in DTO
-  sha256 TEXT NOT NULL CHECK(length(sha256)=64),
+  sha256 TEXT NOT NULL CHECK(length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
   size_bytes INTEGER NOT NULL CHECK(size_bytes>=0),
   row_count INTEGER NOT NULL CHECK(row_count>=0),
   PRIMARY KEY(snapshot_id, shard_number)
@@ -819,12 +819,12 @@ BEGIN SELECT RAISE(ABORT,'snapshot is immutable after READY'); END;
 CREATE TRIGGER trg_snapshot_insert_building BEFORE INSERT ON catalog_snapshots
 WHEN NEW.snapshot_state<>'BUILDING'
 BEGIN SELECT RAISE(ABORT,'snapshot must be inserted as BUILDING'); END;
--- BUILDING -> READY requires consistent shard totals when shards are registered.
+-- BUILDING -> READY requires manifest totals to equal shard totals in every case.
+-- An empty snapshot is allowed only when both manifest values are zero.
 CREATE TRIGGER trg_snapshot_ready_requires_shard_totals BEFORE UPDATE ON catalog_snapshots
 WHEN NEW.snapshot_state='READY' AND OLD.snapshot_state='BUILDING'
- AND EXISTS(SELECT 1 FROM catalog_snapshot_shards WHERE snapshot_id=NEW.snapshot_id)
- AND ((SELECT COALESCE(SUM(size_bytes),0) FROM catalog_snapshot_shards WHERE snapshot_id=NEW.snapshot_id)<>NEW.total_bytes
-   OR (SELECT COALESCE(SUM(row_count),0) FROM catalog_snapshot_shards WHERE snapshot_id=NEW.snapshot_id)<>NEW.record_count)
+ AND (COALESCE((SELECT SUM(size_bytes) FROM catalog_snapshot_shards WHERE snapshot_id=NEW.snapshot_id),0)<>NEW.total_bytes
+   OR COALESCE((SELECT SUM(row_count) FROM catalog_snapshot_shards WHERE snapshot_id=NEW.snapshot_id),0)<>NEW.record_count)
 BEGIN SELECT RAISE(ABORT,'snapshot shard totals do not match manifest'); END;
 -- Shard rows are mutable only while their parent snapshot is BUILDING.
 CREATE TRIGGER trg_shard_insert_building BEFORE INSERT ON catalog_snapshot_shards
