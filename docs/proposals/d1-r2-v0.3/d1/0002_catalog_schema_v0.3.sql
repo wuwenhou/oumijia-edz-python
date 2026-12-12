@@ -826,6 +826,17 @@ WHEN NEW.snapshot_state='READY' AND OLD.snapshot_state='BUILDING'
  AND ((SELECT COALESCE(SUM(size_bytes),0) FROM catalog_snapshot_shards WHERE snapshot_id=NEW.snapshot_id)<>NEW.total_bytes
    OR (SELECT COALESCE(SUM(row_count),0) FROM catalog_snapshot_shards WHERE snapshot_id=NEW.snapshot_id)<>NEW.record_count)
 BEGIN SELECT RAISE(ABORT,'snapshot shard totals do not match manifest'); END;
+-- Shard rows are mutable only while their parent snapshot is BUILDING.
+CREATE TRIGGER trg_shard_insert_building BEFORE INSERT ON catalog_snapshot_shards
+WHEN (SELECT snapshot_state FROM catalog_snapshots WHERE snapshot_id=NEW.snapshot_id)<>'BUILDING'
+BEGIN SELECT RAISE(ABORT,'shards are mutable only while the snapshot is BUILDING'); END;
+CREATE TRIGGER trg_shard_update_building BEFORE UPDATE ON catalog_snapshot_shards
+WHEN (SELECT snapshot_state FROM catalog_snapshots WHERE snapshot_id=OLD.snapshot_id)<>'BUILDING'
+  OR (SELECT snapshot_state FROM catalog_snapshots WHERE snapshot_id=NEW.snapshot_id)<>'BUILDING'
+BEGIN SELECT RAISE(ABORT,'shards are mutable only while both snapshots are BUILDING'); END;
+CREATE TRIGGER trg_shard_delete_building BEFORE DELETE ON catalog_snapshot_shards
+WHEN (SELECT snapshot_state FROM catalog_snapshots WHERE snapshot_id=OLD.snapshot_id)<>'BUILDING'
+BEGIN SELECT RAISE(ABORT,'shards are mutable only while the snapshot is BUILDING'); END;
 
 -- Delta retention: append-only retirement records; a batch may be retired only
 -- when its base snapshot is retired or a covering READY snapshot serves every

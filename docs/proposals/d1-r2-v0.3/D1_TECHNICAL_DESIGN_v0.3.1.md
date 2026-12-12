@@ -11,6 +11,7 @@
 - **Revision 5 (Phase 1.13):** delta retention lifecycle (F5-R1-Retention) and completed T29; see §17.5.
 - **Revision 6 (Phase 1.14):** snapshot state machine and READY-only delta serving; see §17.6.
 - **Revision 7 (Phase 1.15):** snapshot initialization guard (INSERT as BUILDING) and READY completion checks; see §17.7.
+- **Revision 8 (Phase 1.16):** snapshot shard immutability; see §17.8.
 - **Deployment status:** No D1 database, Worker, R2 bucket, paid Cloudflare resource, production service or live data created or changed.
 
 This revision resolves the ten Coordinator review items C1-C10 and re-checks every GAP from the v0.2 schema audit and the Phase 1.7 review. Items that require disposable D1 testing remain **BLOCKED** and are not claimed as resolved.
@@ -404,3 +405,14 @@ Rules enforced by SQL:
 | Finding | Design | SQL object | API DTO | Test | Status |
 |---|---|---|---|---|---|
 | P1 Snapshot INSERT guard and READY completion | §17.7 | `trg_snapshot_insert_building`, `trg_snapshot_ready_requires_shard_totals` | n/a | T37, T38 | PASS (SQLite) |
+
+### 17.8 Snapshot shard immutability (Phase 1.16)
+
+- Shard rows are mutable only while their parent snapshot is `BUILDING`: INSERT/DELETE require a BUILDING parent; UPDATE requires both the old and the new parent to be BUILDING.
+- `READY`, `RETIRED` and `FAILED` snapshots reject shard INSERT, UPDATE and DELETE, so SHA-256, object key, size and row count cannot change after publication and a shard cannot move out of a published snapshot.
+- Moving a shard between two BUILDING snapshots is allowed; moving into or out of any non-BUILDING snapshot is rejected.
+- Snapshot totals stay equal to the shard sums because READY requires consistent totals and shards cannot change afterwards.
+
+| Finding | Design | SQL object | API DTO | Test | Status |
+|---|---|---|---|---|---|
+| P1 Shard mutability only under BUILDING | §17.8 | `trg_shard_insert_building`, `trg_shard_update_building`, `trg_shard_delete_building` | n/a | T39 | PASS (SQLite) |

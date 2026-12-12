@@ -570,6 +570,50 @@ class Sync(Base):
             with self.subTest(column=column), self.assertRaises(sqlite3.IntegrityError):
                 self.db.execute(f"UPDATE catalog_snapshots SET {column}=? WHERE snapshot_id='s1'", (value,))
 
+    def test_T39_shard_immutability(self):
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('s1',3,'t1',0,NULL,0,0,?,?,'BUILDING')", ("0" * 64, VER))
+        # BUILDING allows INSERT/UPDATE/DELETE.
+        self.db.execute("INSERT INTO catalog_snapshot_shards VALUES('s1',0,'k0',?,10,1)", ("0" * 64,))
+        self.db.execute("UPDATE catalog_snapshot_shards SET sha256=?, size_bytes=11 WHERE snapshot_id='s1' AND shard_number=0", ("1" * 64,))
+        self.db.execute("DELETE FROM catalog_snapshot_shards WHERE snapshot_id='s1' AND shard_number=0")
+        # READY rejects every shard mutation.
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('s2',3,'t2',1,NULL,0,10,?,?,'BUILDING')", ("0" * 64, VER))
+        self.db.execute("INSERT INTO catalog_snapshot_shards VALUES('s2',0,'k',?,10,1)", ("0" * 64,))
+        self.db.execute("UPDATE catalog_snapshots SET snapshot_state='READY' WHERE snapshot_id='s2'")
+        for op in ("INSERT INTO catalog_snapshot_shards VALUES('s2',1,'kx',?,5,0)",
+                   "UPDATE catalog_snapshot_shards SET size_bytes=5 WHERE snapshot_id='s2' AND shard_number=0",
+                   "DELETE FROM catalog_snapshot_shards WHERE snapshot_id='s2' AND shard_number=0"):
+            with self.subTest(op=op.split()[0]), self.assertRaises(sqlite3.IntegrityError):
+                self.db.execute(op, ("0" * 64,) if "?" in op else ())
+        # FAILED rejects mutations too.
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('s3',3,'t3',0,NULL,0,0,?,?,'BUILDING')", ("0" * 64, VER))
+        self.db.execute("INSERT INTO catalog_snapshot_shards VALUES('s3',0,'k3',?,10,1)", ("0" * 64,))
+        self.db.execute("UPDATE catalog_snapshots SET snapshot_state='FAILED' WHERE snapshot_id='s3'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("DELETE FROM catalog_snapshot_shards WHERE snapshot_id='s3' AND shard_number=0")
+        # RETIRED rejects mutations.
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('s4',3,'t4',0,NULL,0,0,?,?,'BUILDING')", ("0" * 64, VER))
+        self.db.execute("UPDATE catalog_snapshots SET snapshot_state='READY' WHERE snapshot_id='s4'")
+        self.db.execute("UPDATE catalog_snapshots SET snapshot_state='RETIRED' WHERE snapshot_id='s2'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("DELETE FROM catalog_snapshot_shards WHERE snapshot_id='s2' AND shard_number=0")
+        # A shard cannot move from a BUILDING snapshot into a READY one.
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('s5',3,'t5',0,NULL,0,0,?,?,'BUILDING')", ("0" * 64, VER))
+        self.db.execute("INSERT INTO catalog_snapshot_shards VALUES('s5',0,'k5',?,10,1)", ("0" * 64,))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE catalog_snapshot_shards SET snapshot_id='s4' WHERE snapshot_id='s5' AND shard_number=0")
+        # Moving between two BUILDING snapshots is allowed.
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('s6',3,'t6',0,NULL,0,0,?,?,'BUILDING')", ("0" * 64, VER))
+        self.db.execute("UPDATE catalog_snapshot_shards SET snapshot_id='s6' WHERE snapshot_id='s5' AND shard_number=0")
+        # READY shard inventory and manifest totals remain consistent.
+        self.assertEqual(self.q("SELECT count(*) FROM catalog_snapshot_shards WHERE snapshot_id='s2'")[0][0], 1)
+        row = self.q("""SELECT s.total_bytes, s.record_count,
+            (SELECT SUM(size_bytes) FROM catalog_snapshot_shards WHERE snapshot_id=s.snapshot_id),
+            (SELECT SUM(row_count) FROM catalog_snapshot_shards WHERE snapshot_id=s.snapshot_id)
+            FROM catalog_snapshots s WHERE s.snapshot_id='s2'""")[0]
+        self.assertEqual(row[0], row[2])
+        self.assertEqual(row[1], row[3])
+
     def test_T26_concurrent_event_allocation(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp) / "sync.db"
