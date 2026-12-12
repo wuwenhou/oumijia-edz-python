@@ -457,6 +457,18 @@ CREATE TABLE catalog_delta_batches (
   CHECK(from_seq<to_seq)
 );
 
+-- Append-only retention record. The published batch row and its manifest are
+-- never modified or deleted; only its serving state ends.
+CREATE TABLE delta_batch_retirement (
+  retirement_id TEXT PRIMARY KEY,
+  batch_id TEXT NOT NULL UNIQUE REFERENCES catalog_delta_batches(batch_id),
+  retired_at TEXT NOT NULL,
+  retired_by TEXT NOT NULL,
+  reason_code TEXT NOT NULL CHECK(reason_code IN ('BASE_SNAPSHOT_RETIRED','SUPERSEDED_BY_SNAPSHOT','POLICY_EXPIRED')),
+  policy_version INTEGER NOT NULL CHECK(policy_version>0),
+  details_json TEXT CHECK(details_json IS NULL OR length(details_json)<=65536)
+);
+
 -- ---------------------------------------------------------------- views
 -- Branch identity: compare every field of the evidence branch mirror to the
 -- private publication tuple, the PRIMARY product part key and the version.
@@ -625,6 +637,16 @@ SELECT b.batch_id, e.event_seq, e.event_id
 FROM catalog_delta_batches b
 JOIN catalog_sync_events e ON e.event_seq>b.from_seq AND e.event_seq<=b.to_seq;
 
+-- Serving state: ACTIVE batches protect their event range and are replayable;
+-- EXPIRED batches keep their history/manifest but are no longer served.
+CREATE VIEW v_delta_batch_serving AS
+SELECT b.batch_id, b.base_snapshot_id, b.from_seq, b.to_seq, b.minimum_client_version,
+  CASE WHEN r.batch_id IS NOT NULL OR s.snapshot_state IN ('RETIRED','FAILED')
+       THEN 'EXPIRED' ELSE 'ACTIVE' END AS serving_state
+FROM catalog_delta_batches b
+JOIN catalog_snapshots s ON s.snapshot_id=b.base_snapshot_id
+LEFT JOIN delta_batch_retirement r ON r.batch_id=b.batch_id;
+
 -- ---------------------------------------------------------------- guards
 -- F1: evidence kind <-> exactly one correctly typed mirror.
 CREATE TRIGGER trg_ack_mirror_kind BEFORE INSERT ON evidence_ack_v24
@@ -665,12 +687,12 @@ BEGIN
   SELECT RAISE(ABORT,'cannot delete the newest event; prune from the low end only');
 END;
 CREATE TRIGGER trg_sync_event_no_delete_sealed BEFORE DELETE ON catalog_sync_events
-WHEN EXISTS(SELECT 1 FROM catalog_delta_batches b WHERE OLD.event_seq>b.from_seq AND OLD.event_seq<=b.to_seq)
+WHEN EXISTS(SELECT 1 FROM v_delta_batch_serving b WHERE b.serving_state='ACTIVE' AND OLD.event_seq>b.from_seq AND OLD.event_seq<=b.to_seq)
 BEGIN
   SELECT RAISE(ABORT,'event belongs to a published delta batch');
 END;
 CREATE TRIGGER trg_sync_event_sealed_range BEFORE INSERT ON catalog_sync_events
-WHEN NEW.event_seq>0 AND EXISTS(SELECT 1 FROM catalog_delta_batches b WHERE NEW.event_seq>b.from_seq AND NEW.event_seq<=b.to_seq)
+WHEN NEW.event_seq>0 AND EXISTS(SELECT 1 FROM v_delta_batch_serving b WHERE b.serving_state='ACTIVE' AND NEW.event_seq>b.from_seq AND NEW.event_seq<=b.to_seq)
 BEGIN
   SELECT RAISE(ABORT,'sequence range sealed by a published delta batch');
 END;
@@ -691,7 +713,7 @@ END;
 -- marked prefix may be deleted (in any order inside the prefix).
 CREATE TRIGGER trg_sync_state_prune_intent BEFORE UPDATE OF pruned_through_seq ON catalog_sync_state
 WHEN NEW.pruned_through_seq<>OLD.pruned_through_seq
- AND (EXISTS(SELECT 1 FROM catalog_delta_batches b WHERE NEW.pruned_through_seq>b.from_seq)
+ AND (EXISTS(SELECT 1 FROM v_delta_batch_serving v WHERE v.serving_state='ACTIVE' AND NEW.pruned_through_seq>v.from_seq)
       OR (NEW.pruned_through_seq<>0 AND NOT EXISTS(SELECT 1 FROM catalog_sync_events WHERE event_seq=NEW.pruned_through_seq)))
 BEGIN
   SELECT RAISE(ABORT,'invalid prune intent');
@@ -763,3 +785,33 @@ BEGIN SELECT RAISE(ABORT,'snapshot watermark beyond committed events'); END;
 CREATE TRIGGER trg_snapshot_watermark_update BEFORE UPDATE ON catalog_snapshots
 WHEN NEW.snapshot_state='READY' AND NEW.data_watermark_seq>(SELECT high_watermark_seq FROM catalog_sync_state WHERE id=1)
 BEGIN SELECT RAISE(ABORT,'snapshot watermark beyond committed events'); END;
+-- Retiring a snapshot requires a covering READY replacement. Version equality is
+-- checked in SQL; "replacement minimum version lower than the retired one" is an
+-- application-level rule documented in the design (GAP until a numeric key exists).
+CREATE TRIGGER trg_snapshot_retire_requires_replacement BEFORE UPDATE OF snapshot_state ON catalog_snapshots
+WHEN NEW.snapshot_state='RETIRED' AND OLD.snapshot_state<>'RETIRED'
+ AND NOT EXISTS(SELECT 1 FROM catalog_snapshots n
+      WHERE n.snapshot_id<>NEW.snapshot_id AND n.snapshot_state='READY'
+        AND n.data_watermark_seq>=NEW.data_watermark_seq
+        AND n.minimum_client_version=NEW.minimum_client_version)
+BEGIN SELECT RAISE(ABORT,'snapshot retirement requires a covering READY snapshot'); END;
+
+-- Delta retention: append-only retirement records; a batch may be retired only
+-- when its base snapshot is retired or a covering READY snapshot serves every
+-- client that could consume it (same minimum client version, watermark >= to_seq).
+CREATE TRIGGER trg_delta_retirement_immutable BEFORE UPDATE ON delta_batch_retirement
+BEGIN SELECT RAISE(ABORT,'delta retirement is append-only'); END;
+CREATE TRIGGER trg_delta_retirement_no_delete BEFORE DELETE ON delta_batch_retirement
+BEGIN SELECT RAISE(ABORT,'delta retirement is append-only'); END;
+CREATE TRIGGER trg_delta_retirement_eligible BEFORE INSERT ON delta_batch_retirement
+BEGIN
+  SELECT CASE WHEN NOT EXISTS (
+    SELECT 1 FROM catalog_delta_batches b JOIN catalog_snapshots s ON s.snapshot_id=b.base_snapshot_id
+    WHERE b.batch_id=NEW.batch_id AND (
+      s.snapshot_state='RETIRED'
+      OR EXISTS(SELECT 1 FROM catalog_snapshots n
+           WHERE n.snapshot_id<>s.snapshot_id AND n.snapshot_state='READY'
+             AND n.data_watermark_seq>=b.to_seq
+             AND n.minimum_client_version=b.minimum_client_version)))
+  THEN RAISE(ABORT,'delta batch is not eligible for retirement') END;
+END;

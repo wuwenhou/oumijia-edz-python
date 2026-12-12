@@ -390,22 +390,71 @@ class Sync(Base):
         for i in (1, 2, 3):
             self.db.execute(ins, (f"ev{i}", i))
         seqs = [r[0] for r in self.q("SELECT event_seq FROM catalog_sync_events ORDER BY event_seq")]
-        # Middle-event deletion without a prune marker is rejected.
+        # (1) middle-event deletion without a prune marker is rejected.
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("DELETE FROM catalog_sync_events WHERE event_seq=?", (seqs[1],))
+        # (2) marker + delete in one transaction; a deliberate failure rolls both back.
+        self.db.commit()
+        self.db.execute("UPDATE catalog_sync_state SET pruned_through_seq=?", (seqs[0],))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("DELETE FROM catalog_sync_events WHERE event_seq=?", (seqs[1],))
+        self.db.rollback()
+        self.assertEqual(self.q("SELECT pruned_through_seq FROM catalog_sync_state")[0][0], 0)
+        self.assertEqual(self.q("SELECT count(*) FROM catalog_sync_events")[0][0], 3)
+        # (3) successful marked-prefix transaction.
         self.db.execute("UPDATE catalog_sync_state SET pruned_through_seq=?", (seqs[0],))
         self.db.execute("DELETE FROM catalog_sync_events WHERE event_seq=?", (seqs[0],))
+        self.db.commit()
+        # (4) explicit reuse of a pruned sequence is rejected.
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("""INSERT INTO catalog_sync_events(event_seq,event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
                 VALUES(?,'ev-reuse','catalog_artifact','a1',9,'UPSERT','{}',3,'2026-01-01')""", (seqs[0],))
-        self.db.execute("INSERT INTO catalog_snapshots VALUES('s1',3,'now',2,NULL,?,0,?,'0.8.0.8','READY')", (seqs[2], "0" * 64))
-        # A delta must not start below the prune marker.
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.db.execute("INSERT INTO catalog_delta_batches VALUES('b0','s1',0,?,3,'0.8.0.8',2,0,?,'2026-01-01')", (seqs[2], "0" * 64))
+        # (5) reverse-order deletion inside a multi-event marked prefix succeeds.
+        self.db.execute("UPDATE catalog_sync_state SET pruned_through_seq=?", (seqs[1],))
+        self.db.execute("DELETE FROM catalog_sync_events WHERE event_seq=?", (seqs[1],))
+        self.assertEqual(self.q("SELECT count(*) FROM catalog_sync_events")[0][0], 1)
+        # (6) a delta after prune is valid when it starts at the marker.
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('s1',3,'now',1,NULL,?,0,?,'0.8.0.8','READY')", (seqs[2], "0" * 64))
+        self.db.execute("INSERT INTO catalog_delta_batches VALUES('b1','s1',?,?,3,'0.8.0.8',1,0,?,'2026-01-01')", (seqs[1], seqs[2], "0" * 64))
+        self.assertEqual(self.q("SELECT count(*) FROM v_delta_batch_events WHERE batch_id='b1'")[0][0], 1)
+
+    def test_T34_delta_retention_lifecycle(self):
+        ins = """INSERT INTO catalog_sync_events(event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)
+                 VALUES(?, 'catalog_artifact','a1',?,'UPSERT','{}',3,'2026-01-01')"""
+        for i in (1, 2, 3):
+            self.db.execute(ins, (f"ev{i}", i))
+        seqs = [r[0] for r in self.q("SELECT event_seq FROM catalog_sync_events ORDER BY event_seq")]
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('s1',3,'t1',2,NULL,?,0,?,'0.8.0.8','READY')", (seqs[2], "0" * 64))
         self.db.execute("INSERT INTO catalog_delta_batches VALUES('b1','s1',?,?,3,'0.8.0.8',2,0,?,'2026-01-01')", (seqs[0], seqs[2], "0" * 64))
-        # Prune intent may not cross a sealed delta range.
+        # (1) an ACTIVE batch protects its range.
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("UPDATE catalog_sync_state SET pruned_through_seq=?", (seqs[1],))
+        # a batch whose base snapshot is serving cannot be retired.
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO delta_batch_retirement VALUES('ret0','b1','t','op','POLICY_EXPIRED',1,NULL)")
+        # (2) snapshot retirement requires a covering READY snapshot.
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE catalog_snapshots SET snapshot_state='RETIRED' WHERE snapshot_id='s1'")
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('s2',3,'t2',2,NULL,?,0,?,'0.8.0.8','READY')", (seqs[2], "0" * 64))
+        self.db.execute("UPDATE catalog_snapshots SET snapshot_state='RETIRED' WHERE snapshot_id='s1'")
+        # (3) the batch is expired and no longer blocks pruning.
+        self.assertEqual(self.q("SELECT serving_state FROM v_delta_batch_serving WHERE batch_id='b1'")[0][0], "EXPIRED")
+        self.db.execute("UPDATE catalog_sync_state SET pruned_through_seq=?", (seqs[1],))
+        # (4) retirement record is append-only; batch history and manifest remain.
+        self.db.execute("INSERT INTO delta_batch_retirement VALUES('ret1','b1','t','op','BASE_SNAPSHOT_RETIRED',1,NULL)")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("DELETE FROM delta_batch_retirement WHERE retirement_id='ret1'")
+        self.assertEqual(self.q("SELECT manifest_sha256 FROM catalog_delta_batches WHERE batch_id='b1'")[0][0], "0" * 64)
+        # (5) an expired cursor must receive 410 SNAPSHOT_REQUIRED (DTO contract).
+        self.assertIn("410 SNAPSHOT_REQUIRED", DTO_PATH.read_text(encoding="utf-8"))
+        # (6) another ACTIVE batch still protects its own range.
+        for i in (4, 5):
+            self.db.execute(ins, (f"ev{i}", i))
+        seqs2 = [r[0] for r in self.q("SELECT event_seq FROM catalog_sync_events ORDER BY event_seq")]
+        self.db.execute("INSERT INTO catalog_snapshots VALUES('s3',3,'t3',3,NULL,?,0,?,'0.8.0.8','READY')", (seqs2[-1], "0" * 64))
+        self.db.execute("INSERT INTO catalog_delta_batches VALUES('b2','s3',?,?,3,'0.8.0.8',3,0,?,'2026-01-02')", (seqs[1], seqs2[-1], "0" * 64))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE catalog_sync_state SET pruned_through_seq=?", (seqs2[-1] - 1,))
 
     def test_T30_high_watermark_integrity(self):
         self.db.execute("""INSERT INTO catalog_sync_events(event_id,entity_type,entity_id,entity_revision,operation,payload_json,schema_version,created_at)

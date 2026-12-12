@@ -8,6 +8,7 @@
 - **Revision 2 (Phase 1.9C):** reconciled against `PHASE1_8_BACKEND_COORDINATOR_REVIEW.md`. Every coordinator finding is mapped in §16.
 - **Revision 3 (Phase 1.11):** reconciled against `PHASE1_10_BACKEND_COORDINATOR_REVIEW.md` (F1, F5-F9). PASS in §16 means only the exact assertions listed; D1-specific behavior stays BLOCKED.
 - **Revision 4 (Phase 1.12):** sync-watermark invariants (F5-R1, F5-R2, F6-R1); see §17.
+- **Revision 5 (Phase 1.13):** delta retention lifecycle (F5-R1-Retention) and completed T29; see §17.5.
 - **Deployment status:** No D1 database, Worker, R2 bucket, paid Cloudflare resource, production service or live data created or changed.
 
 This revision resolves the ten Coordinator review items C1-C10 and re-checks every GAP from the v0.2 schema audit and the Phase 1.7 review. Items that require disposable D1 testing remain **BLOCKED** and are not claimed as resolved.
@@ -229,7 +230,7 @@ Customer availability projection: `AVAILABLE` → `AVAILABLE`; `UPLOAD_PENDING|U
 - **Monotonic watermark under retention:** `catalog_sync_state.high_watermark_seq` is the only source of new event sequence numbers; an AFTER INSERT trigger advances it atomically in the same transaction as the event insert. Old events may be pruned only from the low end (`pruned_through_seq`), never the newest event, so a sequence number is never reused: a trigger rejects any insert at or below `pruned_through_seq` and any watermark regression. `INTEGER PRIMARY KEY` rowid reuse alone is not a retention policy.
 - **Delta membership:** a batch covers exactly the half-open event range `(from_seq, to_seq]` (`v_delta_batch_events`). Replaying a batch is idempotent because `UNIQUE(entity_type, entity_id, entity_revision)` rejects a duplicate revision; tombstone events carry a reason in the payload.
 - Delta expires when its base snapshot is retired or the cursor is older than the oldest retained delta; the API answers `410 SNAPSHOT_REQUIRED` with the latest snapshot manifest.
-- Retention policy (not arbitrary): keep every snapshot referenced by a supported client version; retain deltas while their base snapshot is retained and until all supported clients can catch up. Exact numeric retention stays a configuration parameter pending measured storage/cost data.
+- Retention policy (not arbitrary): keep every snapshot referenced by a supported client version; retain deltas while their base snapshot is retained and until all supported clients can catch up. Exact numeric retention stays a configuration parameter pending measured storage/cost data. The delta serving/expiry lifecycle is defined in §17.5.
 - Compression: `.sqlite.zst` requires a vetted Windows Zstandard implementation (pinned version, packaged, verified). If the Windows product cannot ship one, release 1 must use a format already supported (e.g. deflate/zip). Decision **BLOCKED** on Windows capability test.
 
 ## 12. License Server dependency (C10)
@@ -361,3 +362,18 @@ Rules enforced by SQL:
 | F5-R2 High watermark integrity | §17.2 | `trg_sync_state_high_integrity` | n/a | T30 | PASS (SQLite) |
 | F6-R1 Snapshot watermark integrity | §17.3 | `trg_snapshot_watermark_insert/update`, `trg_delta_batch_valid` | §9 | T31, T33 | PASS (SQLite) |
 | F1 Source verifier integration | §5.5 | n/a | n/a | NOT RUN | BLOCKED (requires private source database test) |
+
+### 17.5 Delta retention lifecycle (F5-R1-Retention)
+
+1. **When a batch is served:** `v_delta_batch_serving.serving_state='ACTIVE'` - no retirement record exists and its base snapshot is `READY` (not `RETIRED`/`FAILED`). Only ACTIVE batches protect an event range and may be replayed to clients.
+2. **When a batch may expire:** only through an append-only `delta_batch_retirement` row (actor, time, reason code, policy version). Eligibility requires that the base snapshot is `RETIRED`, or that a *different* `READY` snapshot exists with `data_watermark_seq >= batch.to_seq` and the same `minimum_client_version`.
+3. **Snapshot → RETIRED:** only when a covering `READY` snapshot exists with the same minimum client version and a watermark at least as high. Catalog records are never deleted by retirement.
+4. **Supported clients are never stranded:** the covering-snapshot rule guarantees that a client at the batch's minimum version can bootstrap from the READY snapshot. The exact supported-version list stays an application policy (GAP: SQL compares versions for equality only; a "lower minimum version is also acceptable" rule needs a numeric version key or application enforcement).
+5. **API:** a cursor bound to an expired batch receives `410 SNAPSHOT_REQUIRED` and the latest snapshot manifest (DTO §10 already defines this).
+6. **Audit:** the batch row, its manifest SHA-256 and the retirement record remain forever; only the serving state ends. `pruned_through_seq` may pass a range only after its batch is EXPIRED.
+
+| Finding | Design | SQL object | API DTO | Test | Status |
+|---|---|---|---|---|---|
+| F5-R1-Retention Delta retention lifecycle | §17.5 | `delta_batch_retirement`, `v_delta_batch_serving`, `trg_delta_retirement_*`, `trg_snapshot_retire_requires_replacement` | §10 | T34 | PASS (SQLite) |
+| T29 completion (rollback, reverse order, post-prune delta) | §17.1 | prune guards | n/a | T29 | PASS (SQLite) |
+| F1 source verifier integration | §5.5 | n/a | n/a | NOT RUN | BLOCKED (requires private source database test) |
