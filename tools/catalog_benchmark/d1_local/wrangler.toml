@@ -1,0 +1,10 @@
+name = "oumijia-m2-local"
+main = "noop.js"
+compatibility_date = "2026-12-01"
+
+# LOCAL EMULATOR ONLY. The id is a placeholder; no Cloudflare resource exists.
+[[d1_databases]]
+binding = "DB"
+database_name = "oumijia-edz-m2-validation-20261212"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "./migrations/d1"

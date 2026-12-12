@@ -1,0 +1,25 @@
+{
+ "NORMAL": {
+  "mode": "NORMAL",
+  "rows_written": 2000,
+  "committed_before_close": 2000,
+  "rows_after_reopen": 2000,
+  "uncommitted_rows_after_reopen": 0,
+  "watermark_after_reopen": 2000,
+  "wal_bytes_after_reopen": 0,
+  "seconds": 0.059,
+  "verdict": "PASS"
+ },
+ "FULL": {
+  "mode": "FULL",
+  "rows_written": 2000,
+  "committed_before_close": 2000,
+  "rows_after_reopen": 2000,
+  "uncommitted_rows_after_reopen": 0,
+  "watermark_after_reopen": 2000,
+  "wal_bytes_after_reopen": 0,
+  "seconds": 0.061,
+  "verdict": "PASS"
+ },
+ "scope": "Clean close/reopen in WAL mode. NOT a power-loss or process-kill recovery test. synchronous=OFF bulk load is synthetic rebuildable-data mode, not production durability proof."
+}

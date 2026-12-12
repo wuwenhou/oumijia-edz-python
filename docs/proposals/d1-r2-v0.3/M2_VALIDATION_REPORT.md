@@ -4,96 +4,144 @@
 - **Repository:** `wuwenhou/oumijia-edz-python`
 - **Branch:** `agent/m2-d1-3m-foundation-validation`
 - **Base:** `beaf8946041aaa2406d5e52f5651cc25c660148c` (accepted M1 final)
+- **Correction run:** final consolidated M2 correction commit (same branch, no new phase).
 - **Milestone:** M2 (single consolidated milestone)
 
-## 1. Summary
+## 1. Environment
 
-| Work package | Status |
+| Item | Value |
 |---|---|
-| A1 D1 compatibility matrix | DELIVERED (`M2_D1_COMPATIBILITY_MATRIX.md`) |
-| A2 Versioned D1 migrations | DELIVERED (`migrations/d1/0001_catalog_m1.sql`, `0002_benchmark_fts5.sql`); migration validates on SQLite (30 tables, 15 views, 44 triggers, 77 indexes) |
-| A3 Local D1/Workers emulator tests | NOT RUN (no `wrangler`; no Cloudflare account) |
-| A4 Cloudflare plan/quota check | BLOCKED (no Cloudflare credentials in this environment) |
-| A5 Disposable remote D1 `oumijia-edz-m2-validation-20261212` | BLOCKED (not created) |
-| A6 Remote D1 conformance (R1–R8, FTS5) | BLOCKED / NOT RUN |
-| A7 Worker deployment | NOT DONE (not authorized) |
-| B1 Generator + checkpoint | DELIVERED and exercised at full 3M scale |
-| B2 Local full 3M benchmark | COMPLETED (SQLite prototype; see §4-6) |
-| B3 Remote 3M load | NOT PROVEN (no D1 access; 6.56 GiB exceeds the free-plan storage allowance) |
-| B4 Query benchmark set | COMPLETED locally |
-| B5 Index strategy comparison | COMPLETED locally (§6) |
+| Host | Ubuntu 24.04.5, kernel 6.8.0-151-generic, 4 vCPU, 7.7 GiB RAM, 231 GiB ext4 (LVM) |
+| Runtime container | `oumijia/edz-production-v2:rc27-fixes-20261210`, Python 3.12, SQLite 3.40.1 |
+| D1 local emulator | Wrangler 4.173.1 / Miniflare on Windows (node v22.23.5), **local only** |
+| Remote D1 | BLOCKED: no Cloudflare credentials or account access in this environment |
 
-## 2. Evidence boundary
+## 2. Evidence boundary and layer verdicts
 
-| Evidence class | Meaning |
+| Layer | Verdict |
 |---|---|
-| SQLite prototype | Measured locally with the Python `sqlite3` module inside the EDZ image container |
-| Local D1 emulator | NOT RUN in this environment |
-| Cloudflare D1 (remote) | BLOCKED: no credentials, no account access; nothing was created |
+| SQLite prototype (3M benchmark, schema, triggers, tests) | PASS with documented limits |
+| Wrangler/Miniflare **local D1 emulator** | PASS for the checked statements (not remote D1) |
+| Cloudflare D1 (remote) | BLOCKED / NOT PROVEN: no credentials; disposable database not created |
+| 3M load on remote D1 | NOT PROVEN (also 6.56 GiB exceeds free-plan storage; needs owner quota approval) |
 
-No SQLite result is labelled as a D1 PASS.
+No SQLite or emulator result is labelled as a remote D1 PASS.
 
-## 3. M1 R1–R8 mapping to D1 evidence
+## 3. M1 R1–R8 mapping
 
-| Case | M1 meaning | SQLite evidence | D1 evidence |
-|---|---|---|---|
-| R1 | integer component semantics | PASS (T43) | NOT RUN |
-| R2 | delta retirement coverage | PASS (T48) | NOT RUN |
-| R3 | DRAFT matrix fails closed | PASS (MatrixTests) | NOT RUN (matrix is not stored in D1) |
-| R4 | immutable cohort/snapshot rules | PASS (T35, T47) | NOT RUN |
-| R5 | oversized component parser | PASS (FixtureTests) | NOT RUN (Python-only) |
-| R7 | delta schema cohort FK | PASS (T48) | NOT RUN |
-| R8 | numeric cohort range trigger | PASS (T47) | NOT RUN |
-| FTS5 | availability + representative queries | PASS locally (FTS5 present, benchmarked) | NOT RUN |
+| Case | Meaning | SQLite prototype | Local D1 emulator | Remote D1 |
+|---|---|---|---|---|
+| R1 | integer component semantics | PASS (T43) | PASS: fractional rejected by CHECK; max boundary accepted | NOT RUN |
+| R2 | delta retirement coverage | PASS (T48) | NOT RUN (needs full fixture chain) | NOT RUN |
+| R3 | DRAFT matrix fails closed | PASS (MatrixTests) | NOT RUN (matrix is not stored in D1) | NOT RUN |
+| R4 | immutable cohort/snapshot rules | PASS (T35, T47) | NOT RUN | NOT RUN |
+| R5 | oversized component parser | PASS (FixtureTests) | NOT RUN (Python-only) | NOT RUN |
+| R7 | delta schema cohort FK | PASS (T48) | PASS: FK list contains `catalog_schema_cohorts` | NOT RUN |
+| R8 | numeric cohort range trigger | PASS (T47) | PASS: reversed range rejected, valid range accepted | NOT RUN |
+| FTS5 | availability + representative query | PASS locally | PASS: FTS5 create + MATCH on local D1 emulator | NOT RUN |
 
-## 4. Local 3M benchmark
+## 4. Local 3M benchmark (SQLite prototype)
 
-Profile `tools/catalog_benchmark/profile_m2.json` (seed 20261212). Full profile loaded, no down-scaling.
+Profile `tools/catalog_benchmark/profile_m2.json`, seed 20261212, full profile loaded.
 
 | Metric | Value |
 |---|---|
-| Rows loaded | manufacturers 2,000; products 2,500,000; catalog_artifacts 3,000,000; catalog_publications 3,000,000; blob_objects 3,000,000; artifact_versions 3,000,000; artifact_product_links 4,500,000; catalog_fts 3,000,000 |
-| Database file | **7,041,478,656 bytes (6.56 GiB)**; page_size 4096; page_count 1,719,111; freelist 130 pages; WAL 0 after checkpoint |
-| Load + FTS build wall time | **2,591.3 s (~43.2 min)** with batch 50,000, WAL, `synchronous=OFF` for the bulk load (durability relaxed only during the synthetic load; documented) |
-| Peak RAM | NOT MEASURED for the detached load run (no sampler attached); the load container had no memory limit |
-| CPU | NOT MEASURED separately (wall time only); the benchmark container was bounded to the host's 4 vCPU |
-| Disk before/after | 29 GiB free before; 22 GiB free after (DB plus temporary WAL) |
+| Row counts | manufacturers 2,000; products 2,500,000; artifacts 3,000,000; publications 3,000,000; blobs 3,000,000; versions 3,000,000; links 4,500,000; FTS 3,000,000 |
+| DB file | 7,041,478,656 B (6.56 GiB) at first benchmark; 7,292,731,392 B after the trigram FTS index (benchmark-only); page_size 4096 |
+| WAL | 0 bytes after checkpoint |
+| Load + FTS wall time | 2,591.3 s (~43.2 min), batch 50,000, WAL, `synchronous=OFF` for bulk load only |
+| Peak RAM / CPU | **NOT MEASURED** for the detached load (no sampler attached); wall time only |
+| Durability of the bulk load | Synthetic rebuildable-data mode; **not** a production durability proof |
 
-## 5. Query latency (SQLite prototype, 15 samples each)
+## 5. Query latency (SQLite prototype)
+
+Corrected run (`m2_sqlite_result_correction.json`). **The Phase-1.9 Q2b numbers are invalidated** (the upper bound was not the prefix successor). 15 samples each.
 
 | Query | p50 ms | p95 ms | p99 ms | Plan |
 |---|---:|---:|---:|---|
-| Q1 exact part key | 0.062 | 1.335 | 1.335 | SEARCH products by unique part key index |
-| Q2a prefix `LIKE 'x%'` | 0.113 | 0.224 | 0.224 | **SCAN** catalog_artifacts (case-insensitive LIKE cannot use the index) |
-| Q2b prefix range `>= ? AND < ?` | 0.557 | 1.522 | 1.522 | SEARCH idx_artifacts_filename_key |
-| Q3 FTS5 token search | 0.103 | 5.601 | 5.601 | FTS5 MATCH |
-| Q4 substring `LIKE '%x%'` | **552.464** | 728.531 | 728.531 | **SCAN** catalog_artifacts |
-| Q5 FTS5 no-diacritic alias | 0.070 | 0.075 | 0.075 | FTS5 MATCH |
-| Q6 product → part → artifact | 0.734 | 1.652 | 1.652 | 3 indexed SEARCH joins |
-| Q7 manufacturer filter | 0.406 | 0.930 | 0.930 | SEARCH idx_products_manufacturer_mpn |
-| Q8 pagination (deep OFFSET) | 56.820 | 110.343 | 110.343 | SCAN covering index |
-| Q9 combined filter+join | 104.257 | 427.681 | 427.681 | 4 indexed joins |
-| Concurrency (4 threads × 10 count-scan queries) | 929.245 | 1,149.557 | 1,236.022 | 40 queries, 9.4 s, **4.3 qps** |
+| Q1 exact part key | 0.062 | 1.335 | 1.335 | SEARCH products by unique part-key index |
+| Q2a prefix `LIKE 'x%'` | 0.113 | 0.224 | 0.224 | SCAN (case-insensitive LIKE cannot use the index) |
+| **Q2b prefix range (corrected)** | **0.235** | **1.456** | **1.456** | SEARCH `idx_artifacts_filename_key`; assertions: prefix `mit.cp`, exclusive upper `mit.cq`, non-empty, every key starts with the prefix |
+| Q3 FTS5 token | 0.222 | 0.312 | 0.312 | FTS5 MATCH |
+| Q4 `LIKE '%x%'` full scan | 559.991 | 760.388 | 760.388 | SCAN catalog_artifacts — **not** FTS substring search |
+| Q4b trigram FTS >= 3 chars | 0.065 | 0.125 | 0.125 | FTS5 trigram MATCH |
+| Q4c trigram 1–2 chars | 0.017 | 0.026 | 0.026 | trigram cannot match < 3 chars (documented) |
+| Q5 FTS5 no-diacritic alias | 0.126 | 0.138 | 0.138 | FTS5 MATCH |
+| Q6 product → part → artifact | 0.734 | 1.652 | 1.652 | 3 indexed joins |
+| Q7 manufacturer filter | 0.406 | 0.930 | 0.930 | SEARCH `idx_products_manufacturer_mpn` |
+| Q8 pagination (deep OFFSET) | 56.820 | 110.343 | 110.343 | covering-index SCAN |
+| Q9 combined | 104.257 | 427.681 | 427.681 | 4 indexed joins |
+| **Concurrency (corrected)** | 786.344 | 940.078 | 974.270 | attempted 40 / completed 40 / failed 0, worker_errors [], 7.918 s, 5.1 qps |
 
-## 6. Index/storage observations
+Substring acceleration verdict: **NOT IMPLEMENTED / NOT PROVEN** on the Backend. The measured `LIKE '%x%'` full scan is reported as such; the local trigram FTS result (>= 3 chars) is prototype evidence only, and 1–2 character queries are not supported by trigram.
 
-- Largest objects: `blob_objects` 1.03 GB, `products` 569 MB, `artifact_versions` 425 MB, `catalog_publications` 411 MB, FTS content 409 MB + FTS data 300 MB, `catalog_artifacts` 321 MB.
-- Index overhead is significant: several autoindexes and secondary indexes are each 70–315 MB (e.g. `idx_versions_sha` 251 MB, `idx_products_manufacturer_mpn` 103 MB, `idx_publications_published` 100 MB).
-- Prefix search must use a **range predicate**; the `LIKE 'x%'` form silently full-scans.
-- Substring search is a full scan (~0.55 s p50 at 3M rows) and will not scale on D1; FTS5 is the supported alternative (token and no-diacritic alias searches are sub-6 ms p95 locally).
-- Deep OFFSET pagination costs 57–110 ms; keyset pagination on the opaque artifact id is preferable.
-- Concurrent count-scans saturate at ~4.3 qps on this host/disk with 4 readers.
-- **Storage forecast:** 6.56 GiB for the 3M baseline on SQLite. D1 free-plan storage is far smaller, so the full 3M profile does **not** fit the free allowance; a 10 GB paid D1 database would leave ~3.4 GiB headroom before index growth. Remote 3M is therefore **NOT PROVEN** and requires owner cost/quota approval. D1 may store pages differently, so this is a forecast, not a D1 measurement.
+## 6. Storage and index observations
 
-## 7. Findings and recommendations
+- Largest objects (first benchmark): `blob_objects` 1.03 GB, `products` 569 MB, `artifact_versions` 425 MB, `catalog_publications` 411 MB, FTS content 409 MB + FTS data 300 MB, `catalog_artifacts` 321 MB.
+- Trigram FTS added ~251 MB for 3M filenames.
+- Several secondary/auto indexes are 70–315 MB each.
+- **Forecast:** 6.56 GiB for the 3M baseline (SQLite). It exceeds the free D1 storage allowance; a 10 GB paid database would leave ~3.4 GiB headroom. This is a forecast, not a D1 measurement. D1 may store pages differently.
 
-1. Indexed exact lookups and token FTS searches are viable at 3M rows.
-2. `LIKE` prefix queries must be rewritten as range queries; this is an API/SQL design requirement.
-3. Substring search should be served by FTS5, not `LIKE '%x%'`.
-4. Deep OFFSET pagination should be replaced by keyset pagination.
-5. The 6.56 GiB baseline makes full-3M remote D1 a quota decision for the owner, not a technical default.
-6. Concurrency on local SQLite is disk-bound; D1 throughput must be measured separately (BLOCKED).
+## 7. Integrity
 
-## 8. Reproducibility
+After the benchmark closed:
 
-Commands and scripts are in `tools/catalog_benchmark/README.md`; the checkpoint file allows resuming. The raw result JSON is committed at `tools/catalog_benchmark/results/m2_sqlite_result.json`. The benchmark database remains on the host at `/home/oumijia/m2/data/catalog.db` (7.0 GB, not committed). SHA-256 manifest of changed files is posted in Issue #4.
+```
+PRAGMA integrity_check  -> ok      (1 row, 0 violations)
+PRAGMA foreign_key_check -> 0 rows (0 violations)
+```
+
+Saved as `tools/catalog_benchmark/results/m2_sqlite_integrity.json`.
+
+## 8. Durability (short, bounded)
+
+| Mode | Rows written | Rows after reopen | Uncommitted rows after reopen | Watermark | Verdict |
+|---|---:|---:|---:|---:|---|
+| WAL NORMAL | 2,000 | 2,000 | 0 | 2,000 | PASS |
+| WAL FULL | 2,000 | 2,000 | 0 | 2,000 | PASS |
+
+Scope: clean close/reopen only. **Not** a power-loss or process-kill recovery test. `synchronous=OFF` remains the synthetic bulk-load mode only. Saved as `m2_sqlite_durability.json`.
+
+## 9. Checkpoint / crash-window test
+
+Simulated the exact window "DB batch committed, JSON checkpoint not yet updated" by rolling the FTS checkpoint back one batch and resuming:
+
+| Attempt | Expected FTS rows | Actual | Missing | Duplicate |
+|---|---:|---:|---:|---:|
+| First (window was **not** idempotent) | 3,000,000 | 3,050,000 | 0 | **50,000** |
+| After fix (explicit FTS rowid + `REPLACE`) | 3,000,000 | 3,000,000 | 0 | 0 |
+
+The checkpoint converges to `fts=3000000` on resume. The generator now uses `INSERT OR IGNORE` for rowid tables and `INSERT OR REPLACE` with explicit rowid for the FTS index.
+
+## 10. Local D1 emulator (Wrangler/Miniflare, LOCAL ONLY)
+
+Migrations applied from `migrations/d1/`: `0001_catalog_m1.sql` (122 commands) and `0002_benchmark_fts5.sql` (2 commands). Evidence `tools/catalog_benchmark/d1_local/d1_local_checks_final.json`.
+
+| Check | Result |
+|---|---|
+| R7 `foreign_key_list(catalog_delta_batches)` | PASS: contains `catalog_schema_cohorts` |
+| R1 fractional component | PASS (rejected): `CHECK constraint failed: typeof(major)='integer' AND major BETWEEN 0 AND 2147483647` |
+| R1 boundary 2147483647 | PASS (accepted) |
+| R8 reversed cohort range | PASS (rejected): `cohort range must be numerically increasing [min,max)` |
+| R8 valid cohort range | PASS (accepted) |
+| FTS5 create + MATCH | PASS |
+| Multi-statement batch atomicity | PASS: second statement failed (UNIQUE); first statement was rolled back (row count 0) |
+
+This is local emulator evidence only. No login, no `--remote`, no Cloudflare resource was used.
+
+## 11. Cross-workstream
+
+AGENT-01 Windows audit: `wuwenhou/Tool-Oumijia-EPLAN` branch `agent/phase1-21-windows-version-audit`, report `docs/research/PHASE1_21_WINDOWS_CLIENT_VERSION_AUDIT.md`. Only the shared workload seed (20261212) and counts in `profile_m2.json` are comparable; Windows FTS/provider results are not transferred to Backend. Backend's normalized schema (publications/blobs/versions/provenance) is not storage-model-identical to a denormalized Windows `catalog_search` table, so DB sizes and load times are not direct efficiency comparisons.
+
+## 12. Findings and recommendations
+
+1. Indexed exact lookups and FTS token searches are viable at 3M rows.
+2. Prefix search must use a range predicate with the correct exclusive successor; `LIKE 'x%'` silently scans.
+3. Substring search is a full scan; trigram FTS covers only >= 3 characters. Backend substring acceleration remains NOT PROVEN.
+4. Deep OFFSET pagination should become keyset pagination.
+5. Full 3M on remote D1 is a quota/cost decision for the owner (6.56 GiB forecast).
+6. Local D1 emulator confirms FK/CHECK/trigger/FTS5/batch basics; real D1 semantics remain BLOCKED.
+
+## 13. Reproducibility
+
+Scripts and commands: `tools/catalog_benchmark/README.md`. Raw evidence: `tools/catalog_benchmark/results/*.json` and `d1_local/d1_local_checks_final.json`. The 7.3 GB benchmark database stays on the host at `/home/oumijia/m2/data/catalog.db` (not committed). SHA-256 manifest of changed files is posted in Issue #4.

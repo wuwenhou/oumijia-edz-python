@@ -39,6 +39,17 @@ def plan(db, sql, args=()):
     return [row[3] for row in db.execute("EXPLAIN QUERY PLAN " + sql, args)]
 
 
+def prefix_successor(prefix):
+    """Exclusive upper bound: increment the last code point that can grow."""
+    chars = list(prefix)
+    for i in range(len(chars) - 1, -1, -1):
+        cp = ord(chars[i])
+        if cp < 0x10FFFF:
+            chars[i] = chr(cp + 1)
+            return "".join(chars[:i + 1])
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", required=True)
@@ -47,6 +58,7 @@ def main():
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--thread-queries", type=int, default=15)
     ap.add_argument("--seed", type=int, default=20261212)
+    ap.add_argument("--queries", default=None, help="comma-separated query names to run")
     args = ap.parse_args()
 
     db = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True, timeout=30)
@@ -101,9 +113,9 @@ def main():
                               lambda: (any_product(),)),
         "Q2a_prefix_like": ("SELECT catalog_artifact_id FROM catalog_artifacts WHERE filename_key_v1 LIKE ? || '%' LIMIT 30",
                             lambda: (any_artifact()[:3],)),
-        "Q2b_prefix_range": ("SELECT catalog_artifact_id FROM catalog_artifacts WHERE filename_key_v1>=? AND filename_key_v1<? || '~' LIMIT 30",
-                             lambda: (lambda p: (p, p[:3]))(any_artifact())),
-        "Q4_substring_scan": ("SELECT catalog_artifact_id FROM catalog_artifacts WHERE filename_key_v1 LIKE '%' || ? || '%' LIMIT 30",
+        "Q2b_prefix_range": ("SELECT catalog_artifact_id, filename_key_v1 FROM catalog_artifacts WHERE filename_key_v1>=? AND filename_key_v1<? LIMIT 30",
+                             lambda: (lambda p: (p, prefix_successor(p)))(any_artifact()[:6])),
+        "Q4_substring_like_full_scan": ("SELECT catalog_artifact_id FROM catalog_artifacts WHERE filename_key_v1 LIKE '%' || ? || '%' LIMIT 30",
                               lambda: (rng.choice(words),)),
         "Q6_product_part_lookup": ("""SELECT a.catalog_artifact_id FROM products p
             JOIN artifact_product_links l ON l.product_id=p.product_id AND l.relation_type='PRIMARY'
@@ -125,13 +137,21 @@ def main():
                                    lambda: (rng.choice(words),))
         queries["Q5_fts_ascii_alias"] = ("SELECT rowid FROM catalog_fts WHERE catalog_fts MATCH ? LIMIT 30",
                                         lambda: ("may",))
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='fts_tri'").fetchone():
+        queries["Q4b_trigram_ge3"] = ("SELECT rowid FROM fts_tri WHERE fts_tri MATCH ? LIMIT 30",
+                                      lambda: (rng.choice(["motor", "khởi", "động", "cảm"]),))
+        queries["Q4c_trigram_short_1_2_chars"] = ("SELECT rowid FROM fts_tri WHERE fts_tri MATCH ? LIMIT 30",
+                                                  lambda: (rng.choice(["k", "kh"]),))
 
     results = {}
+    selected = set(args.queries.split(",")) if args.queries else None
     for name, (sql, params) in queries.items():
+        if selected is not None and name not in selected:
+            continue
         for _ in range(3):
             timed(db, sql, params())
         samples = [timed(db, sql, params()) for _ in range(args.samples)]
-        results[name] = {
+        entry = {
             "p50_ms": round(percentile(samples, 50), 3),
             "p95_ms": round(percentile(samples, 95), 3),
             "p99_ms": round(percentile(samples, 99), 3),
@@ -139,25 +159,54 @@ def main():
             "max_ms": round(max(samples), 3),
             "query_plan": plan(db, sql, params())[:6],
         }
+        if name == "Q2b_prefix_range":
+            test_args = params()
+            prefix = test_args[0]
+            rows = db.execute(sql, test_args).fetchall()
+            self_ok = bool(rows) and all(row[1].startswith(prefix) for row in rows)
+            if not self_ok:
+                raise AssertionError(f"prefix query failed for {prefix!r}: rows={len(rows)}")
+            entry["assertions"] = {"prefix": prefix, "upper_exclusive": test_args[1],
+                                   "non_empty": True, "all_keys_start_with_prefix": True}
+        if name == "Q4_substring_like_full_scan":
+            entry["note"] = ("Leading-wildcard LIKE full scan. This is NOT FTS substring search; "
+                             "Backend substring acceleration is NOT IMPLEMENTED / NOT PROVEN."
+                             if "Q4b_trigram" not in queries else "Full-scan baseline for comparison.")
+        results[name] = entry
     result["queries"] = results
 
-    # Bounded concurrent readers on separate connections.
+    # Bounded concurrent readers on separate connections. Parameters are
+    # precomputed on the main connection (sqlite3 connections are not
+    # shareable across threads).
+    prefixes = [any_artifact()[:2] for _ in range(args.threads * args.thread_queries)]
+    index = {"next": 0}
     counter = {"done": 0, "latencies": []}
     lock = threading.Lock()
 
     def worker():
-        conn = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True, timeout=30)
-        conn.execute("PRAGMA query_only=ON")
+        conn = None
         local = []
-        for _ in range(args.thread_queries):
-            lat = timed(conn, "SELECT count(*) FROM catalog_artifacts WHERE filename_key_v1 LIKE ? || '%'",
-                        (any_artifact()[:2],))
-            local.append(lat)
-        conn.close()
-        with lock:
-            counter["done"] += len(local)
-            counter["latencies"].extend(local)
+        try:
+            conn = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True, timeout=30)
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA busy_timeout=30000")
+            for _ in range(args.thread_queries):
+                with lock:
+                    prefix = prefixes[index["next"]]
+                    index["next"] += 1
+                local.append(timed(conn, "SELECT count(*) FROM catalog_artifacts WHERE filename_key_v1 LIKE ? || '%'",
+                                   (prefix,)))
+        except Exception as exc:  # collected, never hidden
+            with lock:
+                errors.append(f"{type(exc).__name__}: {exc}")
+        finally:
+            if conn is not None:
+                conn.close()
+            with lock:
+                counter["done"] += len(local)
+                counter["latencies"].extend(local)
 
+    errors = []
     started = time.perf_counter()
     threads = [threading.Thread(target=worker) for _ in range(args.threads)]
     for t in threads:
@@ -165,16 +214,22 @@ def main():
     for t in threads:
         t.join()
     elapsed = time.perf_counter() - started
+    attempted = args.threads * args.thread_queries
+    completed = counter["done"]
     result["concurrency"] = {
         "threads": args.threads,
         "queries_per_thread": args.thread_queries,
-        "total_queries": counter["done"],
+        "attempted": attempted,
+        "completed": completed,
+        "failed": attempted - completed,
+        "worker_errors": errors[:10],
         "wall_seconds": round(elapsed, 3),
-        "qps": round(counter["done"] / elapsed, 1) if elapsed else None,
-        "p50_ms": round(percentile(counter["latencies"], 50), 3),
-        "p95_ms": round(percentile(counter["latencies"], 95), 3),
-        "p99_ms": round(percentile(counter["latencies"], 99), 3),
+        "qps": round(completed / elapsed, 1) if elapsed else None,
+        "p50_ms": round(percentile(counter["latencies"], 50), 3) if counter["latencies"] else None,
+        "p95_ms": round(percentile(counter["latencies"], 95), 3) if counter["latencies"] else None,
+        "p99_ms": round(percentile(counter["latencies"], 99), 3) if counter["latencies"] else None,
     }
+    assert completed + result["concurrency"]["failed"] == attempted
     db.close()
     Path(args.out).write_text(json.dumps(result, indent=1, ensure_ascii=False), encoding="utf-8")
     print(json.dumps(result, indent=1, ensure_ascii=False))

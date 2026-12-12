@@ -1,0 +1,46 @@
+{
+    "evidence":  "Wrangler/Miniflare local D1 emulator only (NOT remote Cloudflare D1)",
+    "wrangler_version":  "4.173.1",
+    "database":  "oumijia-edz-m2-validation-20261212 (local, placeholder id)",
+    "migrations_applied":  [
+                               "0001_catalog_m1.sql (122 commands)",
+                               "0002_benchmark_fts5.sql (2 commands)"
+                           ],
+    "checks":  [
+                   {
+                       "detail":  "foreign_key_list(catalog_delta_batches) contains catalog_schema_cohorts",
+                       "verdict":  "PASS",
+                       "id":  "R7_fk_list"
+                   },
+                   {
+                       "detail":  "CHECK constraint failed: typeof(major)=\u0027integer\u0027 AND major BETWEEN 0 AND 2147483647",
+                       "verdict":  "PASS (rejected)",
+                       "id":  "R1_fractional_component"
+                   },
+                   {
+                       "detail":  "2147483647.0.0.0 inserted",
+                       "verdict":  "PASS (accepted)",
+                       "id":  "R1_boundary_max"
+                   },
+                   {
+                       "detail":  "cohort range must be numerically increasing [min,max)",
+                       "verdict":  "PASS (rejected)",
+                       "id":  "R8_reversed_cohort_range"
+                   },
+                   {
+                       "detail":  "0.8.0.8..2.0.0.0 inserted",
+                       "verdict":  "PASS (accepted)",
+                       "id":  "R8_valid_cohort_range"
+                   },
+                   {
+                       "detail":  "CREATE VIRTUAL TABLE fts5 + MATCH query succeeded",
+                       "verdict":  "PASS",
+                       "id":  "FTS5_create_and_match"
+                   },
+                   {
+                       "detail":  "two-statement command: second INSERT failed on UNIQUE, first was rolled back (row count 0)",
+                       "verdict":  "PASS (atomic)",
+                       "id":  "batch_atomicity"
+                   }
+               ]
+}

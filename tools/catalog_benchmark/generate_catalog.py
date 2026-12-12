@@ -110,7 +110,7 @@ def gen_products(db, profile, checkpoint, batch_size):
                          f"{series}{number}", part.lower(), None, f"{BRANDS[i % len(BRANDS)][1]} {description}",
                          description, ean, "MATCHED", "2026-12-12T00:00:00Z", "2026-12-12T00:00:00Z"))
         with db:
-            db.executemany("""INSERT INTO products(product_id,eplan_part_key,manufacturer_id,
+            db.executemany("""INSERT OR IGNORE INTO products(product_id,eplan_part_key,manufacturer_id,
                 manufacturer_part_number,mpn_normalized,product_group_id,canonical_name,description,ean,
                 identity_status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""", rows)
         checkpoint["phases"]["products"] = end
@@ -163,14 +163,14 @@ def gen_artifacts(db, profile, checkpoint, batch_size, limit=None):
             versions.append((f"v{i:08d}", f"a{i:08d}", f"b{i:08d}", sha, size, "ACTIVE",
                              "2026-12-12T00:00:00Z"))
         with db:
-            db.executemany("INSERT INTO catalog_artifacts VALUES(?,?,?,?,?,?,?)", artifacts)
-            db.executemany("""INSERT INTO catalog_publications(publication_id,catalog_artifact_id,
+            db.executemany("INSERT OR IGNORE INTO catalog_artifacts VALUES(?,?,?,?,?,?,?)", artifacts)
+            db.executemany("""INSERT OR IGNORE INTO catalog_publications(publication_id,catalog_artifact_id,
                 destination_id,destination_message_id,publication_state,published_at,
                 published_at_source,published_at_approved_by,published_at_approved_at,
                 created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""", publications)
-            db.executemany("""INSERT INTO blob_objects(blob_id,sha256,size_bytes,object_key,object_state,
+            db.executemany("""INSERT OR IGNORE INTO blob_objects(blob_id,sha256,size_bytes,object_key,object_state,
                 verified_sha256,verified_size_bytes,verified_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)""", blobs)
-            db.executemany("""INSERT INTO artifact_versions(version_id,catalog_artifact_id,blob_id,
+            db.executemany("""INSERT OR IGNORE INTO artifact_versions(version_id,catalog_artifact_id,blob_id,
                 sha256,size_bytes,version_state,created_at) VALUES(?,?,?,?,?,?,?)""", versions)
         checkpoint["phases"]["artifacts"] = end
         save_checkpoint(checkpoint["_path"], checkpoint)
@@ -212,9 +212,11 @@ def populate_fts(db, profile, checkpoint, batch_size):
             LEFT JOIN products p ON p.product_id=l.product_id
             WHERE a.catalog_artifact_id BETWEEN ? AND ?
             ORDER BY a.catalog_artifact_id""", (f"a{start:08d}", f"a{end-1:08d}")).fetchall()
+        payload = [(start + offset + 1, f, t, k, ascii_alias(f + " " + t))
+                   for offset, (f, t, k) in enumerate(rows)]
         with db:
-            db.executemany("INSERT INTO catalog_fts(filename,title,part_key,search_alias) VALUES(?,?,?,?)",
-                           [(f, t, k, ascii_alias(f + " " + t)) for f, t, k in rows])
+            # Explicit rowid (artifact index + 1) + REPLACE makes a resumed batch idempotent.
+            db.executemany("INSERT OR REPLACE INTO catalog_fts(rowid, filename, title, part_key, search_alias) VALUES(?,?,?,?,?)", payload)
         checkpoint["phases"]["fts"] = end
         save_checkpoint(checkpoint["_path"], checkpoint)
     return artifacts

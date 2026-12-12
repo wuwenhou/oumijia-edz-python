@@ -1,0 +1,206 @@
+{
+ "db": "data/catalog.db",
+ "evidence": "SQLite prototype only (NOT Cloudflare D1)",
+ "storage": {
+  "file_bytes": 7292731392,
+  "page_size": 4096,
+  "page_count": 1780452,
+  "logical_bytes": 7292731392,
+  "freelist_pages": 812,
+  "wal_bytes": 0
+ },
+ "tables": {
+  "manufacturers": 2000,
+  "products": 2500000,
+  "catalog_artifacts": 3000000,
+  "catalog_publications": 3000000,
+  "blob_objects": 3000000,
+  "artifact_versions": 3000000,
+  "artifact_product_links": 4500000,
+  "catalog_fts": 3000000
+ },
+ "index_and_table_bytes": [
+  {
+   "name": "blob_objects",
+   "bytes": 1026670592
+  },
+  {
+   "name": "products",
+   "bytes": 569143296
+  },
+  {
+   "name": "artifact_versions",
+   "bytes": 424710144
+  },
+  {
+   "name": "catalog_publications",
+   "bytes": 410599424
+  },
+  {
+   "name": "catalog_fts_content",
+   "bytes": 409448448
+  },
+  {
+   "name": "catalog_artifacts",
+   "bytes": 320884736
+  },
+  {
+   "name": "sqlite_autoindex_blob_objects_3",
+   "bytes": 314175488
+  },
+  {
+   "name": "catalog_fts_data",
+   "bytes": 304951296
+  },
+  {
+   "name": "sqlite_autoindex_blob_objects_4",
+   "bytes": 299950080
+  },
+  {
+   "name": "sqlite_autoindex_artifact_versions_4",
+   "bytes": 299950080
+  },
+  {
+   "name": "sqlite_autoindex_artifact_versions_3",
+   "bytes": 292667392
+  },
+  {
+   "name": "sqlite_autoindex_blob_objects_2",
+   "bytes": 250740736
+  },
+  {
+   "name": "idx_versions_sha",
+   "bytes": 250740736
+  },
+  {
+   "name": "sqlite_autoindex_artifact_product_links_1",
+   "bytes": 186036224
+  },
+  {
+   "name": "artifact_product_links",
+   "bytes": 165924864
+  },
+  {
+   "name": "fts_tri_data",
+   "bytes": 134459392
+  },
+  {
+   "name": "idx_products_manufacturer_mpn",
+   "bytes": 102641664
+  },
+  {
+   "name": "idx_publications_published",
+   "bytes": 99975168
+  },
+  {
+   "name": "sqlite_autoindex_artifact_versions_2",
+   "bytes": 96071680
+  },
+  {
+   "name": "idx_artifact_product_links_product",
+   "bytes": 88825856
+  },
+  {
+   "name": "idx_artifacts_filename_key",
+   "bytes": 85118976
+  },
+  {
+   "name": "sqlite_autoindex_products_2",
+   "bytes": 82673664
+  },
+  {
+   "name": "idx_products_mpn",
+   "bytes": 82673664
+  },
+  {
+   "name": "fts_tri_content",
+   "bytes": 77717504
+  },
+  {
+   "name": "sqlite_autoindex_catalog_publications_1",
+   "bytes": 68685824
+  }
+ ],
+ "queries": {
+  "Q2b_prefix_range": {
+   "p50_ms": 0.235,
+   "p95_ms": 1.456,
+   "p99_ms": 1.456,
+   "min_ms": 0.183,
+   "max_ms": 1.456,
+   "query_plan": [
+    "SEARCH catalog_artifacts USING INDEX idx_artifacts_filename_key (filename_key_v1>? AND filename_key_v1<?)"
+   ],
+   "assertions": {
+    "prefix": "mit.cp",
+    "upper_exclusive": "mit.cq",
+    "non_empty": true,
+    "all_keys_start_with_prefix": true
+   }
+  },
+  "Q4_substring_like_full_scan": {
+   "p50_ms": 559.991,
+   "p95_ms": 760.388,
+   "p99_ms": 760.388,
+   "min_ms": 0.208,
+   "max_ms": 760.388,
+   "query_plan": [
+    "SCAN catalog_artifacts"
+   ],
+   "note": "Leading-wildcard LIKE full scan. This is NOT FTS substring search; Backend substring acceleration is NOT IMPLEMENTED / NOT PROVEN."
+  },
+  "Q3_fts_token": {
+   "p50_ms": 0.222,
+   "p95_ms": 0.312,
+   "p99_ms": 0.312,
+   "min_ms": 0.147,
+   "max_ms": 0.312,
+   "query_plan": [
+    "SCAN catalog_fts VIRTUAL TABLE INDEX 0:M4"
+   ]
+  },
+  "Q5_fts_ascii_alias": {
+   "p50_ms": 0.126,
+   "p95_ms": 0.138,
+   "p99_ms": 0.138,
+   "min_ms": 0.122,
+   "max_ms": 0.138,
+   "query_plan": [
+    "SCAN catalog_fts VIRTUAL TABLE INDEX 0:M4"
+   ]
+  },
+  "Q4b_trigram_ge3": {
+   "p50_ms": 0.065,
+   "p95_ms": 0.125,
+   "p99_ms": 0.125,
+   "min_ms": 0.059,
+   "max_ms": 0.125,
+   "query_plan": [
+    "SCAN fts_tri VIRTUAL TABLE INDEX 0:M1"
+   ]
+  },
+  "Q4c_trigram_short_1_2_chars": {
+   "p50_ms": 0.017,
+   "p95_ms": 0.026,
+   "p99_ms": 0.026,
+   "min_ms": 0.017,
+   "max_ms": 0.026,
+   "query_plan": [
+    "SCAN fts_tri VIRTUAL TABLE INDEX 0:M1"
+   ]
+  }
+ },
+ "concurrency": {
+  "threads": 4,
+  "queries_per_thread": 10,
+  "attempted": 40,
+  "completed": 40,
+  "failed": 0,
+  "worker_errors": [],
+  "wall_seconds": 7.918,
+  "qps": 5.1,
+  "p50_ms": 786.344,
+  "p95_ms": 940.078,
+  "p99_ms": 974.27
+ }
+}
