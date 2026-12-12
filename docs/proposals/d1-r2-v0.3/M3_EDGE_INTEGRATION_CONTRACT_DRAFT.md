@@ -192,3 +192,55 @@ This barrier intentionally pauses catalogue writes during snapshot creation. It 
 ## 11. Service-HMAC compatibility note
 
 The current AGENT-02 implementation uses BaseHTTPRequestHandler self.path, which includes the query string, in the signed canonical input. Cloudflare must sign and verify the same path+query bytes. The service request protocol currently has no key-id header; during rotation the License Server can accept the active and previous shared secrets for a bounded overlap. This is distinct from the session-token format, whose payload includes kid.
+
+
+## 11. External snapshot builder API — proposal for AGENT-02/AGENT-01 review
+
+**Status: proposed only; no route is enabled and no endpoint path is frozen.** The Ubuntu builder is an untrusted, restartable worker. It receives bounded customer-safe pages from the Worker and never receives D1 credentials, R2 bucket credentials, raw source-chat identifiers, raw object keys, or License Server secrets.
+
+### 11.1 Build lease lifecycle
+
+Proposed private HMAC-authenticated operations:
+
+- `POST /internal/v1/snapshots/builds/acquire`: request `build_id`, `lease_owner`, `lease_ttl_seconds`. Worker returns the lease's `build_id`, `fence_token`, `expires_at`, and an **opaque** `snapshot_watermark`. Raw `snapshot_watermark_seq` is internal to Worker/D1 and MUST NOT cross the API.
+- `POST /internal/v1/snapshots/builds/{build_id}/renew`: requires exact `fence_token`; returns new expiry. A lost/expired/superseded lease returns 409 `SNAPSHOT_BUILD_LEASE_LOST`.
+- `POST /internal/v1/snapshots/builds/{build_id}/release`: exact build id + owner + fence; idempotent only for the same completed lease. A stale builder cannot release a successor's lease.
+
+Proposed TTL is 600 seconds, renewable within the existing 60–3600 second lock bounds. Builder renews well before expiry and aborts immediately on any renewal failure. No automatic retry may continue export after lease loss.
+
+### 11.2 Bounded export pages
+
+Proposed private read operation:
+
+- `GET /internal/v1/snapshots/builds/{build_id}/pages/catalog?limit=500&cursor=<opaque>`
+- `limit` defaults to 500 and is bounded to 1..500. No OFFSET and no unbounded response.
+- First page is tied to the lease's captured watermark. Subsequent cursors are authenticated, opaque, bound to build id + fence + watermark + schema version, and cannot be reused by another build.
+- Worker asserts the live fence before every page read. A stale lease returns 409 `SNAPSHOT_BUILD_LEASE_LOST`; a cursor/build mismatch returns 400; an expired snapshot cursor returns 410 `SNAPSHOT_CURSOR_EXPIRED`.
+- Rows are selected only from the agreed customer-visible projection (derived from canonical visibility views); never export private Telegram/source IDs, internal source paths, R2 object keys, license references, device IDs, signing material, or internal operator notes.
+- Response includes `schema_version`, `snapshot_watermark` (opaque), `items`, and `next_cursor`. It MUST NOT include the raw D1 event sequence or a customer-visible internal row identifier that can be used to infer private ingestion order.
+
+The precise projection, stable ordering key, and customer SQLite table/index schema must be approved jointly with AGENT-01 before implementation. Do not export the full M1 operational schema to clients.
+
+### 11.3 Builder and publication
+
+1. Builder acquires the lease and records the opaque watermark.
+2. Builder pages all approved projection rows to a local staging SQLite database in deterministic key order. It writes bounded batches and never accumulates the full catalogue in RAM.
+3. Builder runs SQLite `PRAGMA integrity_check`, foreign-key checks where applicable, row-count reconciliation, schema-version validation and deterministic index creation.
+4. Builder emits immutable shards with a manifest containing shard number, SHA-256, byte size, row count, schema version, generation time, minimum client version and opaque watermark. Manifest hashing uses canonical UTF-8 JSON rules from section 10.
+5. Builder obtains one-object, short-lived R2 PUT authorization from Worker for each deterministic snapshot shard key. It uploads directly to R2 and does not receive bucket credentials.
+6. Worker independently verifies provider SHA-256 and byte size for every shard; only then can the existing registry transition the snapshot to READY under the same live fence.
+7. Builder releases the lease after finalization. If the lease is lost at any point, it stops, marks local output abandoned and MUST NOT publish READY.
+
+The Windows M3 report confirms `deflate` codec verification and reports `zstd` as `ZSTD_CODEC_NOT_VERIFIED`; therefore this draft selects **ZIP/deflate as the only candidate codec** for the first snapshot integration. Zstd stays disabled unless a supported EPLAN runtime is separately proven. Windows integration is still NOT READY: add-in lifecycle, atomic swap under an open EPLAN process, MSI upgrade/rollback and full end-to-end remain untested.
+
+### 11.4 Ingestion behavior during the write barrier
+
+While a snapshot build lease is live, catalog-mutating ingestion requests return HTTP 503 with code `SNAPSHOT_BUILD_IN_PROGRESS` and a bounded `Retry-After`. AGENT-02 MUST retain all affected outbox events as pending, not mark them SENT, not advance its contiguous SENT checkpoint, and retry the exact same `event_id` and canonical payload after the lock clears. The Worker must preserve idempotent event acceptance.
+
+### 11.5 Decisions required before implementation
+
+- **AGENT-02:** confirm its outbox's contiguous checkpoint remains unchanged on 503; confirm it can host a restartable Ubuntu snapshot builder using only these Worker APIs; confirm the lease-loss abort behavior; provide the exact event ingestion retry semantics.
+- **AGENT-01:** approve the exact exported SQLite projection/schema, stable sort key, manifest canonicalization and ZIP/deflate container/codec details; state the exact filename_key_v1 sentinel decision and provide shared Unicode/path vectors.
+- **Owner:** approve the minimum supported client version and any customer-visible validation fields. Commercial quota/device rebinding remains a separate owner decision.
+
+No remote Cloudflare resource, R2 object, Worker deployment, live Telegram data or production service is part of this proposal.
