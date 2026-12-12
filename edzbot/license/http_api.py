@@ -1,0 +1,163 @@
+"""Minimal stdlib HTTP API for the License Server prototype.
+
+Server-to-server only (Cloudflare Worker -> License Server). Every request is
+signed with HMAC-SHA256:
+
+    X-OUMIJIA-Timestamp: unix seconds
+    X-OUMIJIA-Nonce:     8..64 chars, single use
+    X-OUMIJIA-Signature: hex HMAC-SHA256(secret,
+        METHOD + "\\n" + path + "\\n" + timestamp + "\\n" + nonce + "\\n" + sha256_hex(body))
+
+Timestamps outside +/- 300 s and replayed nonces are rejected. No raw License
+Key, device id or secret is ever logged or echoed.
+
+Routes
+    POST /internal/v1/licenses/activate
+    POST /internal/v1/reservations
+    POST /internal/v1/reservations/{reservation_id}/commit
+    POST /internal/v1/reservations/{reservation_id}/release
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import re
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from .service import LicenseError
+
+MAX_BODY = 64 * 1024
+CLOCK_SKEW_SECONDS = 300
+NONCE_RETENTION_SECONDS = 600
+
+STATUS = {
+    "INVALID_LICENSE_KEY": 401, "UNKNOWN_LICENSE": 401,
+    "UNAUTHORIZED": 401, "UNAUTHORIZED_UNKNOWN_KID": 401, "UNAUTHORIZED_AUDIENCE": 401,
+    "UNAUTHORIZED_EXPIRED": 401, "UNAUTHORIZED_REVOKED": 401,
+    "UNAUTHORIZED_STALE": 401, "UNAUTHORIZED_REPLAY": 401,
+    "LICENSE_REVOKED": 403, "LICENSE_EXPIRED": 403, "DEVICE_MISMATCH": 403,
+    "INVALID_DEVICE_ID": 400, "INVALID_CLIENT_VERSION": 400, "INVALID_VERSION_ID": 400,
+    "INVALID_SHA256": 400, "INVALID_SIZE": 400, "INVALID_IDEMPOTENCY_KEY": 400,
+    "INVALID_REASON": 400, "UNKNOWN_PLAN": 409,
+    "UNKNOWN_RESERVATION": 404,
+    "IDEMPOTENCY_CONFLICT": 409, "COMMIT_CONFLICT": 409, "CANNOT_RELEASE_COMMITTED": 409,
+    "RESERVATION_NOT_ACTIVE": 409, "RESERVATION_EXPIRED": 409,
+    "HASH_MISMATCH": 422,
+    "QUOTA_EXHAUSTED": 429,
+}
+
+
+def canonical_signature_input(method, path, timestamp, nonce, body: bytes) -> bytes:
+    return "\n".join((method.upper(), path, str(timestamp), nonce, hashlib.sha256(body).hexdigest())).encode()
+
+
+class RequestSigner:
+    """Mock Worker-side signer used by tests (never stores the secret in output)."""
+
+    def __init__(self, secret: bytes, clock=time.time):
+        self.secret = secret
+        self.clock = clock
+
+    def headers(self, method, path, body: bytes):
+        timestamp = int(self.clock())
+        nonce = hashlib.sha256(f"{timestamp}:{time.monotonic_ns()}".encode()).hexdigest()[:24]
+        signature = hmac.new(self.secret, canonical_signature_input(method, path, timestamp, nonce, body),
+                             hashlib.sha256).hexdigest()
+        return {"X-OUMIJIA-Timestamp": str(timestamp), "X-OUMIJIA-Nonce": nonce,
+                "X-OUMIJIA-Signature": signature, "Content-Type": "application/json"}
+
+
+class _Handler(BaseHTTPRequestHandler):
+    server_version = "oumijia-license-prototype"
+    service = None
+    secret = None
+    clock = time.time
+
+    def log_message(self, fmt, *args):  # never log headers/bodies
+        pass
+
+    def _send(self, status, payload):
+        body = json.dumps(payload, sort_keys=True).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _verify(self, body):
+        timestamp = self.headers.get("X-OUMIJIA-Timestamp", "")
+        nonce = self.headers.get("X-OUMIJIA-Nonce", "")
+        signature = self.headers.get("X-OUMIJIA-Signature", "")
+        if not timestamp.isdigit() or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", nonce or "") or not re.fullmatch(r"[0-9a-f]{64}", signature or ""):
+            raise LicenseError("UNAUTHORIZED")
+        if abs(self.clock() - int(timestamp)) > CLOCK_SKEW_SECONDS:
+            raise LicenseError("UNAUTHORIZED_STALE")
+        expected = hmac.new(self.secret, canonical_signature_input(self.command, self.path, timestamp, nonce, body),
+                            hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, signature):
+            raise LicenseError("UNAUTHORIZED")
+        now = int(self.clock())
+        with self.service.tx():
+            self.service.db.execute("DELETE FROM request_nonces WHERE seen_at<?", (str(now - NONCE_RETENTION_SECONDS),))
+            try:
+                self.service.db.execute("INSERT INTO request_nonces VALUES(?,?)", (nonce, str(now)))
+            except Exception:
+                raise LicenseError("UNAUTHORIZED_REPLAY") from None
+
+    def do_POST(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > MAX_BODY:
+                raise LicenseError("INVALID_REQUEST_SIZE")
+            body = self.rfile.read(length)
+            self._verify(body)
+            try:
+                payload = json.loads(body)
+            except ValueError:
+                raise LicenseError("INVALID_JSON") from None
+            if not isinstance(payload, dict):
+                raise LicenseError("INVALID_JSON")
+            status, response = self._dispatch(payload)
+            self._send(status, response)
+        except LicenseError as exc:
+            self._send(STATUS.get(exc.code, 400), {"error": {"code": exc.code, "detail": exc.detail}})
+        except Exception as exc:  # never leak internals
+            self._send(500, {"error": {"code": "INTERNAL"}})
+
+    def _dispatch(self, payload):
+        path = self.path
+        service = self.service
+        if path == "/internal/v1/licenses/activate":
+            result = service.activate(payload.get("license_key"), payload.get("device_id"), payload.get("client_version"))
+            return 200, result
+        if path == "/internal/v1/reservations":
+            claims = service.verify_session(payload.get("session_token"))
+            row = service.reserve(claims, payload.get("version_id"), payload.get("idempotency_key"),
+                                  payload.get("expected_sha256"), payload.get("expected_size_bytes"))
+            return 200, _reservation_dto(row)
+        match = re.fullmatch(r"/internal/v1/reservations/([A-Za-z0-9_]+)/(commit|release)", path)
+        if match:
+            claims = service.verify_session(payload.get("session_token"))
+            if match.group(2) == "commit":
+                row = service.commit(match.group(1), claims["dev"], payload.get("sha256"), payload.get("size_bytes"))
+                return 200, _reservation_dto(row)
+            row = service.release(match.group(1), claims["dev"], payload.get("reason"))
+            return 200, _reservation_dto(row)
+        raise LicenseError("NOT_FOUND")
+
+
+def _reservation_dto(row):
+    row = dict(row)
+    return {k: row[k] for k in ("reservation_id", "state", "expires_at", "expected_sha256",
+                               "expected_size_bytes", "created_at", "committed_at")}
+
+
+def start_server(service, secret: bytes, *, host="127.0.0.1", port=0, clock=time.time):
+    handler = type("BoundHandler", (_Handler,), {"service": service, "secret": secret, "clock": staticmethod(clock)})
+    httpd = ThreadingHTTPServer((host, port), handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    return httpd, httpd.server_address[1]
