@@ -1,5 +1,5 @@
 import { AwsClient } from "aws4fetch";
-import { assertCanonicalBlobObjectKey, blobObjectKey } from "./object-key";
+import { assertCanonicalBlobObjectKey, blobObjectKey, normalizeSha256 } from "./object-key";
 
 export type R2SignedMethod = "GET" | "PUT";
 
@@ -131,12 +131,16 @@ export async function createBlobPresignedUrl(
  * the expected size and a provider-validated SHA-256. ETag/customMetadata alone
  * are deliberately not accepted as proof of content integrity.
  */
-export async function verifyStoredBlob(
+export async function verifyStoredObject(
   bucket: R2BucketReader,
+  key: string,
   sha256: string,
   expectedSize: number,
 ): Promise<{ key: string; size: number; sha256: string }> {
-  const key = blobObjectKey(sha256);
+  normalizeSha256(sha256);
+  if (!key || key.length > 1024 || key.startsWith("/") || key.includes("..") || /[\\r\\n\\0]/.test(key)) {
+    throw new R2IntegrityError("INVALID_OBJECT_KEY", "The internal R2 object key is invalid.");
+  }
   const object = await bucket.head(key);
   if (!object) throw new R2IntegrityError("OBJECT_MISSING", "The expected R2 object does not exist.");
   if (!Number.isSafeInteger(expectedSize) || expectedSize <= 0 || object.size !== expectedSize) {
@@ -152,6 +156,20 @@ export async function verifyStoredBlob(
   if (actualSha !== sha256) {
     throw new R2IntegrityError("SHA256_MISMATCH", "The stored object SHA-256 does not match the catalogue.");
   }
-  assertCanonicalBlobObjectKey(key, actualSha);
   return { key, size: object.size, sha256: actualSha };
+}
+
+/**
+ * EDZ blobs use the canonical content-addressed namespace. Verification is
+ * shared with snapshot/delta objects but additionally checks their key format.
+ */
+export async function verifyStoredBlob(
+  bucket: R2BucketReader,
+  sha256: string,
+  expectedSize: number,
+): Promise<{ key: string; size: number; sha256: string }> {
+  const key = blobObjectKey(sha256);
+  const verified = await verifyStoredObject(bucket, key, sha256, expectedSize);
+  assertCanonicalBlobObjectKey(key, verified.sha256);
+  return verified;
 }

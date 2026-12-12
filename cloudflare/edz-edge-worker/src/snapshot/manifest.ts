@@ -47,6 +47,12 @@ function assertInteger(value: number, field: string, minimum = 0): void {
 }
 
 function canonicalDraft(draft: SnapshotManifestDraft): SnapshotManifestDraft {
+  if (!draft || typeof draft !== "object" || !Array.isArray(draft.shards)) {
+    throw new SnapshotManifestError("INVALID_MANIFEST", "shards must be an array.");
+  }
+  if (draft.shards.some((shard) => !shard || typeof shard !== "object" || Array.isArray(shard))) {
+    throw new SnapshotManifestError("INVALID_MANIFEST", "Each shard descriptor must be an object.");
+  }
   return {
     catalog_schema_version: draft.catalog_schema_version,
     snapshot_id: draft.snapshot_id,

@@ -25,14 +25,19 @@ export function assertCanonicalBlobObjectKey(key: string, sha256: string): void 
   }
 }
 
-export function snapshotShardObjectKey(snapshotId: string, shardNumber: number): string {
+export function snapshotShardObjectKey(
+  snapshotId: string,
+  shardNumber: number,
+  compression: "zstd" | "zip" | "none" = "zstd",
+): string {
   if (!/^[A-Za-z0-9_-]{8,80}$/.test(snapshotId)) {
     throw new InvalidObjectKeyError("Invalid snapshot identifier.");
   }
   if (!Number.isInteger(shardNumber) || shardNumber < 0 || shardNumber > 99999) {
     throw new InvalidObjectKeyError("Invalid snapshot shard number.");
   }
-  return `catalog-snapshots/v3/${snapshotId}/shard-${String(shardNumber).padStart(5, "0")}.sqlite.zst`;
+  const extension = compression === "zstd" ? ".sqlite.zst" : compression === "zip" ? ".sqlite.zip" : ".sqlite";
+  return `catalog-snapshots/v3/${snapshotId}/shard-${String(shardNumber).padStart(5, "0")}${extension}`;
 }
 
 export function snapshotManifestObjectKey(snapshotId: string): string {
