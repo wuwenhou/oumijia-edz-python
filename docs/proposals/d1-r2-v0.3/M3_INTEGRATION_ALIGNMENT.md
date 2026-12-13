@@ -35,12 +35,23 @@ The shared JSON vector in the Backend and Cloudflare branches is byte-identical:
 
 ## Snapshot parser hardening follow-up
 
-After the CI-validated code/test baseline `e15f9a1`, the Cloudflare candidate received three follow-up commits on the same branch:
+After the previously validated code/test baseline `e15f9a1`, the Cloudflare candidate received the following updates on the existing branch:
 - `a3f60e0`: bound duplicate-key scanner recursion to a maximum JSON nesting depth of 32.
 - `c314472`: add regression tests for escaped-equivalent duplicate property names, excessive nesting and invalid UTF-8.
-- `21d95a6`: document the parser bound.
+- `627ff16`: accept schema version 3 only and enforce candidate resource ceilings.
+- `80c35f2`: add tests for unsupported schema version, over-size manifest and excessive shard count.
 
-The snapshot-manifest test file now contains 24 cases (18 prior + 3 parser-hardening + 3 schema/resource-boundary cases). The candidate validator accepts schema version 3 only and currently caps the manifest at 2 MiB / 2,048 shards; these are proposed implementation ceilings awaiting Backend/Windows capacity review. These follow-up tests have **not yet been executed in GitHub Actions or a local checkout**; the last verified CI remains run `49130853094` on `e15f9a1`. Treat this as a code candidate pending test execution, not as new PASS evidence.
+The manifest test file now contains **24 cases** (18 original + 3 parser-hardening + 3 schema/resource-boundary cases).
+
+**CI verified:** all four relevant push workflow runs completed SUCCESS:
+- `49132368749` — source nesting-depth bound.
+- `49132373658` — escaped duplicate / nesting / invalid UTF-8 tests.
+- `49133006656` — schema/resource validator bounds.
+- `49133011145` — resource-boundary regression tests; latest suite result **14 test files / 108 tests PASS**, TypeScript typecheck PASS, migration-copy verification PASS, local Miniflare migration PASS and local snapshot write-barrier/internal nonce conformance PASS.
+
+These runs only exercised GitHub Actions local checks and local Miniflare. They do not prove remote D1/R2 behavior or Worker deployment.
+
+The validator accepts schema version 3 only and currently caps the manifest at 2 MiB / 2,048 shard descriptors. These are provisional defensive implementation ceilings and remain subject to Backend/Windows capacity review; they are not frozen contract values. The candidate remains separate from `manifest.ts` / registry and has no route or repository SQL wiring.
 
 ## Filename-key source-of-truth discrepancy (source audit)
 
