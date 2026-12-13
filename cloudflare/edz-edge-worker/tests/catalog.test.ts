@@ -120,6 +120,14 @@ describe("catalog query repository", () => {
     }
   });
 
+  it("accepts the maximum JavaScript safe-integer catalogue size", async () => {
+    const db = new FakeDatabase([
+      { filename_key_v1: "a.edz", catalog_artifact_id: "a1", size_bytes: Number.MAX_SAFE_INTEGER },
+    ]);
+    const page = await searchCatalog({ filenamePrefix: "a" }, { db, cursorSecret: secret });
+    expect(page.items[0].size_bytes).toBe(Number.MAX_SAFE_INTEGER);
+  });
+
   it("rejects unbounded query and missing cursor secret", async () => {
     const db = new FakeDatabase([]);
     await expect(searchCatalog({}, { db, cursorSecret: secret })).rejects.toThrow();
