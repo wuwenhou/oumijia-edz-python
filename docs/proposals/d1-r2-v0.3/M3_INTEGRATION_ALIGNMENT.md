@@ -66,7 +66,7 @@ These decisions have **not yet been jointly approved by Backend and Cloudflare**
 | IA-10 | Windows proposes `@edz-file:` as cross-system canonical `filename_key_v1`; existing Backend/D1 representation was previously observed without this prefix. | Backend + Cloudflare must decide canonical representation and a backward-compatible read/write migration. No silent M1 key rewrite. |
 | IA-11 | `payload_ref`, snapshot auth/paging/watermark, download URL type (SigV4 vs opaque), exact allowed hosts, required headers and TTL remain open. | Cloudflare must specify transport-facing DTO values; Backend must review reservation coupling; Windows must validate allow-list behavior from mock fixtures. |
 
-## IA-12 — Client version
+## Cloudflare candidate conformance work (not frozen)\n\n- Snapshot wire manifest candidate: `docs/proposals/d1-r2-v0.3/M3_SNAPSHOT_WIRE_CONTRACT_CANDIDATE.md`; strict validator + malformed-input corpus are separate from the old registry manifest and do not replace it.\n- Filename key compatibility candidate: `src/catalog/filename-key-v1.ts` proves a wire `@edz-file:` representation can map to the historical prefixless D1 index without rewriting M1 rows. It is not wired into `CatalogRepository` until Backend explicitly approves.\n- Candidate CI status must be read from the latest workflow run for the branch; never infer success from an earlier commit.\n\n## IA-12 — Client version
 
 The catalog-client-version policy remains DRAFT/default-deny with an empty active supported-client list. Tool 0.7.3 remains a product version, not an assigned catalog client version. No real Tool release is supported until its client integration is qualified and an owner-reviewed mapping is supplied.
 
