@@ -151,6 +151,25 @@ class Reservations(LicenseBase):
         self.assertEqual(ctx.exception.code, "RESERVATION_EXPIRED")
         self.assertEqual(self.svc.db.execute("SELECT state FROM reservations").fetchone()[0], "EXPIRED")
 
+    def test_reserve_replay_after_expiry_returns_terminal_expired(self):
+        first = self.reserve()
+        self.now[0] += 901
+        replay = self.reserve()
+        self.assertEqual(replay["reservation_id"], first["reservation_id"])
+        self.assertEqual(replay["state"], "EXPIRED")
+        next_reservation = self.reserve(key="idem-0002", version="ver-2")
+        self.assertNotEqual(next_reservation["reservation_id"], first["reservation_id"])
+        self.assertEqual(next_reservation["state"], "RESERVED")
+
+    def test_release_after_expiry_does_not_change_to_released(self):
+        row = self.reserve()
+        self.now[0] += 901
+        expired = self.svc.release(row["reservation_id"], self.claims["dev"], "late_cancel")
+        self.assertEqual(expired["state"], "EXPIRED")
+        replay = self.svc.release(row["reservation_id"], self.claims["dev"], "late_cancel")
+        self.assertEqual(replay["state"], "EXPIRED")
+        self.assertIsNone(replay["released_at"])
+
     def test_quota_window_rolls(self):
         for i in range(3):
             row = self.reserve(key=f"win-{i:04d}", version=f"wv-{i}")

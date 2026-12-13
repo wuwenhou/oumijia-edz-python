@@ -269,6 +269,13 @@ class LicenseService:
         with self.tx():
             self._active_license(self._license(license_id))
             self._check_identity(license_id, device_hash)
+            stale_rows = self.db.execute(
+                "SELECT reservation_id FROM reservations WHERE license_id=? AND state='RESERVED' AND expires_at<=?",
+                (license_id, self._iso(now)),
+            ).fetchall()
+            for stale in stale_rows:
+                self.db.execute("UPDATE reservations SET state='EXPIRED' WHERE reservation_id=?", (stale["reservation_id"],))
+                self._audit("EXPIRED", license_id=license_id, reservation_id=stale["reservation_id"])
             existing = self.db.execute("SELECT * FROM reservations WHERE license_id=? AND idempotency_key=?",
                                        (license_id, idempotency_key)).fetchone()
             if existing is not None:
@@ -347,9 +354,15 @@ class LicenseService:
             if row["state"] == "COMMITTED":
                 raise LicenseError("CANNOT_RELEASE_COMMITTED")
             if row["state"] in ("RELEASED", "EXPIRED"):
-                return dict(row)  # idempotent
+                return dict(row)  # idempotent terminal replay
+            now = self._now()
+            if row["expires_at"] <= self._iso(now):
+                self.db.execute("UPDATE reservations SET state='EXPIRED' WHERE reservation_id=?", (reservation_id,))
+                self._audit("EXPIRED", license_id=row["license_id"], reservation_id=reservation_id)
+                return dict(self.db.execute("SELECT * FROM reservations WHERE reservation_id=?",
+                                             (reservation_id,)).fetchone())
             self.db.execute("UPDATE reservations SET state='RELEASED', released_at=?, release_reason=? WHERE reservation_id=?",
-                            (self._iso(self._now()), reason, reservation_id))
+                            (self._iso(now), reason, reservation_id))
             self._audit("RELEASED", license_id=row["license_id"], reservation_id=reservation_id, detail={"reason": reason})
             return dict(self.db.execute("SELECT * FROM reservations WHERE reservation_id=?", (reservation_id,)).fetchone())
 
