@@ -12,6 +12,7 @@ import unittest
 
 from edzbot.license import keys
 from edzbot.license.http_api import canonical_signature_input
+from edzbot.sync_agent.outbox import CatalogEvent
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 VECTORS = ROOT / "contracts" / "m3" / "m3_cross_language_vectors.v1.json"
@@ -78,6 +79,21 @@ class SharedVectors(unittest.TestCase):
         for path in mutations:
             with self.subTest(path=path):
                 self.assertNotEqual(sign(path), baseline)
+
+    def test_catalog_event_v2_identity(self):
+        v = self.data["catalog_event_v2"]
+        event = CatalogEvent(v["entity_type"], v["entity_id"], v["entity_revision"],
+                             v["operation"], v["payload"])
+        self.assertEqual(event.payload_json, v["payload_json_utf8"])
+        self.assertEqual(len(event.payload_bytes), v["payload_bytes"])
+        self.assertEqual(hashlib.sha256(event.payload_bytes).hexdigest(), v["payload_sha256_hex"])
+        tuple_bytes = b"".join(
+            len(field.encode("utf-8")).to_bytes(4, "big") + field.encode("utf-8")
+            for field in v["identity_tuple_fields"]
+        )
+        self.assertEqual(tuple_bytes.hex(), v["identity_tuple_bytes_hex"])
+        self.assertEqual("ev2_" + hashlib.sha256(tuple_bytes).hexdigest(), v["event_id"])
+        self.assertEqual(event.event_id, v["event_id"])
 
     def test_method_is_uppercased(self):
         v = self.data["internal_request_hmac"]
