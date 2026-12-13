@@ -33,6 +33,15 @@ The shared JSON vector in the Backend and Cloudflare branches is byte-identical:
 | IA-07 Cache fill | Agent abstraction uses opaque handle + scoped authorization; raw R2 object key is not exposed by the adapter. | Actual Worker-scoped upload authorization is not live; endpoint DTO remains proposed. |
 | IA-08 Snapshot barrier | Outbox keeps PENDING, leaves contiguous checkpoint unchanged, honors Retry-After and reuses event identity/payload; lost fence aborts. | Cross-system HTTP/Worker/builder E2E remains unrun; external snapshot builder is a protocol design, not a production service. |
 
+## Snapshot parser hardening follow-up
+
+After the CI-validated code/test baseline `e15f9a1`, the Cloudflare candidate received three follow-up commits on the same branch:
+- `a3f60e0`: bound duplicate-key scanner recursion to a maximum JSON nesting depth of 32.
+- `c314472`: add regression tests for escaped-equivalent duplicate property names, excessive nesting and invalid UTF-8.
+- `21d95a6`: document the parser bound.
+
+The snapshot-manifest test file now contains 21 cases (18 prior + 3 added). These follow-up tests have **not yet been executed in GitHub Actions or a local checkout**; the last verified CI remains run `49130853094` on `e15f9a1`. Treat this as a code candidate pending test execution, not as new PASS evidence.
+
 ## Protocol-document consistency findings
 
 The Backend protocol is still labelled DRAFT, correctly. However, several earlier normative examples/sections remain inconsistent with its new IA alignment section and must be reconciled before anyone treats the document as a single source of truth:
