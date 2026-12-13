@@ -8,9 +8,9 @@ Last reviewed: 2026-12-14 (UTC).
 
 | Workstream | Branch HEAD | Latest coordinator/agent change |
 |---|---|---|
-| Cloudflare | `agent/m3-cloudflare-d1-workers-r2` @ `1de5c58c19ce0756edcadd9c76648d17e4e9f219` | Catalogue `size_bytes` safe-integer guard; code/test HEAD `a4ec4fd`, CI run `49141117220` PASS (116/116). |
-| Backend | `agent/m3-license-server-telegram-sync` @ `098c9445c72a87a7b397a0c1baa19bd6a0330736` | Code/test HEAD `8c1750e`; CI `49142247328` PASS (60 tests + 31 subtests); review pending. |
-| Windows | `agent/m3-windows-catalog-client` @ `fb3df706d0807597194531f5206e5446d57b45a1` (docs HEAD; code/test `3d0e206`) | Backend DTO §6 path/field mapping; CI run `49146250038` PASS (111/111 net48 x64). EPLAN probe remains separate. |
+| Cloudflare | `agent/m3-cloudflare-d1-workers-r2` @ `61ec8b7315be2a28fc756f43f3a9bdc323ff6533` (code/test + route fail-closed tests) | Run `49147105269` SUCCESS: 14/14 files, 117/117 tests; customer download POST/GET deliberately disabled. |
+| Backend | `agent/m3-license-server-telegram-sync` @ `098c9445c72a87a7b397a0c1baa19bd6a0330736` (workflow HEAD; code/test through `8c1750e`) | Run `49142247328` SUCCESS: 60 tests + 31 subtests; Agent protocol sign-off remains pending. |
+| Windows | `agent/m3-windows-catalog-client` @ `fb3df706d0807597194531f5206e5446d57b45a1` (docs/workflow branch tip; functional code/test `3d0e206`) | Run `49146250038` SUCCESS: net48 x64 111/111; docs/workflow-only run `49146703022` also SUCCESS. EPLAN 2022.0.3 probe not run. |
 
 No branch was merged to `main`.
 
@@ -18,9 +18,9 @@ No branch was merged to `main`.
 
 | Workstream | Verified / reported evidence | Current qualification |
 |---|---|---|
-| Cloudflare | GitHub Actions run [49141117220](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49141117220) completed SUCCESS on `a4ec4fd`: **14/14 Vitest files, 116/116 tests**, TypeScript typecheck, migration-copy check, local Miniflare migrations and snapshot write-barrier/nonce conformance all PASS. Catalog tests validate D1 `size_bytes` as positive safe integers. | CI/local emulator only; no remote D1/R2, live route or deployment evidence. |
-| Backend | GitHub Actions run [49142247328](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49142247328) SUCCESS on checkout `098c944` (code/test HEAD `8c1750e`): **60 passed, 31 subtests passed in 4.04s** across License Server, Sync Agent, shared vectors and signed HTTP integration. | Standard `ubuntu-latest` public-repository CI. No deploy. This does not imply AGENT-02 protocol approval or owner decisions. |
-| Windows | New standalone GitHub Actions run [49146250038](https://github.com/wuwenhou/Tool-Oumijia-EPLAN/actions/runs/49146250038): .NET Framework 4.8 x64 build/harness **TOTAL=111 PASS=111 FAIL=0 SKIP=0** on code/test HEAD `3d0e206`. It covers parser/S-20 plus D-01..D-21 including DTO path/field alignment, two expiry clocks, HTTP-status no-blind-refresh, `202 RESERVED` deferred signing, GET same-download URL renewal and unknown-state fail-closed. | Standard Windows runner, not EPLAN. The historic EPLAN 2022.0.3 probe 77/77 is only on old base `7876be8`; new EPLAN x64 probe, add-in unload/reload, MSI upgrade/rollback and catalog E2E remain NOT RUN. |
+| Cloudflare | GitHub Actions run [49147105269](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49147105269) completed SUCCESS on `61ec8b7`: **14/14 Vitest files, 117/117 tests**, TypeScript typecheck, migration-copy check, local Miniflare migrations, snapshot write-barrier and nonce conformance all PASS. New Worker regression asserts POST `/api/v1/downloads` is 405 and GET `/api/v1/downloads/{id}` is 404. | Local CI/emulator only; customer routes deliberately remain disabled. No remote D1/R2 or deployment. |
+| Backend | GitHub Actions run [49142247328](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49142247328) SUCCESS on checkout `098c944` (code/test through `8c1750e`): **60 passed, 31 subtests passed in 4.04s** across License Server, Sync Agent, shared vectors and signed HTTP integration. | Standard `ubuntu-latest` public-repo CI. No deploy. Passing tests do not constitute AGENT-02 protocol acceptance or owner decisions. |
+| Windows | GitHub Actions run [49146250038](https://github.com/wuwenhou/Tool-Oumijia-EPLAN/actions/runs/49146250038) completed SUCCESS: .NET Framework 4.8 x64 harness **TOTAL=111 PASS=111 FAIL=0 SKIP=0** on code/test `3d0e206`; covers parser/S-20 and D-01..D-21, including Backend DTO routes, 202 deferred signing, same-download GET renewal and fail-closed state/status handling. | Standard Windows runner, not EPLAN. Historic EPLAN probe 77/77 belongs to old base `7876be8`; new EPLAN 2022.0.3 probe, add-in unload/reload, MSI upgrade/rollback and catalog E2E remain NOT RUN. |
 
 ## IA-01..IA-08 — Backend protocol correction
 
@@ -110,7 +110,7 @@ Backend DTO description has been updated by coordinator commit `a3e52ce` to desc
 Still not agreed across workstreams:
 - Exact download URL representation (`SigV4` URL versus opaque Worker-resolved reference) and host allow-list.
 - Optional required headers and exact allowed redirect/host policy. Client-side rule is fixed: `url_expires_at` must precede reservation `expires_at`; renewal uses GET on the same `download_id` only while reservation remains live.
-- Expiry/refresh semantics are now aligned in the Windows candidate: separate reservation `expires_at` and signed URL `url_expires_at`; only GET `/api/v1/downloads/{download_id}` renews while the reservation remains live; `202 RESERVED` is not downloadable; `410 RESERVATION_EXPIRED` is terminal; R2 403/404/410 do not blindly renew. Worker endpoint behavior still needs implementation and cross-agent acceptance.
+- Windows client conforms to the Backend §6 candidate: POST `/api/v1/downloads` with `Idempotency-Key`; GET `/api/v1/downloads/{download_id}` for same-download renewal; separate reservation `expires_at` and URL `url_expires_at`; `202 RESERVED` with no URL is not downloadable; only `DOWNLOADING` reaches R2; public 410 `RESERVATION_EXPIRED` is terminal; generic R2 403/404/410 never trigger blind renewal. Cloudflare keeps those customer routes fail-closed (POST 405 / GET 404) until explicit cross-agent approval and Worker implementation.
 - Authenticated transport binding of the out-of-band manifest SHA.
 - Snapshot export auth, bounded page DTO, opaque watermark and `payload_ref` resolution endpoint.
 - Exact Worker-scoped one-object cache-fill upload authorization DTO.
