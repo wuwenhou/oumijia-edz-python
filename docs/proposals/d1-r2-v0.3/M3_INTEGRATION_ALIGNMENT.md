@@ -8,7 +8,7 @@ Last reviewed: 2026-12-14 (UTC).
 
 | Workstream | Branch HEAD | Latest coordinator/agent change |
 |---|---|---|
-| Cloudflare | `agent/m3-cloudflare-d1-workers-r2` @ `4a361389301bb7c9e4c22eeef711c8e43aaf5739` | Code/test HEAD `eca323f` HMAC timestamp hardening CI SUCCESS; matrix now records strict Sync event JSON parity requirements. |
+| Cloudflare | `agent/m3-cloudflare-d1-workers-r2` @ `5b0ff595aaf4cd6466ba6e322590e352c5029beb` | Code/test HEAD `eca323f` HMAC timestamp hardening CI SUCCESS; matrix records Sync event and reservation acceptance constraints. |
 | Backend | `agent/m3-license-server-telegram-sync` @ `ec3dd3a8029027a9e689a4d6998384c3f462b67b` | Coordinator corrections `a3e52ce` docs, `124426f` HMAC timestamp, `ed072b2` strict event JSON/safe integers, `7b24865` ASCII keys, `5634f5b` reservation expiry state fix, `3ef2000` protocol update, `ec3dd3a` reservation size safe-integer bound; tests not yet run. |
 | Windows | `agent/m3-windows-catalog-client` @ `4653ff1da27e827b89728d7997f3cd889c37b075` | Strict parser candidate aligned with `zip-deflate`, non-empty snapshots and safe aggregate totals; 25 parser cases / S-20 ZIP-member test; net48 build/harness still NOT RUN. |
 
