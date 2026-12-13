@@ -154,8 +154,8 @@ describe("catalog query repository", () => {
   });
   it("forces a new search if the catalogue watermark has changed", async () => {
     const rows = [
-      { filename_key_v1: "a.edz", catalog_artifact_id: "a1" },
-      { filename_key_v1: "b.edz", catalog_artifact_id: "a2" },
+      { filename_key_v1: "a.edz", catalog_artifact_id: "a1", size_bytes: 100 },
+      { filename_key_v1: "b.edz", catalog_artifact_id: "a2", size_bytes: 200 },
     ];
     const first = new FakeDatabase(rows, 21);
     const page = await searchCatalog({ filenamePrefix: "a", limit: 1 }, { db: first, cursorSecret: secret });
