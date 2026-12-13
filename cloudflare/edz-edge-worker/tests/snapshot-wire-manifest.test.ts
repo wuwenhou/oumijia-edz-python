@@ -203,6 +203,33 @@ describe("Windows-proposed snapshot wire manifest candidate", () => {
     await expect(verifySnapshotWireManifest(bytes, await digest(bytes))).rejects.toThrow(/opaque API reference/);
   });
 
+  it("rejects numeric-only payload references", async () => {
+    const bytes = rawFrom((value) => {
+      const shards = value.shards as Array<Record<string, unknown>>;
+      shards[0].payload_ref = "00017";
+    });
+    await expect(verifySnapshotWireManifest(bytes, await digest(bytes))).rejects.toThrow(/numeric sequence/);
+  });
+
+  it("rejects an empty snapshot even when totals are zero", async () => {
+    const bytes = rawFrom((value) => {
+      value.shards = [];
+      value.record_count = 0;
+      value.total_bytes = 0;
+    });
+    await expect(verifySnapshotWireManifest(bytes, await digest(bytes))).rejects.toThrow(/at least one shard/);
+  });
+
+  it("rejects shard totals above JavaScript's safe-integer range", async () => {
+    const bytes = rawFrom((value) => {
+      const shards = value.shards as Array<Record<string, unknown>>;
+      shards[0].row_count = Number.MAX_SAFE_INTEGER;
+      shards[1].row_count = Number.MAX_SAFE_INTEGER;
+      value.record_count = Number.MAX_SAFE_INTEGER;
+    });
+    await expect(verifySnapshotWireManifest(bytes, await digest(bytes))).rejects.toThrow(/safe integer bounds/);
+  });
+
   it("rejects non-ZIP codecs and does not enable Zstandard", async () => {
     const bytes = rawFrom((value) => {
       const shards = value.shards as Array<Record<string, unknown>>;

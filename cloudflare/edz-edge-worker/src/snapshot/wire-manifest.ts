@@ -268,6 +268,7 @@ export function validateSnapshotWireManifest(value: unknown): SnapshotWireManife
   }
 
   if (!Array.isArray(value.shards)) fail("shards must be an array.");
+  if (value.shards.length === 0) fail("Snapshot manifest must contain at least one shard.");
   if (value.shards.length > MAX_SNAPSHOT_SHARDS) {
     fail("shards exceeds the maximum supported shard count.");
   }
@@ -288,8 +289,13 @@ export function validateSnapshotWireManifest(value: unknown): SnapshotWireManife
     assertInteger(shard.row_count, "shards[" + index + "].row_count");
     if (shard.codec !== "zip-deflate") fail("Only the proposed zip-deflate codec is accepted; Zstd is disabled.");
     assertString(shard.payload_ref, "shards[" + index + "].payload_ref", 512);
-    if (!PAYLOAD_REF.test(shard.payload_ref) || shard.payload_ref.includes("://") || /[?#]/.test(shard.payload_ref)) {
-      fail("payload_ref must be an opaque API reference, not a URL, query or fragment.");
+    if (
+      !PAYLOAD_REF.test(shard.payload_ref) ||
+      /^\d+$/.test(shard.payload_ref) ||
+      shard.payload_ref.includes("://") ||
+      /[?#]/.test(shard.payload_ref)
+    ) {
+      fail("payload_ref must be an opaque API reference, not a numeric sequence, URL, query or fragment.");
     }
 
     totalRows += shard.row_count;
@@ -309,10 +315,6 @@ export function validateSnapshotWireManifest(value: unknown): SnapshotWireManife
 
   if (totalRows !== value.record_count) fail("record_count does not equal the sum of shard row_count values.", "ROW_COUNT_MISMATCH");
   if (totalBytes !== value.total_bytes) fail("total_bytes does not equal the sum of shard size_bytes values.", "SIZE_MISMATCH");
-  if (shards.length === 0 && (value.record_count !== 0 || value.total_bytes !== 0)) {
-    fail("A non-empty snapshot must contain at least one shard.");
-  }
-
   return canonicalObject({
     schema_version: value.schema_version,
     contract_version: value.contract_version,
