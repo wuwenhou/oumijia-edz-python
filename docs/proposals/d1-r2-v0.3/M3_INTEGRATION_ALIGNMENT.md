@@ -8,9 +8,9 @@ Last reviewed: 2026-12-14 (UTC).
 
 | Workstream | Branch HEAD | Latest coordinator/agent change |
 |---|---|---|
-| Cloudflare | `agent/m3-cloudflare-d1-workers-r2` @ `82fe9b1f31992efd8cbc23a81b3cd7f28b402afd` (matrix/docs HEAD; code/test `a4ec4fd`) | Catalogue size safe-integer guard; CI run `49141117220` PASS (116/116). |
-| Backend | `agent/m3-license-server-telegram-sync` @ `098c9445c72a87a7b397a0c1baa19bd6a0330736` | Code/test HEAD `8c1750e`; standard public-repo CI run `49142247328` PASS (60 tests + 31 subtests); `098c944` adds workflow. |
-| Windows | `agent/m3-windows-catalog-client` @ `a3f2bdc232e922a9b161fc6dac2b8e61f9270019` (docs HEAD; parser source/test `4653ff1`) | Strict parser: 25 cases + S-20; URL/reservation expiry guidance clarified. Net48 x64 build/harness still NOT RUN. |
+| Cloudflare | `agent/m3-cloudflare-d1-workers-r2` @ `b7975369f053ca34ce2cd7b16018e4f260ca940e` (matrix/docs HEAD; code/test `a4ec4fd`) | Catalogue size safe-integer guard; CI run `49141117220` PASS (116/116 tests). |
+| Backend | `agent/m3-license-server-telegram-sync` @ `098c9445c72a87a7b397a0c1baa19bd6a0330736` (workflow HEAD; code/test `8c1750e`) | Standard public-repo CI run `49142247328` PASS (60 tests + 31 subtests); protocol review pending. |
+| Windows | `agent/m3-windows-catalog-client` @ `bc874189fc0ed0b595d546b30f861ace1ccd3808` (workflow HEAD; parser source/test `4653ff1`; docs `a3f2bdc`) | GitHub Actions run `49143288332` PASS: net48 x64 harness **103/103**. EPLAN 2022.0.3 probe still NOT RUN for this candidate. |
 
 No branch was merged to `main`.
 
@@ -19,8 +19,8 @@ No branch was merged to `main`.
 | Workstream | Verified / reported evidence | Current qualification |
 |---|---|---|
 | Cloudflare | GitHub Actions run [49141117220](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49141117220) completed SUCCESS on `a4ec4fd`: **14/14 Vitest files, 116/116 tests**, TypeScript typecheck, migration-copy check, local Miniflare migrations and snapshot write-barrier/nonce conformance all PASS. Catalog tests validate D1 `size_bytes` as positive safe integers. | CI/local emulator only; no remote D1/R2, live route or deployment evidence. |
-| Backend | GitHub Actions run [49142247328](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49142247328) SUCCESS on checkout `098c944` (code/test HEAD `8c1750e`): **60 passed, 31 subtests passed in 4.04s** over License Server, Sync Agent, vectors and signed HTTP integration. | Standard `ubuntu-latest` public-repository CI; no deployment. Test pass does not imply AGENT-02 protocol sign-off or owner decisions. |
-| Windows | Agent-reported 77/77 tests and EPLAN 2022.0.3 x64 probe at alignment baseline `7876be8`: native x64 resolution/FTS5, x86 DLL rejection, swap-lock behavior and repeatability. | New strict parser candidate is now committed through `4653ff1`, but its net48 build/harness has **NOT RUN / NOT VERIFIED**. It adds 25 parser cases (S-P01..S-P25) and S-20 ZIP-entry binding; request AGENT-01 to execute and report results. No Tool runtime/MSI integration. |
+| Backend | GitHub Actions run [49142247328](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49142247328) SUCCESS on checkout `098c944` (code/test HEAD `8c1750e`): **60 passed, 31 subtests passed in 4.04s** across License Server, Sync Agent, shared vectors and signed HTTP integration. | Standard `ubuntu-latest` public-repository CI. No deploy. This does not imply AGENT-02 protocol approval or owner decisions. |
+| Windows | New standalone GitHub Actions run [49143288332](https://github.com/wuwenhou/Tool-Oumijia-EPLAN/actions/runs/49143288332): .NET Framework 4.8 x64 build and executable harness **TOTAL=103 PASS=103 FAIL=0 SKIP=0**. It includes provider tests, 25 strict parser cases + S-20 ZIP-name check, snapshot bootstrap and download tests. | This is standard Windows runner evidence, not EPLAN integration. Historic EPLAN 2022.0.3 probe 77/77 belongs only to old base `7876be8`; new EPLAN x64 probe, add-in unload/reload, MSI upgrade/rollback and catalog E2E remain NOT RUN. |
 
 ## IA-01..IA-08 — Backend protocol correction
 
