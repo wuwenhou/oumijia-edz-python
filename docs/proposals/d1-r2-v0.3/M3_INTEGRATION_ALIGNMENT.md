@@ -8,8 +8,8 @@ Last reviewed: 2026-12-13 (UTC).
 
 | Workstream | Branch HEAD | Latest coordinator/agent change |
 |---|---|---|
-| Cloudflare | `agent/m3-cloudflare-d1-workers-r2` @ `ee690568ca67ec561c889735f59d521a99037df7` | Strict wire candidate rejects legacy `deflate`; CI run `49136485569` SUCCESS. |
-| Backend | `agent/m3-license-server-telegram-sync` @ `a3e52cedb9b0ebbe540d58e1541094fd3a222a50` | Agent implementation baseline `6e331d9`; coordinator documentation-only consistency correction `a3e52ce`. |
+| Cloudflare | `agent/m3-cloudflare-d1-workers-r2` @ `eca323f72fe2e2a8ae0e78f90eac8bd80e7c1b79` | Strict wire candidate; HMAC timestamp canonicalization tightened; CI run `49137286854` SUCCESS. |
+| Backend | `agent/m3-license-server-telegram-sync` @ `124426f6c822f59b304ac56b952b42ec9e931919` | Agent implementation baseline `6e331d9`; coordinator docs correction `a3e52ce`; canonical timestamp hardening `124426f`. |
 | Windows | `agent/m3-windows-catalog-client` @ `4653ff1da27e827b89728d7997f3cd889c37b075` | Strict parser candidate aligned with `zip-deflate`, non-empty snapshots and safe aggregate totals; 25 parser cases / S-20 ZIP-member test; net48 build/harness still NOT RUN. |
 
 No branch was merged to `main`.
@@ -18,8 +18,8 @@ No branch was merged to `main`.
 
 | Workstream | Verified / reported evidence | Current qualification |
 |---|---|---|
-| Cloudflare | GitHub Actions run [49136485569](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49136485569) completed SUCCESS on `ee69056`; strict manifest candidate has **28 test cases**, including numeric-only `payload_ref`, empty shard-list, safe aggregate integer and raw `deflate` rejection. Earlier local checks established TypeScript typecheck, 14 Vitest files, Miniflare migrations and snapshot write-barrier/nonce conformance. | This is GitHub Actions/local emulator evidence only. No remote D1/R2, live Worker route or deployment evidence. Wire-manifest candidate remains separate from the existing `manifest.ts` / registry flow. |
-| Backend | Agent-reported 50/50 SQLite/mock tests at baseline `6e331d9` (7 shared-vector + 18 Sync + 20 License + 5 integration). Shared vector blob SHA is identical on Backend and Cloudflare: `d8625d87dc8b60f12d5377d70df196e75e36b4f7`. | Commit `a3e52ce` is a coordinator docs-only correction to the protocol and DTO; it did not change code or tests. Agent-02 review/sign-off of the correction and IA-09..11 is pending. |
+| Cloudflare | GitHub Actions run [49137286854](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49137286854) completed SUCCESS on `eca323f`; the latest HMAC timestamp rule rejects leading-zero strings using a correctly signed negative test. Previous run [49136485569](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49136485569) verified 28 strict snapshot-manifest cases. Earlier local checks established TypeScript typecheck, 14 Vitest files, Miniflare migrations and snapshot write-barrier/nonce conformance. | These are GitHub Actions/local emulator results only. No remote D1/R2, live Worker route or deployment evidence. Wire-manifest candidate remains separate from the existing `manifest.ts` / registry flow. |
+| Backend | Agent-reported 50/50 SQLite/mock tests at baseline `6e331d9` (7 shared-vector + 18 Sync + 20 License + 5 integration). Shared vector blob SHA is identical on Backend and Cloudflare: `d8625d87dc8b60f12d5377d70df196e75e36b4f7`. | `a3e52ce` corrected protocol/DTO docs; `124426f` aligns Backend timestamp validation and adds a signed leading-zero negative HTTP test. These coordinator changes have not been run in a Backend CI job; AGENT-02 review remains pending. |
 | Windows | Agent-reported 77/77 tests and EPLAN 2022.0.3 x64 probe at alignment baseline `7876be8`: native x64 resolution/FTS5, x86 DLL rejection, swap-lock behavior and repeatability. | New strict parser candidate is now committed through `4653ff1`, but its net48 build/harness has **NOT RUN / NOT VERIFIED**. It adds 25 parser cases (S-P01..S-P25) and S-20 ZIP-entry binding; request AGENT-01 to execute and report results. No Tool runtime/MSI integration. |
 
 ## IA-01..IA-08 — Backend protocol correction
@@ -37,7 +37,7 @@ The Backend protocol remains **DRAFT**. The coordinator's documentation-only cor
 | IA-07 Cache fill | Agent receives opaque `job_handle` + scoped one-object `upload_authorization`; no raw R2 `object_key` or bucket credentials. | Actual Worker authorization endpoint/headers/expiry remain proposed, no live R2 operation. |
 | IA-08 Snapshot barrier | On `503 SNAPSHOT_BUILD_IN_PROGRESS`, outbox remains PENDING, checkpoint unchanged, Retry-After honored, same event IDs and exact payload bytes replayed; lost fence aborts and no READY. | HTTP/Worker/builder end-to-end remains unrun; prototype/mock evidence only. |
 
-The Backend protocol no longer contains the obsolete local-token/server-call open question, the old `ev_<hash>` identity example, the raw cache-job `object_key`/URL claim DTO, or the literal quota sample. Coordinator changes are **not** an AGENT-02 approval; Issue #6 requests an explicit review.
+The Backend protocol no longer contains the obsolete local-token/server-call open question, the old `ev_<hash>` identity example, the raw cache-job `object_key`/URL claim DTO, or the literal quota sample. The latest Backend and Worker implementations also require the internal HMAC timestamp to be canonical ASCII decimal Unix seconds: `0` or 1–12 digits with no leading zero. Both branches contain a negative test that signs the invalid `01800000000` form correctly and expects an authentication rejection; Worker CI run `49137286854` is SUCCESS. The shared vector remains unchanged. Coordinator changes are **not** an AGENT-02 approval; Issue #6 requests an explicit review.
 
 ## Snapshot wire-manifest candidate — Cloudflare
 
