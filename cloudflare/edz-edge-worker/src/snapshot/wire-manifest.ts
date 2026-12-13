@@ -40,6 +40,7 @@ const CONTRACT_VERSION = /^[A-Za-z0-9._-]{1,48}$/;
 const WATERMARK = /^[A-Za-z0-9._~-]{16,2048}$/;
 const PAYLOAD_REF = /^[A-Za-z0-9._~:/-]{1,512}$/;
 const encoder = new TextEncoder();
+const MAX_JSON_NESTING_DEPTH = 32;
 
 function fail(message: string, code = "INVALID_MANIFEST"): never {
   throw new SnapshotWireManifestError(code, message);
@@ -111,7 +112,10 @@ function assertNoDuplicateJsonKeys(source: string): void {
     fail("Manifest contains an unterminated JSON string.");
   };
 
-  const parseValue = (): void => {
+  const parseValue = (depth = 0): void => {
+    if (depth > MAX_JSON_NESTING_DEPTH) {
+      fail("Manifest JSON exceeds the maximum nesting depth.");
+    }
     skipWhitespace();
     const character = source[offset];
     if (character === '"') {
@@ -134,7 +138,7 @@ function assertNoDuplicateJsonKeys(source: string): void {
         skipWhitespace();
         if (source[offset] !== ":") fail("Manifest contains invalid JSON object syntax.");
         offset += 1;
-        parseValue();
+        parseValue(depth + 1);
         skipWhitespace();
         if (source[offset] === "}") {
           offset += 1;
@@ -153,7 +157,7 @@ function assertNoDuplicateJsonKeys(source: string): void {
         return;
       }
       while (offset < source.length) {
-        parseValue();
+        parseValue(depth + 1);
         skipWhitespace();
         if (source[offset] === "]") {
           offset += 1;
