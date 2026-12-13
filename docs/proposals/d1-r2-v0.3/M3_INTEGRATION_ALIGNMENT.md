@@ -40,7 +40,7 @@ After the CI-validated code/test baseline `e15f9a1`, the Cloudflare candidate re
 - `c314472`: add regression tests for escaped-equivalent duplicate property names, excessive nesting and invalid UTF-8.
 - `21d95a6`: document the parser bound.
 
-The snapshot-manifest test file now contains 21 cases (18 prior + 3 added). These follow-up tests have **not yet been executed in GitHub Actions or a local checkout**; the last verified CI remains run `49130853094` on `e15f9a1`. Treat this as a code candidate pending test execution, not as new PASS evidence.
+The snapshot-manifest test file now contains 24 cases (18 prior + 3 parser-hardening + 3 schema/resource-boundary cases). The candidate validator accepts schema version 3 only and currently caps the manifest at 2 MiB / 2,048 shards; these are proposed implementation ceilings awaiting Backend/Windows capacity review. These follow-up tests have **not yet been executed in GitHub Actions or a local checkout**; the last verified CI remains run `49130853094` on `e15f9a1`. Treat this as a code candidate pending test execution, not as new PASS evidence.
 
 ## Protocol-document consistency findings
 
