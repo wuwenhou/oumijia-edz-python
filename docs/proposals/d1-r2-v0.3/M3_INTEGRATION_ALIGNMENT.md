@@ -1,125 +1,140 @@
 # M3 Integration Alignment
 
-**Coordinator status:** M3 workstream implementations and the Backend IA-01..IA-08 corrective package are delivered on their existing branches. Cross-workstream API/DTO freeze and release qualification are **NOT APPROVED**. This matrix is the current review record, not a production contract.
+**Coordinator status:** The three M3 workstreams have delivered prototype/candidate artifacts on their existing branches. The cross-workstream API/DTO is **NOT FROZEN**, release qualification is **NOT APPROVED**, and no runtime/production integration is authorized by this document.
 
 Last reviewed: 2026-12-13 (UTC).
 
 ## Current remote baselines
 
-- Cloudflare: `agent/m3-cloudflare-d1-workers-r2`; latest code/test HEAD validated by CI `e15f9a19ae929c5fb0fbf3c75b52b3c97a9a2dd3` (alignment docs are updated on the same branch).
-- Backend: `agent/m3-license-server-telegram-sync` @ `6e331d9954a1e91f8fb82899f2d46392645d0275`.
-- Windows: `agent/m3-windows-catalog-client` @ `7876be8e4ab0d59c1e823cf842e69ef5fab5d000`.
-
-## Evidence received
-
-| Workstream | Evidence | Review status |
+| Workstream | Branch HEAD | Latest coordinator/agent change |
 |---|---|---|
-| Cloudflare | Shared session/HMAC vector consumer; strict Windows-proposed snapshot manifest candidate; filename-key compatibility mapping candidate. Latest code CI [49130853094](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49130853094) completed SUCCESS on `e15f9a1`: typecheck + 14 Vitest files PASS, local Miniflare migrations and snapshot write-barrier/nonce conformance PASS. | Accepted as local candidate evidence only; no remote D1/R2 evidence and no registry/runtime wiring. |
-| Backend | Corrective commit `6e331d9`; protocol IA-01..IA-08; shared vector; 50/50 Agent-reported SQLite/mock tests (7 vectors + 18 Sync + 20 License + 5 integration). | Accepted as prototype evidence, subject to protocol-document consistency review below. No backend Actions run was present when checked. |
-| Windows | Consolidated commit `7876be8`; contract note; 77/77 Agent-reported tests. EPLAN 2022.0.3 x64 probe twice: native resolution/FTS5, x86 DLL rejection, swap locking and restart repeatability. | Accepted as Windows prototype evidence. Add-in unload/reload, MSI upgrade/rollback and EPLAN catalog E2E remain NOT RUN. |
+| Cloudflare | `agent/m3-cloudflare-d1-workers-r2` @ `527b19f4c8504cc641acd1b0da8c63f9a3684ad7` | Strict snapshot wire candidate, filename-key compatibility helper, local CI evidence. |
+| Backend | `agent/m3-license-server-telegram-sync` @ `a3e52cedb9b0ebbe540d58e1541094fd3a222a50` | Agent implementation baseline `6e331d9`; coordinator documentation-only consistency correction `a3e52ce`. |
+| Windows | `agent/m3-windows-catalog-client` @ `141386a120fa601798bffb1e40f81590659342e3` | Agent alignment baseline `7876be8`; coordinator strict parser candidate + tests/docs on existing branch. |
 
-The shared JSON vector in the Backend and Cloudflare branches is byte-identical: both GitHub contents endpoints return blob SHA `d8625d87dc8b60f12d5377d70df196e75e36b4f7`. Backend reports file SHA-256 `89bb9b1d5b5861e988a8a3d4cf6dbbeaa5ee2d39513c54b9c589954496ac7ae7`. Windows treats the session token as opaque; a copy of this Python/TypeScript vector was not found in the Windows branch and is not required for its token handling tests.
+No branch was merged to `main`.
 
-## IA-01..IA-08 — Backend correction review
+## Evidence and verification status
 
-| ID | Result | Remaining qualification |
+| Workstream | Verified / reported evidence | Current qualification |
 |---|---|---|
-| IA-01 Key refresh | OWNER DECISION recorded; no silent License Key persistence. | Decide explicit re-entry vs owner-approved OS-vault storage before UX/API freeze. |
-| IA-02 Revocation | Prototype distinguishes server-authoritative activation/reservation/commit/release from local read-only token validation; download fails closed on License Server outage. | Offline grace remains OWNER DECISION (default 0); Worker routes are not deployed. |
-| IA-03 Quota | `3 / 86400` is illustrative only. | Quota tier/window remain OWNER DECISIONS. |
-| IA-04 Device ID | Installation/hardware/rebind semantics marked OWNER DECISION. | No rebind behavior may be enabled without owner policy. |
-| IA-05 Reservation | Terminal replay, idempotent identical commit, ambiguous retry and URL TTL < remaining reservation lifetime are documented. | Protocol must clarify that an EXPIRED terminal reservation cannot be revived using the same idempotency key; a new authorization must be explicit. |
-| IA-06 Event identity | v2 canonical UTF-8 JSON, integer-only values, operation included, length-prefixed identity tuple, tuple conflict rejection; 64 KiB / 500 batch limits. | Python implementation/tests are local prototype. Worker ingestion DTO/limits must be checked against the same rules before routes open. |
-| IA-07 Cache fill | Agent abstraction uses opaque handle + scoped authorization; raw R2 object key is not exposed by the adapter. | Actual Worker-scoped upload authorization is not live; endpoint DTO remains proposed. |
-| IA-08 Snapshot barrier | Outbox keeps PENDING, leaves contiguous checkpoint unchanged, honors Retry-After and reuses event identity/payload; lost fence aborts. | Cross-system HTTP/Worker/builder E2E remains unrun; external snapshot builder is a protocol design, not a production service. |
+| Cloudflare | GitHub Actions runs `49132368749`, `49132373658`, `49133006656`, `49133011145` all SUCCESS. Latest: **14 Vitest files / 108 tests PASS**, TypeScript typecheck PASS, migration-copy check PASS, migrations against local Miniflare PASS, snapshot write-barrier + internal nonce conformance PASS. Includes 24 snapshot-manifest tests. | These are GitHub Actions/local emulator results only. No remote D1/R2, live Worker route or deployment evidence. Wire-manifest candidate remains separate from the existing `manifest.ts` / registry flow. |
+| Backend | Agent-reported 50/50 SQLite/mock tests at baseline `6e331d9` (7 shared-vector + 18 Sync + 20 License + 5 integration). Shared vector blob SHA is identical on Backend and Cloudflare: `d8625d87dc8b60f12d5377d70df196e75e36b4f7`. | Commit `a3e52ce` is a coordinator docs-only correction to the protocol and DTO; it did not change code or tests. Agent-02 review/sign-off of the correction and IA-09..11 is pending. |
+| Windows | Agent-reported 77/77 tests and EPLAN 2022.0.3 x64 probe at alignment baseline `7876be8`: native x64 resolution/FTS5, x86 DLL rejection, swap-lock behavior and repeatability. | New strict parser candidate is now committed, but its net48 build/harness has **NOT RUN / NOT VERIFIED**. It adds 21 parser cases and S-20 ZIP-entry binding; request AGENT-01 to execute and report results. No Tool runtime/MSI integration. |
 
-## Snapshot parser hardening follow-up
+## IA-01..IA-08 — Backend protocol correction
 
-After the previously validated code/test baseline `e15f9a1`, the Cloudflare candidate received the following updates on the existing branch:
-- `a3f60e0`: bound duplicate-key scanner recursion to a maximum JSON nesting depth of 32.
-- `c314472`: add regression tests for escaped-equivalent duplicate property names, excessive nesting and invalid UTF-8.
-- `627ff16`: accept schema version 3 only and enforce candidate resource ceilings.
-- `80c35f2`: add tests for unsupported schema version, over-size manifest and excessive shard count.
+The Backend protocol remains **DRAFT**. The coordinator's documentation-only correction `a3e52ce` reconciles the earlier normative text with the agent's IA summary:
 
-The manifest test file now contains **24 cases** (18 original + 3 parser-hardening + 3 schema/resource-boundary cases).
-
-**CI verified:** all four relevant push workflow runs completed SUCCESS:
-- `49132368749` — source nesting-depth bound.
-- `49132373658` — escaped duplicate / nesting / invalid UTF-8 tests.
-- `49133006656` — schema/resource validator bounds.
-- `49133011145` — resource-boundary regression tests; latest suite result **14 test files / 108 tests PASS**, TypeScript typecheck PASS, migration-copy verification PASS, local Miniflare migration PASS and local snapshot write-barrier/internal nonce conformance PASS.
-
-These runs only exercised GitHub Actions local checks and local Miniflare. They do not prove remote D1/R2 behavior or Worker deployment.
-
-The validator accepts schema version 3 only and currently caps the manifest at 2 MiB / 2,048 shard descriptors. These are provisional defensive implementation ceilings and remain subject to Backend/Windows capacity review; they are not frozen contract values. The candidate remains separate from `manifest.ts` / registry and has no route or repository SQL wiring.
-
-## Filename-key source-of-truth discrepancy (source audit)
-
-A source-level review confirms that the prefix question is a real document/schema inconsistency, not just a difference in implementation terminology:
-
-1. `migrations/d1/0001_catalog_m1.sql` defines `catalog_artifacts.filename_key_v1 TEXT NOT NULL` with the comment `NFC + lower(), frozen`; it does not include the `@edz-file:` sentinel in that storage description.
-2. `docs/proposals/d1-r2-v0.3/API_DTO_CONTRACT_v0.3.md` describes the field table as `NFC + lower, informational`, while its sample catalogue response emits `@edz-file:example.edz`.
-3. Windows' `docs/research/M3_WINDOWS_INTEGRATION_CONTRACT.md` says `@edz-file:` is the cross-system canonical prefix and describes it as frozen M1.
-
-The Cloudflare candidate deliberately preserves the M1 prefixless D1 index and applies the sentinel only at the public wire boundary. This matches the physical column description while preserving the Windows/API sample wire value, and avoids rewriting old M1 rows. It remains a compatibility proposal: Backend must approve the storage/wire distinction and Windows must confirm its parser/provider expects the prefixed DTO. Do not connect the helper to `CatalogRepository` SQL before that explicit agreement.
-
-## Protocol-document consistency findings
-
-The Backend protocol is still labelled DRAFT, correctly. However, several earlier normative examples/sections remain inconsistent with its new IA alignment section and must be reconciled before anyone treats the document as a single source of truth:
-
-1. §2.1 activation response still shows `quota_limit: 3` and `quota_window_seconds: 86400` as concrete values. Mark the entire response as illustrative or remove these fields until an owner-approved plan exists.
-2. §2.2 still describes refresh using a stored License Key. Replace this with the explicit OWNER DECISION (re-entry or owner-approved vault persistence; no silent storage).
-3. §2.2 token signing text still uses an ambiguous `"oumj1."+payload`. State exact ASCII bytes: `oumj1.` + the Base64URL-encoded payload segment without padding.
-4. §3 still describes `METHOD + path` without the finalized canonical byte definition. State uppercase method, raw path plus raw query exactly as received, decimal timestamp, nonce, lowercase SHA-256 of exact body bytes, LF separators, UTF-8, no trailing LF.
-5. §6.1 still contains the legacy `ev_<hash>` event example and older event derivation. Align it with v2 (`ev2_<64hex>`, operation included, length-prefixed identity tuple and canonical payload bytes).
-6. §6.2 still shows `object_key` and `upload_url` in the Sync Agent claim response. Replace with opaque `job_handle` and scoped `upload_authorization`; keep R2 key and signed URL control behind the Worker boundary.
-7. §9 repeats the old open question about local token verification vs server call. Reconcile it with IA-02 and preserve offline grace as an owner decision.
-8. The sentence in §4.1 “same key ... returns the stored reservation (any state)” plus IA-05 “if reservation expires, re-reserve” needs one unambiguous rule: terminal EXPIRED/RELEASED stays terminal; a new authorization uses a new idempotency key. Do not silently issue a new reservation under the old terminal identity.
-
-These are documentation consistency corrections, not a request to change the already passing local prototype behavior without tests.
-
-## IA-09..IA-11 — Windows proposal and cross-agent review
-
-Windows supplies a detailed **PROPOSED** snapshot/download contract in `docs/research/M3_WINDOWS_INTEGRATION_CONTRACT.md`:
-
-- Customer projection: one `catalog_records` table; `record_id` sole unique key; SHA non-unique; six B-tree indexes plus unicode61/trigram FTS5.
-- Stable local order `(part_key_norm, record_id)`; disjoint shard membership validated using record_id ranges.
-- Manifest: UTF-8 no BOM, fixed property template, no embedded self-hash, out-of-band hash over exact bytes, RFC3339 UTC timestamps and integer numbers.
-- Container: ZIP, one `shard-NNNNN.sqlite` entry, Deflate method 8; Zstd disabled.
-- Download URL held in memory; opaque IDs persisted; HTTPS/host allow-list/redirect blocking; verify .part size/SHA before atomic rename.
-
-These decisions have **not yet been jointly approved by Backend and Cloudflare**. Required closure:
-
-| ID | Open point | Required action |
+| ID | Current documented rule | Remaining qualification |
 |---|---|---|
-| IA-09 | Customer SQLite projection, sort/shard, manifest canonical bytes and ZIP semantics. | Backend and Cloudflare explicitly mark each field/layout/rule AGREED or CHANGE REQUIRED. Windows parser still has a GAP: duplicate and unknown manifest properties are not rejected. |
-| IA-10 | Windows proposes `@edz-file:` as cross-system canonical `filename_key_v1`; existing Backend/D1 representation was previously observed without this prefix. | Backend + Cloudflare must decide canonical representation and a backward-compatible read/write migration. No silent M1 key rewrite. |
-| IA-11 | `payload_ref`, snapshot auth/paging/watermark, download URL type (SigV4 vs opaque), exact allowed hosts, required headers and TTL remain open. | Cloudflare must specify transport-facing DTO values; Backend must review reservation coupling; Windows must validate allow-list behavior from mock fixtures. |
+| IA-01 License Key refresh | Explicit License Key re-entry is default; OS-vault persistence requires an owner decision. No silent persistence. | OWNER DECISION: whether to approve optional OS-vault persistence. |
+| IA-02 Revocation / outage | Activation, reserve, commit and release always call License Server. Read-only catalogue may locally validate an unexpired token (maximum 1 hour). Downloads fail closed on License Server outage; offline grace defaults to zero. | Worker is not deployed; cross-system revocation and outage tests remain mock-only. Offline grace is OWNER DECISION. |
+| IA-03 Quota | `3 / 86400` is explicitly illustrative only. | Quota tiers/window remain OWNER DECISIONS. |
+| IA-04 Device ID | Device identity and rebind/lost-device behavior are OWNER DECISIONS. | No device-rebind policy may be enabled without owner approval. |
+| IA-05 Reservation | COMMITTED / RELEASED / EXPIRED are terminal. Replaying a terminal key returns the same terminal state; new authorization after RELEASED/EXPIRED needs a new idempotency key. Ambiguous commit retries the same reservation + SHA/size. Signed URL TTL must be shorter than remaining reservation lifetime. | Needs Worker/Backend integration tests against the same state machine; exact URL expiry semantics remain IA-11. |
+| IA-06 Event identity | Versioned `ev2_` ID from canonical UTF-8 JSON bytes and a length-prefixed tuple including operation + payload SHA; entity/revision tuple conflicts are rejected. Limits: 64 KiB payload / 500 events. | Worker must prove byte-identical cross-language ingestion and tuple-conflict behavior before route activation. |
+| IA-07 Cache fill | Agent receives opaque `job_handle` + scoped one-object `upload_authorization`; no raw R2 `object_key` or bucket credentials. | Actual Worker authorization endpoint/headers/expiry remain proposed, no live R2 operation. |
+| IA-08 Snapshot barrier | On `503 SNAPSHOT_BUILD_IN_PROGRESS`, outbox remains PENDING, checkpoint unchanged, Retry-After honored, same event IDs and exact payload bytes replayed; lost fence aborts and no READY. | HTTP/Worker/builder end-to-end remains unrun; prototype/mock evidence only. |
 
-## Cloudflare candidate conformance work (not frozen)\n\n- Snapshot wire manifest candidate: `docs/proposals/d1-r2-v0.3/M3_SNAPSHOT_WIRE_CONTRACT_CANDIDATE.md`; strict validator + malformed-input corpus (18 tests) are separate from the old registry manifest and do not replace it.\n- Filename key compatibility candidate: `src/catalog/filename-key-v1.ts` proves a wire `@edz-file:` representation can map to the historical prefixless D1 index without rewriting M1 rows. It is not wired into `CatalogRepository` until Backend explicitly approves.\n- Candidate CI status must be read from the latest workflow run for the branch; never infer success from an earlier commit.\n\n## IA-12 — Client version
+The Backend protocol no longer contains the obsolete local-token/server-call open question, the old `ev_<hash>` identity example, the raw cache-job `object_key`/URL claim DTO, or the literal quota sample. Coordinator changes are **not** an AGENT-02 approval; Issue #6 requests an explicit review.
 
-The catalog-client-version policy remains DRAFT/default-deny with an empty active supported-client list. Tool 0.7.3 remains a product version, not an assigned catalog client version. No real Tool release is supported until its client integration is qualified and an owner-reviewed mapping is supplied.
+## Snapshot wire-manifest candidate — Cloudflare
+
+**Status: CANDIDATE / NOT FROZEN.** Files:
+- `cloudflare/edz-edge-worker/src/snapshot/wire-manifest.ts`
+- `cloudflare/edz-edge-worker/tests/snapshot-wire-manifest.test.ts`
+- `docs/proposals/d1-r2-v0.3/M3_SNAPSHOT_WIRE_CONTRACT_CANDIDATE.md`
+
+Candidate properties:
+- Fixed ordered top-level and shard properties; compact UTF-8 JSON, no BOM/whitespace/trailing content.
+- No embedded manifest self-hash; trusted expected SHA-256 is supplied out-of-band and checked on exact received bytes before parsing.
+- Duplicate keys (including escaped-equivalent names), unknown/missing fields, wrong types, non-integer numbers, bad timestamps and invalid UTF-8 rejected.
+- Schema version 3 only; JSON nesting max 32.
+- Provisional ceilings: manifest 2 MiB, 2,048 shard descriptors. These are defensive implementation limits, not approved capacity commitments.
+- ZIP archive / Deflate method 8; single `shard-NNNNN.sqlite` entry. Wire codec literal candidate: `zip-deflate`. Zstd remains disabled.
+- `payload_ref` is an opaque API reference, not a URL, R2 key or numeric-only sequence.
+- The candidate remains parallel to the old registry manifest. No Worker route, registry wiring or catalogue SQL integration is made.
+
+CI evidence for the source/test follow-up is recorded above. CI does **not** validate remote D1/R2 or deploy the Worker.
+
+## Windows IA-09..IA-11 candidate and parser correction
+
+Windows contract source: `docs/research/M3_WINDOWS_INTEGRATION_CONTRACT.md`.
+
+Windows proposal:
+- Customer shard contains only the `catalog_records` projection, not operational M1 tables.
+- `record_id` is the only unique record key; SHA remains non-unique.
+- Six B-tree indexes and FTS5 unicode61/trigram; local search order `(part_key_norm, record_id)`; shard membership must be disjoint by record_id ranges.
+- Manifest exact bytes/property order match the candidate above; no embedded self-hash.
+- ZIP archive has exactly one `shard-NNNNN.sqlite` entry, Deflate method 8.
+- Download URL stays memory-only; opaque IDs persist; HTTPS/host allow-list/redirect restrictions and size/SHA verification before atomic rename.
+
+Coordinator parser correction was applied on the existing Windows branch:
+- `5db77fd`: strict `SnapshotManifest.Parse(bytes, trustedSha256)` implementation and initial parser corpus.
+- `4fda4e1`: fixes the property-order mutation regression input.
+- `367319c`: updates Windows contract note.
+- `d961e58`: bind ZIP entry name to manifest shard number and enforce TypeScript-compatible safe-integer ceilings.
+- `a369eef`: enforce opaque payload references in the Windows parser and fixtures.
+- `141386a`: finish fixture-key migration and update documentation.
+
+Current parser candidate:
+- Verifies trusted SHA-256 over exact received bytes **before** strict UTF-8 decode/parse; rejects BOM.
+- Rejects duplicate keys (including Unicode-escaped equivalents), unknown/missing fields, wrong types, decimal/exponent numeric forms, non-canonical property order/whitespace, malformed timestamps, trailing JSON and nesting >32.
+- Accepts schema version 3 only; provisional limits 2 MiB / 2,048 descriptors; numeric fields stay within JavaScript safe-integer range (`9007199254740991`).
+- Requires contiguous shard numbering, matching total rows/bytes, lower-case SHA, opaque non-numeric `payload_ref`, and wire codec `zip-deflate` (legacy raw deflate remains only explicit test compatibility).
+- Before extracting ZIP, checks exactly one entry, Deflate method 8, and exact member name `shard-{number:D5}.sqlite`.
+
+**Test status:** the harness now defines 21 parser cases (S-P01..S-P21) plus S-20 for mismatched ZIP member name. The new Windows code/tests have **not been compiled or executed in this coordinator environment**. The historic 77/77 and EPLAN probe refer to the earlier baseline `7876be8`, not to these parser changes. AGENT-01 has been asked to run the standalone net48 harness and report PASS/FAIL/SKIP; until that happens, this is an implementation candidate, not verified PASS evidence.
+
+## IA-10 filename-key source-of-truth discrepancy
+
+The source audit found a concrete inconsistency:
+1. `migrations/d1/0001_catalog_m1.sql` documents the physical `filename_key_v1` column as `NFC + lower()`, with no sentinel.
+2. Backend API DTO field table described `NFC + lower`, but its sample catalogue response emitted `@edz-file:`.
+3. Windows contract declares `@edz-file:` as the cross-system canonical prefix.
+
+Proposed no-rewrite compatibility mapping:
+- Physical M1/D1 index stays prefixless: `NFC(basename).lower()`.
+- Customer wire/API projection adds `@edz-file:`.
+- Incoming wire prefix search strips only the sentinel before using the historical D1 index.
+- No M1 data rewrite or index migration.
+
+Backend DTO description has been updated by coordinator commit `a3e52ce` to describe the prefixed wire value while retaining the prefixless internal storage proposal. Backend and Windows explicit review is still pending. Cloudflare helper remains **NOT WIRED** into `CatalogRepository` SQL until that review is received.
+
+## IA-11 remaining download / snapshot transport decisions
+
+Still not agreed across workstreams:
+- Exact download URL representation (SigV4 URL vs opaque Worker-resolved reference).
+- Allowed host set, required headers, TTL and redirect rules.
+- Binding of signed URL lifetime to remaining reservation time and refresh behavior.
+- Authenticated transport binding of the out-of-band manifest SHA.
+- Snapshot export auth, bounded page DTO, opaque watermark and `payload_ref` resolution endpoint.
+- Exact Worker-scoped one-object cache-fill upload authorization DTO.
+
+## IA-12 — Client version
+
+The supported-client policy remains DRAFT/default-deny with an empty active list. Tool 0.7.3 is a product version, not an assigned catalog client version. The current Tool is not yet a supported catalogue client.
 
 ## Cross-workstream acceptance gate
 
-Before DTO freeze or runtime integration, all items below must pass:
-
-- The Backend protocol's normative sections and its IA summary express identical rules (see consistency findings above).
-- Backend and Cloudflare continue consuming the same byte-identical session/HMAC vectors; negative tests cover query mutation and percent-encoding.
-- Backend event-v2 identity, tuple-conflict and batch/payload limits are reflected in the Worker ingestion contract and tests.
-- Snapshot 503/outbox tests prove pending/checkpoint/retry semantics; a stale fence cannot publish READY.
-- Backend + Cloudflare approve the Windows SQLite projection, manifest canonicalization, ZIP member naming, `filename_key_v1` normalization and download DTO.
-- Windows rejects duplicate/unknown manifest properties and passes malformed-manifest, interrupted-stage and old-catalog-preservation tests.
-- Add-in lifecycle, MSI upgrade/rollback and actual EPLAN catalog E2E must be qualified before Tool runtime/installer integration is released.
+Before DTO freeze or runtime integration:
+- Backend reviews and signs off the corrected protocol document and shared vector semantics.
+- Backend + Cloudflare + Windows agree on `filename_key_v1` wire/storage mapping without M1 rewrite.
+- All parties confirm schema v3, exact canonical manifest bytes, external hash binding, ZIP-Deflate, ZIP entry naming and provisional capacity limits.
+- Windows runs the updated net48 parser/bootstrap test harness and records actual PASS/FAIL/SKIP; historic baseline results must not be used as evidence for new code.
+- Backend/Worker/Windows agree the IA-11 download and cache-fill DTOs, URL TTL/headers/host strategy and reservation coupling.
+- Snapshot barrier/outbox and builder fence behavior pass cross-system mock integration.
+- Add-in unload/reload, MSI upgrade/rollback and actual EPLAN catalogue E2E remain NOT RUN and must be qualified before any Tool runtime/installer release.
 
 ## Owner decisions still required
 
-- License Key refresh UX: explicit re-entry or approve OS-vault persistence.
+- Optional OS-vault License Key persistence (default transient re-entry).
 - Quota tiers and rolling window.
-- Device ID semantics and device re-binding/lost-device policy.
-- Offline grace (default 0).
-- Minimum catalog client version and activation of any supported-client matrix entry. Keep the matrix default-deny until approved.
+- Device ID semantics / rebind / lost-device policy.
+- Offline grace beyond zero.
+- Minimum supported catalog client version and activation of any supported-client entry.
 
 ## Safety boundary
 
-Local SQLite, synthetic vectors, mock Worker and GitHub documentation/tests only. No paid Cloudflare resource creation, billing mutation, remote D1/R2 operation, Worker deployment, route/domain/secret mutation, Telegram live access, production License Server, real License Key, Tool runtime/installer modification, release or main merge is authorized or performed.
+Coordinator edits and evidence are limited to GitHub branches/docs/tests and local/mock CI. No paid Cloudflare resources, billing changes, remote D1/R2 operations, Worker deployments, route/domain/secret changes, Telegram live access, production License Server, real License Keys, Tool runtime/installer modifications, releases or main merges have been performed or authorized.
