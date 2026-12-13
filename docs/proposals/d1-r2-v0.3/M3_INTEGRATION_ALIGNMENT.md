@@ -6,7 +6,7 @@ Last reviewed: 2026-12-13 (UTC).
 
 ## Current remote baselines
 
-- Cloudflare: `agent/m3-cloudflare-d1-workers-r2` @ `f22e1c07ce0490cc584bb08b5f7667f0bb249821`.
+- Cloudflare: `agent/m3-cloudflare-d1-workers-r2` current docs HEAD `31eb1bd63d5cf784050f6d5633b366c5793d2126`; latest code/test HEAD `e15f9a19ae929c5fb0fbf3c75b52b3c97a9a2dd3`.
 - Backend: `agent/m3-license-server-telegram-sync` @ `6e331d9954a1e91f8fb82899f2d46392645d0275`.
 - Windows: `agent/m3-windows-catalog-client` @ `7876be8e4ab0d59c1e823cf842e69ef5fab5d000`.
 
@@ -14,7 +14,7 @@ Last reviewed: 2026-12-13 (UTC).
 
 | Workstream | Evidence | Review status |
 |---|---|---|
-| Cloudflare | Shared session/HMAC vector consumer and raw-request verification. GitHub Actions run [49118442141](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49118442141) completed SUCCESS. Local D1/Miniflare only. | Accepted as local CI evidence; not remote D1/R2 evidence. |
+| Cloudflare | Shared session/HMAC vector consumer; strict Windows-proposed snapshot manifest candidate; filename-key compatibility mapping candidate. Latest code CI [49130853094](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49130853094) completed SUCCESS on `e15f9a1`: typecheck + 14 Vitest files PASS, local Miniflare migrations and snapshot write-barrier/nonce conformance PASS. | Accepted as local candidate evidence only; no remote D1/R2 evidence and no registry/runtime wiring. |
 | Backend | Corrective commit `6e331d9`; protocol IA-01..IA-08; shared vector; 50/50 Agent-reported SQLite/mock tests (7 vectors + 18 Sync + 20 License + 5 integration). | Accepted as prototype evidence, subject to protocol-document consistency review below. No backend Actions run was present when checked. |
 | Windows | Consolidated commit `7876be8`; contract note; 77/77 Agent-reported tests. EPLAN 2022.0.3 x64 probe twice: native resolution/FTS5, x86 DLL rejection, swap locking and restart repeatability. | Accepted as Windows prototype evidence. Add-in unload/reload, MSI upgrade/rollback and EPLAN catalog E2E remain NOT RUN. |
 
@@ -66,7 +66,7 @@ These decisions have **not yet been jointly approved by Backend and Cloudflare**
 | IA-10 | Windows proposes `@edz-file:` as cross-system canonical `filename_key_v1`; existing Backend/D1 representation was previously observed without this prefix. | Backend + Cloudflare must decide canonical representation and a backward-compatible read/write migration. No silent M1 key rewrite. |
 | IA-11 | `payload_ref`, snapshot auth/paging/watermark, download URL type (SigV4 vs opaque), exact allowed hosts, required headers and TTL remain open. | Cloudflare must specify transport-facing DTO values; Backend must review reservation coupling; Windows must validate allow-list behavior from mock fixtures. |
 
-## Cloudflare candidate conformance work (not frozen)\n\n- Snapshot wire manifest candidate: `docs/proposals/d1-r2-v0.3/M3_SNAPSHOT_WIRE_CONTRACT_CANDIDATE.md`; strict validator + malformed-input corpus are separate from the old registry manifest and do not replace it.\n- Filename key compatibility candidate: `src/catalog/filename-key-v1.ts` proves a wire `@edz-file:` representation can map to the historical prefixless D1 index without rewriting M1 rows. It is not wired into `CatalogRepository` until Backend explicitly approves.\n- Candidate CI status must be read from the latest workflow run for the branch; never infer success from an earlier commit.\n\n## IA-12 — Client version
+## Cloudflare candidate conformance work (not frozen)\n\n- Snapshot wire manifest candidate: `docs/proposals/d1-r2-v0.3/M3_SNAPSHOT_WIRE_CONTRACT_CANDIDATE.md`; strict validator + malformed-input corpus (18 tests) are separate from the old registry manifest and do not replace it.\n- Filename key compatibility candidate: `src/catalog/filename-key-v1.ts` proves a wire `@edz-file:` representation can map to the historical prefixless D1 index without rewriting M1 rows. It is not wired into `CatalogRepository` until Backend explicitly approves.\n- Candidate CI status must be read from the latest workflow run for the branch; never infer success from an earlier commit.\n\n## IA-12 — Client version
 
 The catalog-client-version policy remains DRAFT/default-deny with an empty active supported-client list. Tool 0.7.3 remains a product version, not an assigned catalog client version. No real Tool release is supported until its client integration is qualified and an owner-reviewed mapping is supplied.
 
