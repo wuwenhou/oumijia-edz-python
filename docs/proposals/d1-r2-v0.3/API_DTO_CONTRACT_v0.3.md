@@ -10,7 +10,7 @@
 ## 1. Conventions
 
 - Base path: `/api/v1`.
-- JSON, UTF-8. Timestamps are ISO-8601 UTC strings.
+- JSON, UTF-8. Timestamps are ISO-8601 UTC strings. All integer-valued JSON DTO fields (including `size_bytes`, `record_count`, `total_bytes`, `row_count`, `shard_number`, `event_count`, `entity_revision` and schema/version counters) must be represented as exact integers within JavaScript's safe-integer range (`abs(value) <= 9007199254740991`). Floats, booleans used as numbers and out-of-range integer values are invalid; each field retains its own positive/non-negative constraints.
 - Customer activation uses the single OUMIJIA License Key. After activation, `Authorization: Bearer <session_token>` carries the short-lived License Server session token; there is no separate customer API key. License Key persistence is transient/re-entry by default; OS-vault persistence requires an explicit owner decision.
 - Once catalog integration exists, every catalog API request also carries `X-OUMIJIA-Catalog-Client-Version: MAJOR.MINOR.PATCH.BUILD` in canonical form. No client or Worker implements this header yet; it is a proposal.
 - Idempotency: mutating calls accept `Idempotency-Key` header (required for download creation).
