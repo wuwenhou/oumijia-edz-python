@@ -6,7 +6,7 @@ Last reviewed: 2026-12-13 (UTC).
 
 ## Current remote baselines
 
-- Cloudflare: `agent/m3-cloudflare-d1-workers-r2` current docs HEAD `31eb1bd63d5cf784050f6d5633b366c5793d2126`; latest code/test HEAD `e15f9a19ae929c5fb0fbf3c75b52b3c97a9a2dd3`.
+- Cloudflare: `agent/m3-cloudflare-d1-workers-r2`; latest code/test HEAD validated by CI `e15f9a19ae929c5fb0fbf3c75b52b3c97a9a2dd3` (alignment docs are updated on the same branch).
 - Backend: `agent/m3-license-server-telegram-sync` @ `6e331d9954a1e91f8fb82899f2d46392645d0275`.
 - Windows: `agent/m3-windows-catalog-client` @ `7876be8e4ab0d59c1e823cf842e69ef5fab5d000`.
 
