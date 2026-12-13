@@ -42,6 +42,16 @@ After the CI-validated code/test baseline `e15f9a1`, the Cloudflare candidate re
 
 The snapshot-manifest test file now contains 24 cases (18 prior + 3 parser-hardening + 3 schema/resource-boundary cases). The candidate validator accepts schema version 3 only and currently caps the manifest at 2 MiB / 2,048 shards; these are proposed implementation ceilings awaiting Backend/Windows capacity review. These follow-up tests have **not yet been executed in GitHub Actions or a local checkout**; the last verified CI remains run `49130853094` on `e15f9a1`. Treat this as a code candidate pending test execution, not as new PASS evidence.
 
+## Filename-key source-of-truth discrepancy (source audit)
+
+A source-level review confirms that the prefix question is a real document/schema inconsistency, not just a difference in implementation terminology:
+
+1. `migrations/d1/0001_catalog_m1.sql` defines `catalog_artifacts.filename_key_v1 TEXT NOT NULL` with the comment `NFC + lower(), frozen`; it does not include the `@edz-file:` sentinel in that storage description.
+2. `docs/proposals/d1-r2-v0.3/API_DTO_CONTRACT_v0.3.md` describes the field table as `NFC + lower, informational`, while its sample catalogue response emits `@edz-file:example.edz`.
+3. Windows' `docs/research/M3_WINDOWS_INTEGRATION_CONTRACT.md` says `@edz-file:` is the cross-system canonical prefix and describes it as frozen M1.
+
+The Cloudflare candidate deliberately preserves the M1 prefixless D1 index and applies the sentinel only at the public wire boundary. This matches the physical column description while preserving the Windows/API sample wire value, and avoids rewriting old M1 rows. It remains a compatibility proposal: Backend must approve the storage/wire distinction and Windows must confirm its parser/provider expects the prefixed DTO. Do not connect the helper to `CatalogRepository` SQL before that explicit agreement.
+
 ## Protocol-document consistency findings
 
 The Backend protocol is still labelled DRAFT, correctly. However, several earlier normative examples/sections remain inconsistent with its new IA alignment section and must be reconciled before anyone treats the document as a single source of truth:
