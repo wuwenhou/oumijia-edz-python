@@ -118,7 +118,7 @@ Deterministic sequence:
 
 Step 3 must not use `v_catalog_downloadable`: a `PENDING_CACHE` blob is searchable but not downloadable, so checking downloadability first would make step 5 unreachable. Availability is evaluated before the License Server reservation, so a cache-pending or unavailable request never holds quota, and a license denial never takes precedence over `CACHE_PENDING`.
 
-Error precedence is exactly the numbered order above: a request that fails an earlier step never reports a later error. Retrying the same `Idempotency-Key` returns the stored outcome (same `download_id`, no second reservation); it never re-charges.
+Error precedence is exactly the numbered order above: a request that fails an earlier step never reports a later error. Retrying the same `Idempotency-Key` returns the stored outcome (same `download_id`, no second reservation); it never re-charges. If the associated License Server reservation is `EXPIRED`, the replay returns terminal `410 RESERVATION_EXPIRED`; a new authorization requires a new download request with a new `Idempotency-Key`.
 
 ### 6.2 Presigned URL
 When authorized, the create call, or `GET /api/v1/downloads/{id}` once `state=DOWNLOADING`, returns:
@@ -128,7 +128,7 @@ When authorized, the create call, or `GET /api/v1/downloads/{id}` once `state=DO
   "expected_sha256": "<64hex>", "expected_size_bytes": 123456,
   "content_disposition_filename": "example.edz" }
 ```
-If the URL expired, `GET` issues a fresh URL under the **same** reservation (no new quota hold). The URL is a bearer secret: returned once, never stored in D1, snapshots, logs or download history, never forwarded across an unapproved redirect.
+If the signed URL expired while its reservation remains `RESERVED`, `GET` may issue a fresh URL under the **same** reservation, without another quota hold; the new URL TTL must be strictly shorter than the reservation's remaining lifetime. If the reservation itself is `EXPIRED`, the gateway returns `410 RESERVATION_EXPIRED` and must not issue a URL or revive that reservation. A new download authorization requires a new `Idempotency-Key`. The URL is a bearer secret: returned once, never stored in D1, snapshots, logs or download history, never forwarded across an unapproved redirect.
 
 ### 6.3 Completion
 `POST /api/v1/downloads/{id}/commit` `{ "sha256": "<64hex>", "size_bytes": 123456 }`
@@ -217,7 +217,7 @@ Expiry and recovery: a cursor is invalid when it is expired, unknown, bound to a
 | NOT_DOWNLOADABLE | 409 | no |
 | IDEMPOTENCY_CONFLICT | 409 | no |
 | SNAPSHOT_REQUIRED | 410 | no (fetch snapshot) |
-| RESERVATION_EXPIRED | 410 | yes (new reservation) |
+| RESERVATION_EXPIRED | 410 | yes (new download authorization with a new `Idempotency-Key`) |
 | RATE_LIMITED | 429 | yes (after `retry_after`) |
 | CACHE_PENDING | 503 | yes |
 | TEMPORARILY_UNAVAILABLE | 503 | yes |

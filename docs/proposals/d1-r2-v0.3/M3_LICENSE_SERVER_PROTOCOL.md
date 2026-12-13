@@ -108,7 +108,7 @@ Response `200`:
 - Replaying the same SHA/size after `COMMITTED` is idempotent; different values after commit → `COMMIT_CONFLICT`.
 - An ambiguous commit must be retried against the **same reservation ID** with the identical SHA/size. Never create a second reservation merely because the commit response was lost.
 - Expired reservation → state `EXPIRED`, `RESERVATION_EXPIRED`, including when an earlier reserve replay or sweeper already marked it expired; an already `EXPIRED` row must not be reported as generic `RESERVATION_NOT_ACTIVE`. A `RELEASED` row remains `RESERVATION_NOT_ACTIVE`. An expired reservation cannot be revived by replaying the old idempotency key.
-- The client SHA/size report is an **assertion**: it does not prove EPLAN import or long-term retention.
+- The client SHA/size report is an **assertion**: it does not prove EPLAN import or long-term retention. The License Server's internal HTTP API maps `RESERVATION_EXPIRED` to `409` (state conflict); the customer-facing Worker must translate an expired download reservation to `410 RESERVATION_EXPIRED`. This is an API-boundary translation, not a change to the internal state code. `RESERVATION_NOT_ACTIVE` for a `RELEASED` row remains an internal `409` and must not be relabeled as expiry.
 
 ### 4.3 Release
 
@@ -179,7 +179,7 @@ The Agent must never receive or persist a raw R2 `object_key`, bucket path, acco
 | `UNKNOWN_RESERVATION` | 404 | not found |
 | `IDEMPOTENCY_CONFLICT` | 409 | same key, different payload |
 | `COMMIT_CONFLICT` | 409 | different values after commit |
-| `RESERVATION_NOT_ACTIVE` / `RESERVATION_EXPIRED` | 409 | not live |
+| `RESERVATION_NOT_ACTIVE` / `RESERVATION_EXPIRED` | 409 | internal License Server API: RELEASED / EXPIRED state conflict; customer gateway translates only EXPIRED to 410 |
 | `CANNOT_RELEASE_COMMITTED` | 409 | committed reservation |
 | `HASH_MISMATCH` | 422 | client SHA/size differs from expected |
 | `QUOTA_EXHAUSTED` | 429 | owner-configured window limit reached |
