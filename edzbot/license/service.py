@@ -23,6 +23,7 @@ from . import keys
 AUDIENCE = "edz-catalog"
 SESSION_TTL_SECONDS = 3600
 RESERVATION_TTL_SECONDS = 900
+MAX_SAFE_JSON_INTEGER = 9_007_199_254_740_991
 
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS plans(
@@ -256,7 +257,7 @@ class LicenseService:
             raise LicenseError("INVALID_VERSION_ID")
         if not isinstance(sha256, str) or len(sha256) != 64 or any(c not in "0123456789abcdef" for c in sha256):
             raise LicenseError("INVALID_SHA256")
-        if type(size) is not int or size <= 0:
+        if type(size) is not int or not 1 <= size <= MAX_SAFE_JSON_INTEGER:
             raise LicenseError("INVALID_SIZE")
 
     def reserve(self, claims, version_id, idempotency_key, expected_sha256, expected_size_bytes):
@@ -307,7 +308,7 @@ class LicenseService:
         raise LicenseError("QUOTA_EXHAUSTED", quota_detail)
 
     def commit(self, reservation_id, device_hash, reported_sha256, reported_size_bytes):
-        if type(reported_size_bytes) is not int or reported_size_bytes <= 0:
+        if type(reported_size_bytes) is not int or not 1 <= reported_size_bytes <= MAX_SAFE_JSON_INTEGER:
             raise LicenseError("INVALID_SIZE")
         if not isinstance(reported_sha256, str) or len(reported_sha256) != 64 or any(c not in "0123456789abcdef" for c in reported_sha256):
             raise LicenseError("INVALID_SHA256")

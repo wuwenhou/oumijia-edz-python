@@ -95,6 +95,21 @@ class Reservations(LicenseBase):
     def reserve(self, key="idem-0001", *, version="ver-1", sha="a" * 64, size=1000):
         return self.svc.reserve(self.claims, version, key, sha, size)
 
+    def test_reservation_sizes_require_positive_safe_integers(self):
+        invalid_sizes = (0, -1, 1.5, True, 9_007_199_254_740_992)
+        for size in invalid_sizes:
+            with self.subTest(reserve_size=size):
+                with self.assertRaises(LicenseError) as ctx:
+                    self.reserve(key=f"bad-{len(str(size)):04d}", size=size)
+                self.assertEqual(ctx.exception.code, "INVALID_SIZE")
+
+        row = self.reserve(key="size-valid", version="size-valid")
+        for size in invalid_sizes:
+            with self.subTest(commit_size=size):
+                with self.assertRaises(LicenseError) as ctx:
+                    self.svc.commit(row["reservation_id"], self.claims["dev"], "a" * 64, size)
+                self.assertEqual(ctx.exception.code, "INVALID_SIZE")
+
     def test_reserve_commit_release(self):
         row = self.reserve()
         self.assertEqual(row["state"], "RESERVED")

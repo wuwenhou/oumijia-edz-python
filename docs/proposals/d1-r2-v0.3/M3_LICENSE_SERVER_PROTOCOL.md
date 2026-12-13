@@ -89,7 +89,7 @@ Response `200`:
   "expected_sha256": "...", "expected_size_bytes": 123456, "created_at": "...", "committed_at": null }
 ```
 
-- `expected_sha256`/`expected_size_bytes` come from the Worker's verified catalogue record. This is what makes a later commit check meaningful; without them the server could not verify the client report.
+- `expected_sha256`/`expected_size_bytes` come from the Worker's verified catalogue record. This is what makes a later commit check meaningful; without them the server could not verify the client report. `expected_size_bytes` and the client-reported `size_bytes` must be positive integers within the JavaScript safe-integer range (≤ `9007199254740991`).
 - The Worker must not issue an R2 URL before a successful reserve.
 - Same `(license, idempotency_key)` + same payload returns the existing reservation record and its **current state**. Before replay lookup, stale `RESERVED` rows with `expires_at <= now` are transitioned to `EXPIRED`, so a replay cannot return a semantically expired `RESERVED` row. If it is still `RESERVED`, the active reservation may be reused; if it is `COMMITTED`, `RELEASED` or `EXPIRED`, that terminal state is returned and is never silently re-reserved. Same key + different payload → `IDEMPOTENCY_CONFLICT`.
 - A new authorization after `RELEASED` or `EXPIRED` requires a fresh reserve request with a **new idempotency key**; the old terminal key must never be repurposed.
