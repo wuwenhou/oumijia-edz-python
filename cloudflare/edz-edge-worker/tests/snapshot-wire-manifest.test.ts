@@ -238,6 +238,15 @@ describe("Windows-proposed snapshot wire manifest candidate", () => {
     await expect(verifySnapshotWireManifest(bytes, await digest(bytes))).rejects.toThrow(/Zstd is disabled/);
   });
 
+  it("rejects raw deflate as a legacy-only codec, not a wire codec", async () => {
+    const bytes = rawFrom((value) => {
+      const shards = value.shards as Array<Record<string, unknown>>;
+      shards[0].codec = "deflate";
+    });
+    await expect(verifySnapshotWireManifest(bytes, await digest(bytes)))
+      .rejects.toThrow(/Only the proposed zip-deflate codec is accepted/);
+  });
+
   it("rejects row and payload total mismatches", async () => {
     const badRows = rawFrom((value) => { value.record_count = 4; });
     await expect(verifySnapshotWireManifest(badRows, await digest(badRows))).rejects.toMatchObject({ code: "ROW_COUNT_MISMATCH" });
