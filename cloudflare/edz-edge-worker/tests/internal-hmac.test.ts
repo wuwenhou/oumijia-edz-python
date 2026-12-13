@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  canonicalInternalHmacInput,
   signInternalRequest,
   verifyInternalHmacRequest,
   type InternalAuthDatabase,
@@ -100,6 +101,39 @@ describe("internal service HMAC", () => {
       DB: new FakeNonceDb(),
       INTERNAL_HMAC_SECRET: secret,
     }, { nowSeconds })).rejects.toThrow(/authentication failed/);
+  });
+
+  it("rejects a leading-zero timestamp even when its HMAC is otherwise valid", async () => {
+    const body = "{}";
+    const pathAndQuery = "/internal/v1/catalog/events";
+    const timestamp = "01800000000";
+    const nonce = "nonce-leading-0001";
+    const bodyHash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body)))]
+      .map((byte) => byte.toString(16).padStart(2, "0")).join("");
+    const canonical = canonicalInternalHmacInput("POST", pathAndQuery, timestamp, nonce, bodyHash);
+    const key = await crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    const signature = [...new Uint8Array(await crypto.subtle.sign("HMAC", key, canonical))]
+      .map((byte) => byte.toString(16).padStart(2, "0")).join("");
+    const request = new Request("https://edge.test" + pathAndQuery, {
+      method: "POST",
+      headers: {
+        "X-OUMIJIA-Timestamp": timestamp,
+        "X-OUMIJIA-Nonce": nonce,
+        "X-OUMIJIA-Signature": signature,
+      },
+      body,
+    });
+
+    await expect(verifyInternalHmacRequest(request, {
+      DB: new FakeNonceDb(),
+      INTERNAL_HMAC_SECRET: secret,
+    }, { nowSeconds })).rejects.toMatchObject({ code: "UNAUTHORIZED" });
   });
 
   it("accepts the previous secret only during an overlap configuration", async () => {

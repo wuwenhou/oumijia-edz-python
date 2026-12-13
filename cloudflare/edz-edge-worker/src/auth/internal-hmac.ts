@@ -110,7 +110,7 @@ export async function signInternalRequest(
   }
   const timestamp = String(input.nowSeconds ?? Math.floor(Date.now() / 1000));
   const nonce = input.nonce ?? encodeNonce(crypto.getRandomValues(new Uint8Array(18)));
-  if (!/^\d{1,12}$/.test(timestamp) || !NONCE_FORMAT.test(nonce)) {
+  if (!/^(?:0|[1-9][0-9]{0,11})$/.test(timestamp) || !NONCE_FORMAT.test(nonce)) {
     throw new InternalHmacError("INVALID_INTERNAL_AUTH_INPUT", "Internal signing inputs are invalid.", 400);
   }
   const digest = await sha256Hex(bodyBytes);
@@ -169,7 +169,7 @@ export async function verifyInternalHmacRequest(
   const nonce = request.headers.get("X-OUMIJIA-Nonce") ?? "";
   const signature = request.headers.get("X-OUMIJIA-Signature") ?? "";
   if (
-    !/^\d{1,12}$/.test(timestampHeader) ||
+    !/^(?:0|[1-9][0-9]{0,11})$/.test(timestampHeader) ||
     !NONCE_FORMAT.test(nonce) ||
     !SIGNATURE_FORMAT.test(signature)
   ) {
