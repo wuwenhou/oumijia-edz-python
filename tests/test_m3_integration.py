@@ -1,4 +1,6 @@
 """Local integration test: signed Worker -> License Server HTTP contract."""
+import hashlib
+import hmac
 import json
 import pathlib
 import tempfile
@@ -6,7 +8,7 @@ import unittest
 import urllib.error
 import urllib.request
 
-from edzbot.license.http_api import RequestSigner, start_server
+from edzbot.license.http_api import RequestSigner, canonical_signature_input, start_server
 from edzbot.license.service import LicenseService
 
 VER = "0.8.0.8"
@@ -83,6 +85,28 @@ class Integration(unittest.TestCase):
                                    {"session_token": token, "reason": "cancel"})
         self.assertEqual(status, 409)
         self.assertEqual(body["error"]["code"], "CANNOT_RELEASE_COMMITTED")
+
+    def test_leading_zero_timestamp_rejected_even_when_signature_is_valid(self):
+        path = "/internal/v1/licenses/activate"
+        payload = {"license_key": KEY, "device_id": "dev-00000001", "client_version": VER}
+        body = json.dumps(payload).encode()
+        timestamp = "01800000000"
+        nonce = "nonce-leading-0001"
+        canonical = canonical_signature_input("POST", path, timestamp, nonce, body)
+        signature = hmac.new(self.secret, canonical, hashlib.sha256).hexdigest()
+        headers = {
+            "X-OUMIJIA-Timestamp": timestamp,
+            "X-OUMIJIA-Nonce": nonce,
+            "X-OUMIJIA-Signature": signature,
+            "Content-Type": "application/json",
+        }
+        request = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=body,
+                                         headers=headers, method="POST")
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(request, timeout=10)
+        self.assertEqual(ctx.exception.code, 401)
+        error = json.loads(ctx.exception.read().decode())
+        self.assertEqual(error["error"]["code"], "UNAUTHORIZED")
 
     def test_unsigned_rejected(self):
         body = json.dumps({"x": 1}).encode()

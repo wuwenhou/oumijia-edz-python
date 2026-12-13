@@ -65,7 +65,7 @@ HMAC-SHA256 request signing with a dedicated shared secret (configured separatel
 UPPERCASE_METHOD + LF + RAW_PATH_AND_QUERY + LF + DECIMAL_TIMESTAMP + LF + NONCE + LF + LOWERCASE_HEX_SHA256_OF_EXACT_BODY_BYTES
 ```
 
-There is no trailing LF. `RAW_PATH_AND_QUERY` is the raw path and query as received by the HTTP server: preserve query order and percent-encoding exactly; do not decode, normalize, reorder or re-encode it before signature verification. `DECIMAL_TIMESTAMP` is ASCII base-10 Unix seconds without a sign or leading zeroes. `NONCE` is its exact ASCII value. The final HMAC is `hex(HMAC-SHA256(secret, canonical_bytes))`.
+There is no trailing LF. `RAW_PATH_AND_QUERY` is the raw path and query as received by the HTTP server: preserve query order and percent-encoding exactly; do not decode, normalize, reorder or re-encode it before signature verification. `DECIMAL_TIMESTAMP` is ASCII base-10 Unix seconds without a sign or leading zeroes, with a maximum of 12 digits. `NONCE` is its exact ASCII value. The final HMAC is `hex(HMAC-SHA256(secret, canonical_bytes))`.
 
 - Reject timestamps outside ±300 s and replayed nonces (`UNAUTHORIZED_STALE`, `UNAUTHORIZED_REPLAY`).
 - Secret rotation: accept the previous secret for a bounded overlap window; document the switch date.

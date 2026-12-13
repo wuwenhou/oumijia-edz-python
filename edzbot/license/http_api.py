@@ -91,7 +91,7 @@ class _Handler(BaseHTTPRequestHandler):
         timestamp = self.headers.get("X-OUMIJIA-Timestamp", "")
         nonce = self.headers.get("X-OUMIJIA-Nonce", "")
         signature = self.headers.get("X-OUMIJIA-Signature", "")
-        if not timestamp.isdigit() or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", nonce or "") or not re.fullmatch(r"[0-9a-f]{64}", signature or ""):
+        if not re.fullmatch(r"(?:0|[1-9][0-9]{0,11})", timestamp) or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", nonce or "") or not re.fullmatch(r"[0-9a-f]{64}", signature or ""):
             raise LicenseError("UNAUTHORIZED")
         if abs(self.clock() - int(timestamp)) > CLOCK_SKEW_SECONDS:
             raise LicenseError("UNAUTHORIZED_STALE")
