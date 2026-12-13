@@ -8,9 +8,9 @@ Last reviewed: 2026-12-14 (UTC).
 
 | Workstream | Branch HEAD | Latest coordinator/agent change |
 |---|---|---|
-| Cloudflare | `agent/m3-cloudflare-d1-workers-r2` @ `a4ec4fd7f83db76c3ca60c9ee49a84b0c2a92347` (code/test HEAD) | Added fail-closed catalogue `size_bytes` safe-integer validation; Actions run `49141117220` SUCCESS (116/116 tests). |
-| Backend | `agent/m3-license-server-telegram-sync` @ `098c9445c72a87a7b397a0c1baa19bd6a0330736` | Added standard public-repo GitHub Actions workflow; 60 tests + 31 subtests PASS on exact branch checkout. |
-| Windows | `agent/m3-windows-catalog-client` @ `4653ff1da27e827b89728d7997f3cd889c37b075` | Strict parser candidate aligned with `zip-deflate`, non-empty snapshots and safe aggregate totals; 25 parser cases / S-20 ZIP-member test; net48 build/harness still NOT RUN. |
+| Cloudflare | `agent/m3-cloudflare-d1-workers-r2` @ `82fe9b1f31992efd8cbc23a81b3cd7f28b402afd` (matrix/docs HEAD; code/test `a4ec4fd`) | Catalogue size safe-integer guard; CI run `49141117220` PASS (116/116). |
+| Backend | `agent/m3-license-server-telegram-sync` @ `098c9445c72a87a7b397a0c1baa19bd6a0330736` | Code/test HEAD `8c1750e`; standard public-repo CI run `49142247328` PASS (60 tests + 31 subtests); `098c944` adds workflow. |
+| Windows | `agent/m3-windows-catalog-client` @ `a3f2bdc232e922a9b161fc6dac2b8e61f9270019` (docs HEAD; parser source/test `4653ff1`) | Strict parser: 25 cases + S-20; URL/reservation expiry guidance clarified. Net48 x64 build/harness still NOT RUN. |
 
 No branch was merged to `main`.
 
@@ -19,7 +19,7 @@ No branch was merged to `main`.
 | Workstream | Verified / reported evidence | Current qualification |
 |---|---|---|
 | Cloudflare | GitHub Actions run [49141117220](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49141117220) completed SUCCESS on `a4ec4fd`: **14/14 Vitest files, 116/116 tests**, TypeScript typecheck, migration-copy check, local Miniflare migrations and snapshot write-barrier/nonce conformance all PASS. Catalog tests validate D1 `size_bytes` as positive safe integers. | CI/local emulator only; no remote D1/R2, live route or deployment evidence. |
-| Backend | GitHub Actions run [49142247328](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49142247328) SUCCESS on checkout `098c944` (code HEAD through `8c1750e`): **60 passed, 31 subtests passed** across License Server, Sync Agent, cross-language vectors and signed HTTP integration. | This is standard `ubuntu-latest` CI evidence for the current coordinator changes. It does not constitute AGENT-02 protocol acceptance or owner decisions; IA-09/10/11 remain open. No production service/deploy. |
+| Backend | GitHub Actions run [49142247328](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49142247328) SUCCESS on checkout `098c944` (code/test HEAD `8c1750e`): **60 passed, 31 subtests passed in 4.04s** over License Server, Sync Agent, vectors and signed HTTP integration. | Standard `ubuntu-latest` public-repository CI; no deployment. Test pass does not imply AGENT-02 protocol sign-off or owner decisions. |
 | Windows | Agent-reported 77/77 tests and EPLAN 2022.0.3 x64 probe at alignment baseline `7876be8`: native x64 resolution/FTS5, x86 DLL rejection, swap-lock behavior and repeatability. | New strict parser candidate is now committed through `4653ff1`, but its net48 build/harness has **NOT RUN / NOT VERIFIED**. It adds 25 parser cases (S-P01..S-P25) and S-20 ZIP-entry binding; request AGENT-01 to execute and report results. No Tool runtime/MSI integration. |
 
 ## IA-01..IA-08 — Backend protocol correction
@@ -32,8 +32,8 @@ The Backend protocol remains **DRAFT**. The coordinator's documentation-only cor
 | IA-02 Revocation / outage | Activation, reserve, commit and release always call License Server. Read-only catalogue may locally validate an unexpired token (maximum 1 hour). Downloads fail closed on License Server outage; offline grace defaults to zero. | Worker is not deployed; cross-system revocation and outage tests remain mock-only. Offline grace is OWNER DECISION. |
 | IA-03 Quota | `3 / 86400` is explicitly illustrative only. | Quota tiers/window remain OWNER DECISIONS. |
 | IA-04 Device ID | Device identity and rebind/lost-device behavior are OWNER DECISIONS. | No device-rebind policy may be enabled without owner approval. |
-| IA-05 Reservation | COMMITTED / RELEASED / EXPIRED are terminal. Stale RESERVED rows are expired before replay; late release remains EXPIRED; committing EXPIRED yields internal 409 `RESERVATION_EXPIRED`, while RELEASED yields 409 `RESERVATION_NOT_ACTIVE`. The customer API maps only expiry to 410. Reserve/commit sizes are positive JS-safe integers. | Worker must not issue URLs for EXPIRED; only renew URL for a still-RESERVED row with TTL shorter than remaining reservation lifetime. New authorization after expiry needs new Idempotency-Key. Public gateway translation remains unimplemented. |
-| IA-06 Event identity | Versioned `ev2_` ID, canonical UTF-8 JSON, ASCII object keys, JS-safe integers and a length-prefixed tuple; payload is a JSON object. Shared synthetic `catalog_event_v2` vector SHA is identical in Backend/Cloudflare and tested in both languages. | Cloudflare test CI PASS; Backend vector test execution pending. Worker event-ingestion endpoint is not implemented and must remain disabled pending cross-language endpoint/tuple-conflict tests. |
+| IA-05 Reservation | Terminal COMMITTED / RELEASED / EXPIRED; stale rows expire before replay; committing EXPIRED returns internal 409 `RESERVATION_EXPIRED`, RELEASED returns 409 `RESERVATION_NOT_ACTIVE`; public gateway translates only expiry to 410. URL may renew under same reservation only while RESERVED and TTL is shorter than remaining reservation lifetime. | Gateway translation/route is unimplemented. Windows must not refresh on generic 403/404/410; a distinct URL-expiry signal is still required under IA-11. |
+| IA-06 Event identity | `ev2_` uses canonical UTF-8 JSON, ASCII object keys, JS-safe integers and a length-prefixed tuple; shared `catalog_event_v2` vector is byte-identical and verified by both languages. | Backend suite CI PASS includes Python vector test; Cloudflare CI PASS includes TS vector test. Worker event-ingestion endpoint remains unimplemented/disabled. |
 | IA-07 Cache fill | Agent receives opaque `job_handle` + scoped one-object `upload_authorization`; no raw R2 `object_key` or bucket credentials. | Actual Worker authorization endpoint/headers/expiry remain proposed, no live R2 operation. |
 | IA-08 Snapshot barrier | On `503 SNAPSHOT_BUILD_IN_PROGRESS`, outbox remains PENDING, checkpoint unchanged, Retry-After honored, same event IDs and exact payload bytes replayed; lost fence aborts and no READY. | HTTP/Worker/builder end-to-end remains unrun; prototype/mock evidence only. |
 
@@ -88,7 +88,7 @@ Current parser candidate:
 - Requires contiguous shard numbering, matching total rows/bytes within the JavaScript safe-integer ceiling, lower-case SHA, opaque non-numeric `payload_ref`, a non-empty shard list and wire codec `zip-deflate`. Raw deflate is only a direct internal helper test, not a wire codec.
 - Before extracting ZIP, checks exactly one entry, Deflate method 8, and exact member name `shard-{number:D5}.sqlite`.
 
-**Test status:** the harness now defines 25 parser cases (S-P01..S-P25) plus S-20 for mismatched ZIP member name.
+**Test status:** the harness now defines 25 parser cases (S-P01..S-P25) plus S-20 for mismatched ZIP member name. Net48 x64 build/executable harness remains NOT RUN on parser source/test HEAD `4653ff1`; Windows docs-only URL-expiry clarification is at `a3f2bdc`.
 
 ## IA-10 filename-key source-of-truth discrepancy
 
@@ -103,14 +103,14 @@ Proposed no-rewrite compatibility mapping:
 - Incoming wire prefix search strips only the sentinel before using the historical D1 index.
 - No M1 data rewrite or index migration.
 
-Backend DTO description has been updated by coordinator commit `a3e52ce` to describe the prefixed wire value while retaining the prefixless internal storage proposal. Backend and Windows explicit review is still pending. Cloudflare helper remains **NOT WIRED** into `CatalogRepository` SQL until that review is received.
+Backend DTO description has been updated by coordinator commit `a3e52ce` to describe the prefixed wire value while retaining the prefixless internal storage proposal. Backend and Windows explicit approval remains pending. Cloudflare helper remains **NOT WIRED** into `CatalogRepository` SQL until that approval is received.
 
 ## IA-11 remaining download / snapshot transport decisions
 
 Still not agreed across workstreams:
 - Exact download URL representation (SigV4 URL vs opaque Worker-resolved reference).
 - Allowed host set, required headers, TTL and redirect rules.
-- Binding of signed URL lifetime to remaining reservation time and refresh behavior.
+- Binding of signed URL lifetime to remaining reservation time and refresh behavior, including a distinct URL-expiry signal; generic 403/404/410 must not trigger blind URL refresh. `RESERVATION_EXPIRED` is terminal and customer-facing 410; internal License Server uses 409.
 - Authenticated transport binding of the out-of-band manifest SHA.
 - Snapshot export auth, bounded page DTO, opaque watermark and `payload_ref` resolution endpoint.
 - Exact Worker-scoped one-object cache-fill upload authorization DTO.
