@@ -43,6 +43,28 @@ describe("Worker foundation routes", () => {
     expect(body.error.code).toBe("SESSION_AUTH_NOT_CONFIGURED");
   });
 
+  it("keeps customer download authorization and retrieval routes disabled", async () => {
+    const post = await worker.fetch(
+      request("/api/v1/downloads", "POST", {
+        Authorization: "Bearer synthetic-test-token",
+        "Idempotency-Key": "idem-disabled-route-01",
+        "Content-Type": "application/json",
+      }),
+      {} as TestEnv as never,
+    );
+    const postBody = await post.json() as { error: { code: string } };
+    expect(post.status).toBe(405);
+    expect(postBody.error.code).toBe("METHOD_NOT_ALLOWED");
+
+    const get = await worker.fetch(
+      request("/api/v1/downloads/download-opaque-01"),
+      {} as TestEnv as never,
+    );
+    const getBody = await get.json() as { error: { code: string } };
+    expect(get.status).toBe(404);
+    expect(getBody.error.code).toBe("NOT_FOUND");
+  });
+
   it("does not enable wildcard or unconfigured CORS", async () => {
     const response = await worker.fetch(
       request("/readyz", "OPTIONS", { Origin: "https://untrusted.example" }),
