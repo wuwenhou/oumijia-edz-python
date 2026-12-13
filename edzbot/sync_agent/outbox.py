@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import time
 
@@ -48,6 +49,7 @@ SCHEMA = (
 EVENT_IDENTITY_VERSION = "oumj-event-v2"
 MAX_PAYLOAD_BYTES = 65536
 MAX_BATCH_EVENTS = 500
+MAX_SAFE_JSON_INTEGER = 9_007_199_254_740_991
 
 
 class TransientError(Exception):
@@ -79,17 +81,27 @@ def canonical_payload(payload: dict) -> str:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def _reject_non_integer_numbers(value, path="payload"):
-    if isinstance(value, bool) or isinstance(value, int):
+def _validate_json_value(value, path="payload"):
+    """Accept only JSON values with integers exactly representable by JavaScript."""
+    if value is None or isinstance(value, (str, bool)):
+        return
+    if isinstance(value, int):
+        if abs(value) > MAX_SAFE_JSON_INTEGER:
+            raise ValueError(f"integer exceeds JavaScript safe-integer range at {path}")
         return
     if isinstance(value, float):
         raise ValueError(f"non-integer number at {path}: canonical events allow integers only")
     if isinstance(value, dict):
         for key, item in value.items():
-            _reject_non_integer_numbers(item, f"{path}.{key}")
-    elif isinstance(value, list):
+            if not isinstance(key, str):
+                raise ValueError(f"JSON object key must be a string at {path}")
+            _validate_json_value(item, f"{path}.{key}")
+        return
+    if isinstance(value, list):
         for index, item in enumerate(value):
-            _reject_non_integer_numbers(item, f"{path}[{index}]")
+            _validate_json_value(item, f"{path}[{index}]")
+        return
+    raise ValueError(f"unsupported non-JSON value at {path}: {type(value).__name__}")
 
 
 def _length_prefixed(fields):
@@ -115,12 +127,14 @@ class CatalogEvent:
             raise ValueError("invalid entity_type")
         if not isinstance(entity_id, str) or not entity_id:
             raise ValueError("invalid entity_id")
-        _reject_non_integer_numbers(payload)
+        if type(entity_revision) is not int or not 1 <= entity_revision <= MAX_SAFE_JSON_INTEGER:
+            raise ValueError("entity_revision must be a positive JavaScript-safe integer")
+        if not isinstance(payload, dict):
+            raise ValueError("event payload must be a JSON object")
+        _validate_json_value(payload)
         self.entity_type = entity_type
         self.entity_id = entity_id
-        self.entity_revision = int(entity_revision)
-        if self.entity_revision <= 0:
-            raise ValueError("invalid entity_revision")
+        self.entity_revision = entity_revision
         self.operation = operation
         self.payload_json = canonical_payload(payload)
         self.payload_bytes = self.payload_json.encode("utf-8")
@@ -287,7 +301,12 @@ def reconcile_source(source_reader, chat_ref, message_ref, part_index):
         return CatalogEvent("catalog_artifact", f"src:{chat_ref}:{message_ref}:{part_index}", 1, "UPSERT",
                             {"availability": "UNAVAILABLE", "reason": "SOURCE_FILE_MISSING"})
     sha, size = item["sha256"], item["size"]
-    if not isinstance(sha, str) or len(sha) != 64 or size <= 0:
+    if (
+        not isinstance(sha, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", sha)
+        or type(size) is not int
+        or not 1 <= size <= MAX_SAFE_JSON_INTEGER
+    ):
         raise SourceUnavailable("source identity not verified")
     return CatalogEvent("catalog_artifact", f"src:{chat_ref}:{message_ref}:{part_index}", 1, "UPSERT",
                         {"availability": "AVAILABLE", "sha256": sha, "size_bytes": size,

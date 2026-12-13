@@ -4,8 +4,8 @@ import tempfile
 import time
 import unittest
 
-from edzbot.sync_agent.outbox import (CatalogEvent, EventConflict, MockIngestionClient, Outbox, PermanentError,
-                                     SourceUnavailable, reconcile_source)
+from edzbot.sync_agent.outbox import (MAX_SAFE_JSON_INTEGER, CatalogEvent, EventConflict, MockIngestionClient,
+                                     Outbox, PermanentError, SourceUnavailable, reconcile_source)
 from edzbot.sync_agent.transfer import MockTransferAdapter, TransferError
 
 SHA = "a" * 64
@@ -113,6 +113,42 @@ class OutboxTests(OutboxBase):
         self.assertEqual(event.payload_json, '{"n":10,"title":"Máy khởi động"}')
         with self.assertRaises(ValueError):
             CatalogEvent("catalog_artifact", "a1", 1, "UPSERT", {"n": 1.5})
+
+    def test_entity_revision_requires_positive_safe_integer(self):
+        for revision in (0, -1, 1.5, "1", True, MAX_SAFE_JSON_INTEGER + 1):
+            with self.subTest(revision=revision):
+                with self.assertRaises(ValueError):
+                    CatalogEvent("catalog_artifact", "a1", revision, "UPSERT", {"name": "x.edz"})
+
+    def test_event_payload_requires_json_object_and_safe_json_values(self):
+        invalid_payloads = (
+            None,
+            [1, 2],
+            {"n": 1.5},
+            {"n": MAX_SAFE_JSON_INTEGER + 1},
+            {1: "non-string object key"},
+            {"nested": (1, 2)},
+        )
+        for payload in invalid_payloads:
+            with self.subTest(payload=payload):
+                with self.assertRaises(ValueError):
+                    CatalogEvent("catalog_artifact", "a1", 1, "UPSERT", payload)
+
+        accepted = CatalogEvent("catalog_artifact", "a1", 1, "UPSERT",
+                                {"enabled": True, "optional": None, "size": MAX_SAFE_JSON_INTEGER})
+        self.assertIn('"enabled":true', accepted.payload_json)
+        self.assertIn('"optional":null', accepted.payload_json)
+
+    def test_reconcile_rejects_noncanonical_sha_and_unsafe_size(self):
+        for item in (
+            {"sha256": "A" * 64, "size": 100},
+            {"sha256": SHA, "size": 1.5},
+            {"sha256": SHA, "size": True},
+            {"sha256": SHA, "size": MAX_SAFE_JSON_INTEGER + 1},
+        ):
+            with self.subTest(item=item):
+                with self.assertRaises(SourceUnavailable):
+                    reconcile_source(SourceReader(item), "-100", 1, 0)
 
     def test_barrier_503_keeps_pending_and_checkpoint(self):
         self.client.barrier_times = 1
