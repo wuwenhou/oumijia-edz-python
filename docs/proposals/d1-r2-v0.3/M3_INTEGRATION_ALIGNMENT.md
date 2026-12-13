@@ -8,9 +8,9 @@ Last reviewed: 2026-12-13 (UTC).
 
 | Workstream | Branch HEAD | Latest coordinator/agent change |
 |---|---|---|
-| Cloudflare | `agent/m3-cloudflare-d1-workers-r2` @ `993e28d197fc3e1ac354a68b72007604a5c008a5` | Strict wire candidate hardened for opaque refs, non-empty snapshots and safe aggregate integers; local CI run `49136052461` SUCCESS. |
+| Cloudflare | `agent/m3-cloudflare-d1-workers-r2` @ `ee690568ca67ec561c889735f59d521a99037df7` | Strict wire candidate rejects legacy `deflate`; CI run `49136485569` SUCCESS. |
 | Backend | `agent/m3-license-server-telegram-sync` @ `a3e52cedb9b0ebbe540d58e1541094fd3a222a50` | Agent implementation baseline `6e331d9`; coordinator documentation-only consistency correction `a3e52ce`. |
-| Windows | `agent/m3-windows-catalog-client` @ `50babbc46b711c6429d304a54d327a848edb484e` | Strict parser candidate aligned with `zip-deflate`, non-empty snapshots and safe aggregate totals; 24 parser cases / S-20 ZIP-member test; net48 build/harness still NOT RUN. |
+| Windows | `agent/m3-windows-catalog-client` @ `4653ff1da27e827b89728d7997f3cd889c37b075` | Strict parser candidate aligned with `zip-deflate`, non-empty snapshots and safe aggregate totals; 25 parser cases / S-20 ZIP-member test; net48 build/harness still NOT RUN. |
 
 No branch was merged to `main`.
 
@@ -18,9 +18,9 @@ No branch was merged to `main`.
 
 | Workstream | Verified / reported evidence | Current qualification |
 |---|---|---|
-| Cloudflare | GitHub Actions run [49136052461](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49136052461) completed SUCCESS on `993e28d`; strict manifest candidate now has **27 test cases**, including numeric-only `payload_ref`, empty shard-list and safe aggregate integer checks. Earlier local checks established TypeScript typecheck, 14 Vitest files, Miniflare migrations and snapshot write-barrier/nonce conformance. | This is GitHub Actions/local emulator evidence only. No remote D1/R2, live Worker route or deployment evidence. Wire-manifest candidate remains separate from the existing `manifest.ts` / registry flow. |
+| Cloudflare | GitHub Actions run [49136485569](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49136485569) completed SUCCESS on `ee69056`; strict manifest candidate has **28 test cases**, including numeric-only `payload_ref`, empty shard-list, safe aggregate integer and raw `deflate` rejection. Earlier local checks established TypeScript typecheck, 14 Vitest files, Miniflare migrations and snapshot write-barrier/nonce conformance. | This is GitHub Actions/local emulator evidence only. No remote D1/R2, live Worker route or deployment evidence. Wire-manifest candidate remains separate from the existing `manifest.ts` / registry flow. |
 | Backend | Agent-reported 50/50 SQLite/mock tests at baseline `6e331d9` (7 shared-vector + 18 Sync + 20 License + 5 integration). Shared vector blob SHA is identical on Backend and Cloudflare: `d8625d87dc8b60f12d5377d70df196e75e36b4f7`. | Commit `a3e52ce` is a coordinator docs-only correction to the protocol and DTO; it did not change code or tests. Agent-02 review/sign-off of the correction and IA-09..11 is pending. |
-| Windows | Agent-reported 77/77 tests and EPLAN 2022.0.3 x64 probe at alignment baseline `7876be8`: native x64 resolution/FTS5, x86 DLL rejection, swap-lock behavior and repeatability. | New strict parser candidate is now committed through `50babbc`, but its net48 build/harness has **NOT RUN / NOT VERIFIED**. It adds 24 parser cases (S-P01..S-P24) and S-20 ZIP-entry binding; request AGENT-01 to execute and report results. No Tool runtime/MSI integration. |
+| Windows | Agent-reported 77/77 tests and EPLAN 2022.0.3 x64 probe at alignment baseline `7876be8`: native x64 resolution/FTS5, x86 DLL rejection, swap-lock behavior and repeatability. | New strict parser candidate is now committed through `4653ff1`, but its net48 build/harness has **NOT RUN / NOT VERIFIED**. It adds 25 parser cases (S-P01..S-P25) and S-20 ZIP-entry binding; request AGENT-01 to execute and report results. No Tool runtime/MSI integration. |
 
 ## IA-01..IA-08 — Backend protocol correction
 
@@ -78,15 +78,17 @@ Coordinator parser correction was applied on the existing Windows branch:
 - `a369eef`: enforce opaque payload references in the Windows parser and fixtures.
 - `141386a`: finish fixture-key migration and update documentation.
 - `50babbc`: align wire edge cases with Cloudflare: only `zip-deflate` is accepted by the strict manifest parser, empty shard lists are rejected, and cumulative row/byte totals must remain within the JavaScript safe-integer ceiling. S-18 now tests the raw-deflate utility directly (not as an accepted wire codec); parser tests expanded to 24.
+- `f811925`: reject legacy raw `deflate` in the strict wire parser and test it explicitly.
+- `4653ff1`: fix the S-18 test to use a local SQLite command instead of a missing test helper; no runtime changes.
 
 Current parser candidate:
 - Verifies trusted SHA-256 over exact received bytes **before** strict UTF-8 decode/parse; rejects BOM.
 - Rejects duplicate keys (including Unicode-escaped equivalents), unknown/missing fields, wrong types, decimal/exponent numeric forms, non-canonical property order/whitespace, malformed timestamps, trailing JSON and nesting >32.
 - Accepts schema version 3 only; provisional limits 2 MiB / 2,048 descriptors; numeric fields and aggregate totals stay within JavaScript safe-integer range (`9007199254740991`). It rejects empty shard lists and numeric-only `payload_ref` values.
-- Requires contiguous shard numbering, matching total rows/bytes, lower-case SHA, opaque non-numeric `payload_ref`, and wire codec `zip-deflate` (legacy raw deflate remains only explicit test compatibility).
+- Requires contiguous shard numbering, matching total rows/bytes within the JavaScript safe-integer ceiling, lower-case SHA, opaque non-numeric `payload_ref`, a non-empty shard list and wire codec `zip-deflate`. Raw deflate is only a direct internal helper test, not a wire codec.
 - Before extracting ZIP, checks exactly one entry, Deflate method 8, and exact member name `shard-{number:D5}.sqlite`.
 
-**Test status:** the harness now defines 21 parser cases (S-P01..S-P21) plus S-20 for mismatched ZIP member name. The new Windows code/tests have **not been compiled or executed in this coordinator environment**. The historic 77/77 and EPLAN probe refer to the earlier baseline `7876be8`, not to these parser changes. AGENT-01 has been asked to run the standalone net48 harness and report PASS/FAIL/SKIP; until that happens, this is an implementation candidate, not verified PASS evidence.
+**Test status:** the harness now defines 25 parser cases (S-P01..S-P25) plus S-20 for mismatched ZIP member name.
 
 ## IA-10 filename-key source-of-truth discrepancy
 
