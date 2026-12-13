@@ -41,6 +41,10 @@ const WATERMARK = /^[A-Za-z0-9._~-]{16,2048}$/;
 const PAYLOAD_REF = /^[A-Za-z0-9._~:/-]{1,512}$/;
 const encoder = new TextEncoder();
 const MAX_JSON_NESTING_DEPTH = 32;
+const SNAPSHOT_SCHEMA_VERSION = 3;
+// Candidate resource ceilings; subject to Backend/Windows review before contract freeze.
+const MAX_SNAPSHOT_MANIFEST_BYTES = 2 * 1024 * 1024;
+const MAX_SNAPSHOT_SHARDS = 2048;
 
 function fail(message: string, code = "INVALID_MANIFEST"): never {
   throw new SnapshotWireManifestError(code, message);
@@ -233,6 +237,9 @@ export function validateSnapshotWireManifest(value: unknown): SnapshotWireManife
   assertExactKeys(value, manifestKeys, "manifest");
 
   assertInteger(value.schema_version, "schema_version", 1);
+  if (value.schema_version !== SNAPSHOT_SCHEMA_VERSION) {
+    fail("schema_version is not supported by this validator.");
+  }
   assertString(value.contract_version, "contract_version", 48);
   if (!CONTRACT_VERSION.test(value.contract_version)) fail("contract_version has invalid characters.");
   assertString(value.snapshot_id, "snapshot_id", 80);
@@ -261,6 +268,9 @@ export function validateSnapshotWireManifest(value: unknown): SnapshotWireManife
   }
 
   if (!Array.isArray(value.shards)) fail("shards must be an array.");
+  if (value.shards.length > MAX_SNAPSHOT_SHARDS) {
+    fail("shards exceeds the maximum supported shard count.");
+  }
   const shardKeys = ["number", "sha256", "size_bytes", "row_count", "codec", "payload_ref"] as const;
   let totalRows = 0;
   let totalBytes = 0;
@@ -340,6 +350,9 @@ export async function verifySnapshotWireManifest(
   bytes: Uint8Array,
   expectedManifestSha256: string,
 ): Promise<{ manifest: SnapshotWireManifest; manifest_sha256: string }> {
+  if (bytes.byteLength > MAX_SNAPSHOT_MANIFEST_BYTES) {
+    fail("Manifest exceeds the maximum allowed byte size.", "MANIFEST_TOO_LARGE");
+  }
   if (!SHA256.test(expectedManifestSha256)) {
     fail("The transport manifest SHA-256 must be 64 lowercase hexadecimal characters.");
   }
