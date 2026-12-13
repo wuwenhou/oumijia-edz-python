@@ -34,7 +34,7 @@ Each shard object has exactly these properties, in this order:
 
 Serialization candidate: compact JSON, fixed property order, UTF-8 without BOM, no trailing whitespace/newline. Integers only; timestamps are RFC3339 UTC seconds with a literal Z. Unknown and missing properties are rejected.
 
-There is **no manifest self-hash field**. The trusted transport supplies the expected manifest SHA-256 separately. The verifier calculates SHA-256 over the exact received bytes **before** UTF-8 decode or JSON parsing; it does not reserialize and hash a reconstructed object. Duplicate JSON member names are rejected before JSON.parse because standard JSON.parse silently accepts duplicate names.
+There is **no manifest self-hash field**. The trusted transport supplies the expected manifest SHA-256 separately. The verifier calculates SHA-256 over the exact received bytes **before** UTF-8 decode or JSON parsing; it does not reserialize and hash a reconstructed object. Duplicate JSON member names are rejected before JSON.parse because standard JSON.parse silently accepts duplicate names. The duplicate-key scanner also enforces a maximum JSON nesting depth of 32 so malformed deeply nested input fails with a controlled manifest error rather than exhausting the Worker call stack.
 
 ## 2. Shard candidate
 
