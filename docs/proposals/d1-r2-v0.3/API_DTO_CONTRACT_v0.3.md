@@ -11,7 +11,7 @@
 
 - Base path: `/api/v1`.
 - JSON, UTF-8. Timestamps are ISO-8601 UTC strings.
-- Every request carries `Authorization: Bearer <api-key>` (customer key, distinct from the Telegram bot tokens).
+- Customer activation uses the single OUMIJIA License Key. After activation, `Authorization: Bearer <session_token>` carries the short-lived License Server session token; there is no separate customer API key. License Key persistence is transient/re-entry by default; OS-vault persistence requires an explicit owner decision.
 - Once catalog integration exists, every catalog API request also carries `X-OUMIJIA-Catalog-Client-Version: MAJOR.MINOR.PATCH.BUILD` in canonical form. No client or Worker implements this header yet; it is a proposal.
 - Idempotency: mutating calls accept `Idempotency-Key` header (required for download creation).
 - Envelope:
@@ -30,7 +30,7 @@ On error `data` is null and `error` is an object (§11).
 | `product_id` | opaque string (UUID) | YES | |
 | `part_key` | string | YES | exact EPLAN part key, case preserved |
 | `filename` | string | YES | published EDZ basename |
-| `filename_key_v1` | string | YES | NFC + lower, informational |
+| `filename_key_v1` | string | YES | Canonical customer wire value: `@edz-file:` + NFC(basename).lower(); legacy M1/D1 storage may remain prefixless as an internal index representation, pending Backend approval |
 | `sha256` | 64 lowercase hex | YES | blob content identity |
 | `size_bytes` | integer | YES | |
 | `destination_id` / `destination_message_id` | integer | **NO** | backend only |

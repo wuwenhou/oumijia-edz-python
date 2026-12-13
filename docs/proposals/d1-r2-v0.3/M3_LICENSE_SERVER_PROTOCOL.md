@@ -12,7 +12,7 @@
 
 | Party | Responsibility |
 |---|---|
-| Windows Tool | Enters **one License Key**, stores it in the OS credential store, downloads EDZ from R2, verifies SHA/size. |
+| Windows Tool | Enters **one License Key**. Default behavior is transient entry/re-entry; OS-vault persistence is allowed only after an explicit owner decision. Downloads EDZ from R2 and verifies SHA/size. |
 | Cloudflare Worker | Public API, catalogue eligibility, calls the License Server server-to-server, signs R2 URLs. |
 | License Server (Ubuntu) | License/device authority, quota reservation/commit/release. Never handles EDZ bytes. |
 | Telegram Sync Agent (Ubuntu) | Private Telegram access, metadata events, R2 cache-fill transfers through a Worker-issued adapter. |
@@ -30,13 +30,14 @@ The customer never authenticates to Telegram and never needs a second API key.
 { "license_key": "<customer key, transient>", "device_id": "<stable installation id>", "client_version": "0.8.0.8" }
 ```
 
-Response `200`:
+Illustrative response shape `200` (values and plan labels are examples only; commercial quota fields are intentionally omitted until approved):
 
 ```json
 { "license_ref": "lic_<opaque>", "session_token": "oumj1.<payload>.<sig>",
-  "expires_at": "2026-12-12T10:00:00Z", "plan": "basic",
-  "quota_limit": 3, "quota_window_seconds": 86400 }
+  "expires_at": "<RFC3339 UTC>", "plan": "<owner-configured plan>" }
 ```
+
+The former `quota_limit=3` / `quota_window_seconds=86400` example is **illustrative only**, not an approved tier or rolling-window policy. Do not return or enforce those literal values as commercial policy unless the owner approves them.
 
 Rules:
 - The License Key is normalized (uppercase, spaces stripped) and hashed with HMAC-SHA256 under a server pepper. The raw key is never stored, logged, echoed or put in D1/R2/snapshots.
@@ -45,25 +46,26 @@ Rules:
 
 ### 2.2 Session token
 
-Format: `oumj1.<base64url(payload)>.<base64url(HMAC-SHA256(secret[kid], "oumj1."+payload))>`
+Format: `oumj1.<payload_segment>.<signature_segment>`, where both segments are Base64URL without padding. The signing input is the exact ASCII byte sequence `oumj1.` followed by the encoded `payload_segment` (not the decoded JSON and not a reserialized payload). The signature is `Base64URLNoPadding(HMAC-SHA256(secret[kid], signing_input))`.
 
-Payload claims: `sub` (license_ref), `dev` (device hash), `aud` ("edz-catalog"), `iat`, `exp`, `jti`, `plan`, `kid`.
+Payload claims: `sub` (license_ref), `dev` (device hash), `aud` (`edz-catalog`), `iat`, `exp`, `jti`, `plan`, `kid`.
 
-- TTL 1 hour; the Windows client refreshes by re-running activation with the stored License Key (no second credential).
-- The License Server keeps a `sessions` row for revocation; the Worker may validate the signature locally and must call the License Server on revocation-sensitive operations (activation, reservation).
+- TTL is at most 1 hour. Refresh requires explicit License Key re-entry by default. OS-vault persistence is a separate OWNER DECISION; there is no silent persistence. The prototype does not persist the raw key.
+- The License Server is authoritative for activation, reservation, commit and release. Those operations always call the License Server; a locally verified signature is not sufficient to authorize them. Read-only catalogue requests may validate a token locally until its expiry (maximum cache lifetime 1 hour).
+- On License Server outage, downloads fail closed (no reserve/commit/release; return a retryable 503). Read-only catalogue access may continue only with an unexpired token. Offline grace remains an OWNER DECISION and defaults to zero.
+- The License Server keeps a `sessions` row for revocation. Revocation is authoritative on the next server-authoritative operation.
 - Key rotation: multiple `kid` secrets may be configured simultaneously; verification accepts any configured `kid`, issuance uses the active one.
 - The token is a transport credential: never placed in URLs, logs, crash reports or catalogue files.
 
 ## 3. Worker ↔ License Server authentication
 
-HMAC-SHA256 request signing with a dedicated shared secret (configured separately on both sides, never in Git):
+HMAC-SHA256 request signing with a dedicated shared secret (configured separately on both sides, never in Git). The canonical UTF-8 bytes are exactly:
 
+```text
+UPPERCASE_METHOD + LF + RAW_PATH_AND_QUERY + LF + DECIMAL_TIMESTAMP + LF + NONCE + LF + LOWERCASE_HEX_SHA256_OF_EXACT_BODY_BYTES
 ```
-X-OUMIJIA-Timestamp: <unix seconds>
-X-OUMIJIA-Nonce: <8..64 chars, single use>
-X-OUMIJIA-Signature: hex(HMAC-SHA256(secret,
-    METHOD + "\n" + path + "\n" + timestamp + "\n" + nonce + "\n" + hex(SHA-256(body))))
-```
+
+There is no trailing LF. `RAW_PATH_AND_QUERY` is the raw path and query as received by the HTTP server: preserve query order and percent-encoding exactly; do not decode, normalize, reorder or re-encode it before signature verification. `DECIMAL_TIMESTAMP` is ASCII base-10 Unix seconds without a sign or leading zeroes. `NONCE` is its exact ASCII value. The final HMAC is `hex(HMAC-SHA256(secret, canonical_bytes))`.
 
 - Reject timestamps outside ±300 s and replayed nonces (`UNAUTHORIZED_STALE`, `UNAUTHORIZED_REPLAY`).
 - Secret rotation: accept the previous secret for a bounded overlap window; document the switch date.
@@ -89,7 +91,9 @@ Response `200`:
 
 - `expected_sha256`/`expected_size_bytes` come from the Worker's verified catalogue record. This is what makes a later commit check meaningful; without them the server could not verify the client report.
 - The Worker must not issue an R2 URL before a successful reserve.
-- Same `(license, idempotency_key)` + same payload returns the stored reservation (any state). Same key + different payload → `IDEMPOTENCY_CONFLICT`.
+- Same `(license, idempotency_key)` + same payload returns the existing reservation record and its **current state**. If it is `RESERVED`, the active reservation may be reused; if it is `COMMITTED`, `RELEASED` or `EXPIRED`, that terminal state is returned and is never silently re-reserved. Same key + different payload → `IDEMPOTENCY_CONFLICT`.
+- A new authorization after `RELEASED` or `EXPIRED` requires a fresh reserve request with a **new idempotency key**; the old terminal key must never be repurposed.
+- The Worker must not issue a fresh signed URL unless the reservation is still `RESERVED` and its remaining lifetime exceeds the requested URL TTL. URL TTL must be strictly shorter than the reservation's remaining lifetime. After reservation expiry, the Worker must obtain a new reservation with a new idempotency key before issuing another URL.
 - Quota check counts committed charges in the plan's rolling window plus live `RESERVED` rows.
 
 ### 4.2 Commit
@@ -100,9 +104,10 @@ Response `200`:
 { "session_token": "oumj1...", "sha256": "<client-reported>", "size_bytes": 123456 }
 ```
 
-- Only a live reservation may commit; exact match with the reservation's expected SHA/size is required (`HASH_MISMATCH` otherwise, no charge).
-- Replaying the same values is idempotent; different values after commit → `COMMIT_CONFLICT`.
-- Expired reservation → state `EXPIRED`, `RESERVATION_EXPIRED`.
+- Only a live `RESERVED` reservation may commit; exact match with the reservation's expected SHA/size is required (`HASH_MISMATCH` otherwise, no charge).
+- Replaying the same SHA/size after `COMMITTED` is idempotent; different values after commit → `COMMIT_CONFLICT`.
+- An ambiguous commit must be retried against the **same reservation ID** with the identical SHA/size. Never create a second reservation merely because the commit response was lost.
+- Expired reservation → state `EXPIRED`, `RESERVATION_EXPIRED`; it cannot be revived by replaying the old idempotency key.
 - The client SHA/size report is an **assertion**: it does not prove EPLAN import or long-term retention.
 
 ### 4.3 Release
@@ -136,24 +141,28 @@ A sweeper expires stale reservations; there is no charging before `COMMITTED`.
 `POST /internal/v1/catalog/events` (idempotent, versioned):
 
 ```json
-{ "schema_version": 3, "events": [ { "event_id": "ev_<hash>", "entity_type": "catalog_artifact",
+{ "schema_version": 3, "events": [ { "event_id": "ev2_<64 lowercase hex>", "entity_type": "catalog_artifact",
   "entity_id": "<opaque>", "entity_revision": 1, "operation": "UPSERT|TOMBSTONE",
   "payload": { "availability": "AVAILABLE|UNAVAILABLE", "sha256": "<64 hex>", "size_bytes": 1,
                "part_key": "...", "reason": "SOURCE_FILE_MISSING" } } ] }
 ```
 
-- `event_id` is derived from `(entity_type, entity_id, entity_revision, canonical payload)`, so a replayed event is deduplicated server-side.
-- The outbox checkpoint advances only over a contiguous SENT prefix; retries keep the same `event_id`.
+- Canonical payload bytes are UTF-8 JSON serialized with sorted object keys, no insignificant whitespace, `ensure_ascii=false`, and integer-only numeric values (booleans remain booleans). Payload size is at most 65,536 bytes; batches contain at most 500 events.
+- `payload_sha256` is lowercase hex SHA-256 of those exact canonical payload bytes. The identity tuple is `(oumj-event-v2, entity_type, entity_id, decimal_revision, operation, payload_sha256)`. Encode each tuple field as `uint32_be(byte_length) || UTF8(field)` and concatenate the fields in that order; `event_id = "ev2_" + lowercase_hex(SHA256(concatenated_tuple_bytes))`.
+- A replay of identical event bytes and identity is deduplicated server-side. Reusing `(entity_type, entity_id, entity_revision)` with a different operation or payload is an `EVENT_CONFLICT`; never merge or silently overwrite it.
+- The outbox checkpoint advances only over a contiguous SENT prefix; retries keep the same `event_id` and the exact same payload bytes.
+- On HTTP `503 SNAPSHOT_BUILD_IN_PROGRESS`, keep the event `PENDING`, do not increment its ordinary retry-attempt budget or advance the contiguous SENT checkpoint, honor `Retry-After`, then retry the same event IDs and identical payload bytes.
 - Transient failures use bounded exponential backoff; permanent 4xx failures stop (`FAILED`), never a blind retry; Telegram FloodWait is never retried by the outbox itself.
 - The private provenance fields are accepted only on this authenticated endpoint and never copied into customer DTOs.
 
 ### 6.2 Cache-fill jobs
 
-- `POST /internal/v1/cache-jobs/claim` → one job with lease `{job_id, object_key, expected_sha256, expected_size, upload_url, lease_expires_at}`.
-- `POST /internal/v1/cache-jobs/{job_id}/complete` → `{sha256, size_bytes, verification_evidence}`.
-- `POST /internal/v1/cache-jobs/{job_id}/fail` → `{reason, retryable}`.
+- `POST /internal/v1/cache-jobs/claim` → one job with lease `{job_handle, upload_authorization, expected_sha256, expected_size_bytes, lease_expires_at}`.
+- `job_handle` is opaque and scoped to the claimed job. `upload_authorization` is a short-lived, one-object authorization issued by the Worker; its exact wire representation, headers and expiry binding remain a cross-agent contract item.
+- `POST /internal/v1/cache-jobs/{job_handle}/complete` → `{sha256, size_bytes, verification_evidence}`.
+- `POST /internal/v1/cache-jobs/{job_handle}/fail` → `{reason, retryable}`.
 
-The Agent implements only a **pluggable transfer adapter** (`edzbot/sync_agent/transfer.py`): claim, upload, complete, fail. The Worker owns the signed upload URL and R2 state; the Agent never stores Cloudflare S3 credentials and never mutates R2 outside the adapter.
+The Agent must never receive or persist a raw R2 `object_key`, bucket path, account credential or unrestricted upload URL. It implements only a **pluggable transfer adapter** (`edzbot/sync_agent/transfer.py`): claim, upload using the scoped authorization, complete, fail. The Worker owns the storage key and R2 state; the Agent never stores Cloudflare S3 credentials and never mutates R2 outside the adapter.
 
 ## 7. Error codes
 
@@ -173,7 +182,9 @@ The Agent implements only a **pluggable transfer adapter** (`edzbot/sync_agent/t
 | `RESERVATION_NOT_ACTIVE` / `RESERVATION_EXPIRED` | 409 | not live |
 | `CANNOT_RELEASE_COMMITTED` | 409 | committed reservation |
 | `HASH_MISMATCH` | 422 | client SHA/size differs from expected |
-| `QUOTA_EXHAUSTED` | 429 | window limit reached |
+| `QUOTA_EXHAUSTED` | 429 | owner-configured window limit reached |
+| `SNAPSHOT_BUILD_IN_PROGRESS` | 503 | ingestion is temporarily blocked by an active snapshot build; includes `Retry-After` |
+| `SNAPSHOT_BUILD_LEASE_LOST` | 409 | snapshot builder lost its lease/fence; abort and do not publish READY |
 
 ## 8. Points to correct in the ChatGPT draft (Issue #5)
 
@@ -200,9 +211,21 @@ The shared cross-language vectors are consumed directly from `contracts/m3/m3_cr
 
 ## 9. Open questions (owner / cross-agent)
 
-- Exact rolling quota window and plan tiers (commercial rule).
-- License Key format and issuance process; who operates the License Server database backups.
-- Whether the Worker validates the session token locally (signature only) or calls the License Server on every request.
-- Device ID semantics (install id vs hardware-derived); re-binding / lost-device policy.
-- Secret rotation schedule for the Worker↔License Server HMAC and the session signing keys.
-- Whether the sync agent events include private provenance directly or only opaque references.
+**OWNER DECISIONS**
+- Exact rolling quota window and plan tiers (commercial rule); the former `3 / 86400` example is not policy.
+- Whether the customer may opt into OS-vault License Key persistence. Default remains transient entry and explicit re-entry.
+- Device ID semantics (install ID vs hardware-derived), reinstall/restore behavior, re-binding and lost-device policy.
+- Any offline grace beyond zero for revocation-sensitive/download operations.
+
+**CROSS-AGENT / CONTRACT ITEMS — NOT FROZEN**
+- IA-09 snapshot projection: review the Windows `catalog_records` field mapping against M1 source records, indexes and FTS5 requirements; no customer snapshot may export the operational M1 schema.
+- IA-09 ordering: proposed client query order is `(part_key_norm, record_id)` with disjoint shard membership by `record_id`; confirm export ordering and boundary semantics in one agreed document.
+- IA-09 manifest: candidate uses schema version 3, fixed ordered properties, UTF-8 without BOM, compact JSON, external SHA-256 over exact bytes, and one ZIP archive entry `shard-NNNNN.sqlite` using Deflate method 8. Backend/Windows/Cloudflare must confirm the same bytes and exact codec literal (`zip-deflate` vs legacy client names) before integration.
+- Candidate parser ceilings of 2 MiB per manifest and 2,048 shard descriptors are provisional defensive limits, not approved capacity limits. Validate them against realistic full-catalogue size/build expectations.
+- IA-10 filename key: proposed backward-compatible mapping is prefixless historical M1/D1 storage (`NFC(basename).lower()`) with prefixed customer wire value (`@edz-file:` + that normalized basename). No M1 rows are rewritten. Backend must explicitly approve/reject the split and the API DTO description/sample must agree.
+- IA-11 download: exact URL representation, allowed host set, required headers, maximum TTL, refresh behavior, and strict coupling to remaining reservation lifetime remain pending Backend/Cloudflare/owner review. Persistent state stores opaque IDs only; URLs remain memory-only.
+- Snapshot export authentication, bounded page DTO, opaque watermark binding, payload_ref resolution and one-object upload authorization endpoint details remain pending cross-agent agreement.
+- Secret rotation schedule for the Worker↔License Server HMAC and session signing keys.
+- Whether the Sync Agent event payload contains private provenance directly or only opaque references; customer DTOs never include private Telegram provenance.
+
+The obsolete question “local token verification vs server call on every request” is resolved by §2.2: server-authoritative operations always call the License Server; read-only catalogue reads may use an unexpired token locally.
