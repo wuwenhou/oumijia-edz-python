@@ -8,9 +8,9 @@ Last reviewed: 2026-12-13 (UTC).
 
 | Workstream | Branch HEAD | Latest coordinator/agent change |
 |---|---|---|
-| Cloudflare | `agent/m3-cloudflare-d1-workers-r2` @ `527b19f4c8504cc641acd1b0da8c63f9a3684ad7` | Strict snapshot wire candidate, filename-key compatibility helper, local CI evidence. |
+| Cloudflare | `agent/m3-cloudflare-d1-workers-r2` @ `993e28d197fc3e1ac354a68b72007604a5c008a5` | Strict wire candidate hardened for opaque refs, non-empty snapshots and safe aggregate integers; local CI run `49136052461` SUCCESS. |
 | Backend | `agent/m3-license-server-telegram-sync` @ `a3e52cedb9b0ebbe540d58e1541094fd3a222a50` | Agent implementation baseline `6e331d9`; coordinator documentation-only consistency correction `a3e52ce`. |
-| Windows | `agent/m3-windows-catalog-client` @ `141386a120fa601798bffb1e40f81590659342e3` | Agent alignment baseline `7876be8`; coordinator strict parser candidate + tests/docs on existing branch. |
+| Windows | `agent/m3-windows-catalog-client` @ `50babbc46b711c6429d304a54d327a848edb484e` | Strict parser candidate aligned with `zip-deflate`, non-empty snapshots and safe aggregate totals; 24 parser cases / S-20 ZIP-member test; net48 build/harness still NOT RUN. |
 
 No branch was merged to `main`.
 
@@ -18,9 +18,9 @@ No branch was merged to `main`.
 
 | Workstream | Verified / reported evidence | Current qualification |
 |---|---|---|
-| Cloudflare | GitHub Actions runs `49132368749`, `49132373658`, `49133006656`, `49133011145` all SUCCESS. Latest: **14 Vitest files / 108 tests PASS**, TypeScript typecheck PASS, migration-copy check PASS, migrations against local Miniflare PASS, snapshot write-barrier + internal nonce conformance PASS. Includes 24 snapshot-manifest tests. | These are GitHub Actions/local emulator results only. No remote D1/R2, live Worker route or deployment evidence. Wire-manifest candidate remains separate from the existing `manifest.ts` / registry flow. |
+| Cloudflare | GitHub Actions run [49136052461](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49136052461) completed SUCCESS on `993e28d`; strict manifest candidate now has **27 test cases**, including numeric-only `payload_ref`, empty shard-list and safe aggregate integer checks. Earlier local checks established TypeScript typecheck, 14 Vitest files, Miniflare migrations and snapshot write-barrier/nonce conformance. | This is GitHub Actions/local emulator evidence only. No remote D1/R2, live Worker route or deployment evidence. Wire-manifest candidate remains separate from the existing `manifest.ts` / registry flow. |
 | Backend | Agent-reported 50/50 SQLite/mock tests at baseline `6e331d9` (7 shared-vector + 18 Sync + 20 License + 5 integration). Shared vector blob SHA is identical on Backend and Cloudflare: `d8625d87dc8b60f12d5377d70df196e75e36b4f7`. | Commit `a3e52ce` is a coordinator docs-only correction to the protocol and DTO; it did not change code or tests. Agent-02 review/sign-off of the correction and IA-09..11 is pending. |
-| Windows | Agent-reported 77/77 tests and EPLAN 2022.0.3 x64 probe at alignment baseline `7876be8`: native x64 resolution/FTS5, x86 DLL rejection, swap-lock behavior and repeatability. | New strict parser candidate is now committed, but its net48 build/harness has **NOT RUN / NOT VERIFIED**. It adds 21 parser cases and S-20 ZIP-entry binding; request AGENT-01 to execute and report results. No Tool runtime/MSI integration. |
+| Windows | Agent-reported 77/77 tests and EPLAN 2022.0.3 x64 probe at alignment baseline `7876be8`: native x64 resolution/FTS5, x86 DLL rejection, swap-lock behavior and repeatability. | New strict parser candidate is now committed through `50babbc`, but its net48 build/harness has **NOT RUN / NOT VERIFIED**. It adds 24 parser cases (S-P01..S-P24) and S-20 ZIP-entry binding; request AGENT-01 to execute and report results. No Tool runtime/MSI integration. |
 
 ## IA-01..IA-08 — Backend protocol correction
 
@@ -77,11 +77,12 @@ Coordinator parser correction was applied on the existing Windows branch:
 - `d961e58`: bind ZIP entry name to manifest shard number and enforce TypeScript-compatible safe-integer ceilings.
 - `a369eef`: enforce opaque payload references in the Windows parser and fixtures.
 - `141386a`: finish fixture-key migration and update documentation.
+- `50babbc`: align wire edge cases with Cloudflare: only `zip-deflate` is accepted by the strict manifest parser, empty shard lists are rejected, and cumulative row/byte totals must remain within the JavaScript safe-integer ceiling. S-18 now tests the raw-deflate utility directly (not as an accepted wire codec); parser tests expanded to 24.
 
 Current parser candidate:
 - Verifies trusted SHA-256 over exact received bytes **before** strict UTF-8 decode/parse; rejects BOM.
 - Rejects duplicate keys (including Unicode-escaped equivalents), unknown/missing fields, wrong types, decimal/exponent numeric forms, non-canonical property order/whitespace, malformed timestamps, trailing JSON and nesting >32.
-- Accepts schema version 3 only; provisional limits 2 MiB / 2,048 descriptors; numeric fields stay within JavaScript safe-integer range (`9007199254740991`).
+- Accepts schema version 3 only; provisional limits 2 MiB / 2,048 descriptors; numeric fields and aggregate totals stay within JavaScript safe-integer range (`9007199254740991`). It rejects empty shard lists and numeric-only `payload_ref` values.
 - Requires contiguous shard numbering, matching total rows/bytes, lower-case SHA, opaque non-numeric `payload_ref`, and wire codec `zip-deflate` (legacy raw deflate remains only explicit test compatibility).
 - Before extracting ZIP, checks exactly one entry, Deflate method 8, and exact member name `shard-{number:D5}.sqlite`.
 

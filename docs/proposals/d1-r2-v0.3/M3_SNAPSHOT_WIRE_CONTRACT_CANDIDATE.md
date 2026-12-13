@@ -43,7 +43,9 @@ There is **no manifest self-hash field**. The trusted transport supplies the exp
 - `row_count` describes rows in the SQLite database contained by that ZIP.
 - First-integrator codec candidate: `zip-deflate`; Zstandard is rejected/disabled.
 - ZIP archive candidate: one entry named `shard-{number:D5}.sqlite`, Deflate method 8, no encryption, no directory entries. For numbers above 99999, D5 formatting naturally widens; there is no truncation.
-- `payload_ref` is a non-URL opaque API reference; it is not an R2 key, bucket path, signed URL or credential. The endpoint that resolves it remains to be agreed.
+- `payload_ref` is an opaque API reference; numeric-only sequence values, URLs, query strings and fragments are rejected. It is not an R2 key, bucket path, signed URL or credential. The endpoint that resolves it remains to be agreed.
+- A snapshot manifest must contain at least one shard, even when a zero-row/zero-byte object would otherwise be arithmetically consistent.
+- Each integer and the accumulated `record_count` / `total_bytes` sums must remain within JavaScript's safe-integer range (`Number.MAX_SAFE_INTEGER`).
 
 ## 3. Snapshot projection and filename key
 
@@ -55,7 +57,7 @@ The source of truth for the proposed customer SQLite projection and filename vec
 
 ## 4. Filename-key compatibility candidate\n\nCloudflare added `src/catalog/filename-key-v1.ts` with the Windows-proposed golden vectors. The proposed mapping is:\n\n- **Wire/API value:** `@edz-file:` + NFC(basename).lower().\n- **Existing D1 indexed value:** NFC(basename).lower() without a prefix (unchanged historical storage).\n- **Read projection:** add the sentinel when emitting `filename_key_v1` to a customer.\n- **Search:** strip the sentinel before binding the prefix range against the existing prefixless D1 index.\n\nThis preserves existing M1 values and allows the public wire contract to use the Windows representation. It is only a compatibility candidate; Backend must approve that D1's prefixless column is an internal storage representation and the wire DTO is canonical. The helpers are intentionally not connected to repository SQL yet.\n\n## 5. Implementation boundary
 
-The new parser is a parallel candidate and does not replace the existing `manifest.ts` / registry flow. Existing registry calls still consume the earlier M3 draft manifest. No production/public route uses either schema. The candidate test file validates strict UTF-8, exact bytes, external digest, duplicate/unknown/missing properties, types, timestamps, totals and ZIP entry naming.
+The new parser is a parallel candidate and does not replace the existing `manifest.ts` / registry flow. Existing registry calls still consume the earlier M3 draft manifest. No production/public route uses either schema. The candidate test file now has 27 cases and validates strict UTF-8, exact bytes, external digest, duplicate/unknown/missing properties, types, timestamps, safe-integer totals, non-empty shard lists, opaque non-numeric payload references and ZIP entry naming. The 27-case candidate suite is covered by Actions run `49136052461` (SUCCESS) on code/test commit `993e28d`.
 
 ## 5. Acceptance gates
 
