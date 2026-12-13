@@ -91,7 +91,7 @@ Response `200`:
 
 - `expected_sha256`/`expected_size_bytes` come from the Worker's verified catalogue record. This is what makes a later commit check meaningful; without them the server could not verify the client report.
 - The Worker must not issue an R2 URL before a successful reserve.
-- Same `(license, idempotency_key)` + same payload returns the existing reservation record and its **current state**. If it is `RESERVED`, the active reservation may be reused; if it is `COMMITTED`, `RELEASED` or `EXPIRED`, that terminal state is returned and is never silently re-reserved. Same key + different payload → `IDEMPOTENCY_CONFLICT`.
+- Same `(license, idempotency_key)` + same payload returns the existing reservation record and its **current state**. Before replay lookup, stale `RESERVED` rows with `expires_at <= now` are transitioned to `EXPIRED`, so a replay cannot return a semantically expired `RESERVED` row. If it is still `RESERVED`, the active reservation may be reused; if it is `COMMITTED`, `RELEASED` or `EXPIRED`, that terminal state is returned and is never silently re-reserved. Same key + different payload → `IDEMPOTENCY_CONFLICT`.
 - A new authorization after `RELEASED` or `EXPIRED` requires a fresh reserve request with a **new idempotency key**; the old terminal key must never be repurposed.
 - The Worker must not issue a fresh signed URL unless the reservation is still `RESERVED` and its remaining lifetime exceeds the requested URL TTL. URL TTL must be strictly shorter than the reservation's remaining lifetime. After reservation expiry, the Worker must obtain a new reservation with a new idempotency key before issuing another URL.
 - Quota check counts committed charges in the plan's rolling window plus live `RESERVED` rows.
@@ -114,7 +114,7 @@ Response `200`:
 
 `POST /internal/v1/reservations/{reservation_id}/release` `{ "session_token": "oumj1...", "reason": "<1..64 chars>" }`
 
-- `RESERVED → RELEASED`; replay returns the same row; committed reservations cannot be released (`CANNOT_RELEASE_COMMITTED`).
+- A live `RESERVED` row may transition to `RELEASED`; replay returns the same terminal row. If `expires_at <= now`, release records/returns `EXPIRED` instead and does not rewrite it to `RELEASED`. Committed reservations cannot be released (`CANNOT_RELEASE_COMMITTED`).
 
 ### 4.4 State machine
 
