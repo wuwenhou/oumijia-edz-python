@@ -324,8 +324,10 @@ class LicenseService:
                 if row["reported_sha256"] == reported_sha256 and row["reported_size_bytes"] == reported_size_bytes:
                     return dict(row)  # idempotent replay
                 error = ("COMMIT_CONFLICT", None)
-            elif row["state"] in ("RELEASED", "EXPIRED"):
-                error = ("RESERVATION_NOT_ACTIVE", row["state"])
+            elif row["state"] == "EXPIRED":
+                error = ("RESERVATION_EXPIRED", None)
+            elif row["state"] == "RELEASED":
+                error = ("RESERVATION_NOT_ACTIVE", "RELEASED")
             elif row["expires_at"] <= self._iso(now):
                 self.db.execute("UPDATE reservations SET state='EXPIRED' WHERE reservation_id=?", (reservation_id,))
                 self._audit("EXPIRED", license_id=row["license_id"], reservation_id=reservation_id)

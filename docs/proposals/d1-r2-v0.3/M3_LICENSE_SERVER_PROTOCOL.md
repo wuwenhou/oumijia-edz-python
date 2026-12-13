@@ -107,7 +107,7 @@ Response `200`:
 - Only a live `RESERVED` reservation may commit; exact match with the reservation's expected SHA/size is required (`HASH_MISMATCH` otherwise, no charge).
 - Replaying the same SHA/size after `COMMITTED` is idempotent; different values after commit → `COMMIT_CONFLICT`.
 - An ambiguous commit must be retried against the **same reservation ID** with the identical SHA/size. Never create a second reservation merely because the commit response was lost.
-- Expired reservation → state `EXPIRED`, `RESERVATION_EXPIRED`; it cannot be revived by replaying the old idempotency key.
+- Expired reservation → state `EXPIRED`, `RESERVATION_EXPIRED`, including when an earlier reserve replay or sweeper already marked it expired; an already `EXPIRED` row must not be reported as generic `RESERVATION_NOT_ACTIVE`. A `RELEASED` row remains `RESERVATION_NOT_ACTIVE`. An expired reservation cannot be revived by replaying the old idempotency key.
 - The client SHA/size report is an **assertion**: it does not prove EPLAN import or long-term retention.
 
 ### 4.3 Release

@@ -176,6 +176,16 @@ class Reservations(LicenseBase):
         self.assertNotEqual(next_reservation["reservation_id"], first["reservation_id"])
         self.assertEqual(next_reservation["state"], "RESERVED")
 
+    def test_commit_replay_after_reservation_was_already_marked_expired(self):
+        first = self.reserve()
+        self.now[0] += 901
+        expired = self.reserve()
+        self.assertEqual(expired["reservation_id"], first["reservation_id"])
+        self.assertEqual(expired["state"], "EXPIRED")
+        with self.assertRaises(LicenseError) as ctx:
+            self.svc.commit(first["reservation_id"], self.claims["dev"], "a" * 64, 1000)
+        self.assertEqual(ctx.exception.code, "RESERVATION_EXPIRED")
+
     def test_release_after_expiry_does_not_change_to_released(self):
         row = self.reserve()
         self.now[0] += 901
