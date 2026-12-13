@@ -213,6 +213,17 @@ export async function searchCatalog(
     throw new StaleCatalogCursorError();
   }
 
+  // D1 INTEGER values can exceed JavaScript's exact integer range. Fail closed
+  // rather than serialize a rounded size_bytes value into a customer DTO.
+  for (const row of queryResult.results) {
+    if (!Number.isSafeInteger(row.size_bytes) || row.size_bytes <= 0) {
+      throw new CatalogRepositoryError(
+        "CATALOG_QUERY_FAILED",
+        "The catalogue contains a size_bytes value outside the supported integer range.",
+      );
+    }
+  }
+
   const hasMore = queryResult.results.length > limit;
   const items = hasMore ? queryResult.results.slice(0, limit) : queryResult.results;
   let nextCursor: string | null = null;

@@ -109,6 +109,17 @@ describe("catalog query repository", () => {
     expect(pageQuery.values).toContain("siemens");
     expect(pageQuery.values.at(-1)).toBe(21);
   });
+  it("rejects catalogue rows with size_bytes outside JavaScript's safe-integer range", async () => {
+    const invalidSizes = [0, -1, 1.5, true, Number.MAX_SAFE_INTEGER + 1];
+    for (const size of invalidSizes) {
+      const db = new FakeDatabase([
+        { filename_key_v1: "a.edz", catalog_artifact_id: "a1", size_bytes: size },
+      ]);
+      await expect(searchCatalog({ filenamePrefix: "a" }, { db, cursorSecret: secret }))
+        .rejects.toMatchObject({ code: "CATALOG_QUERY_FAILED" });
+    }
+  });
+
   it("rejects unbounded query and missing cursor secret", async () => {
     const db = new FakeDatabase([]);
     await expect(searchCatalog({}, { db, cursorSecret: secret })).rejects.toThrow();
@@ -116,8 +127,8 @@ describe("catalog query repository", () => {
   });
   it("creates a signed next cursor tied to the D1 watermark", async () => {
     const rows = [
-      { filename_key_v1: "a.edz", catalog_artifact_id: "a1" },
-      { filename_key_v1: "b.edz", catalog_artifact_id: "a2" },
+      { filename_key_v1: "a.edz", catalog_artifact_id: "a1", size_bytes: 100 },
+      { filename_key_v1: "b.edz", catalog_artifact_id: "a2", size_bytes: 200 },
     ];
     const db = new FakeDatabase(rows, 21);
     const page = await searchCatalog({ filenamePrefix: "a", limit: 1 }, { db, cursorSecret: secret });
