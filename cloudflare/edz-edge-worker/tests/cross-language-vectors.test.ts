@@ -101,6 +101,43 @@ describe("M3 shared cross-language vectors", () => {
     expect(verified.nonce).toBe(vector.nonce_ascii);
   });
 
+  it("reproduces the exact synthetic ev2 catalog-event vector", async () => {
+    const vector = vectors.catalog_event_v2;
+    const entries = Object.entries(vector.payload).sort(([left], [right]) =>
+      left < right ? -1 : left > right ? 1 : 0
+    );
+    const payloadJson = JSON.stringify(Object.fromEntries(entries));
+    const payloadBytes = new TextEncoder().encode(payloadJson);
+    const payloadDigest = await crypto.subtle.digest("SHA-256", payloadBytes);
+    const payloadSha = [...new Uint8Array(payloadDigest)]
+      .map((byte) => byte.toString(16).padStart(2, "0")).join("");
+    expect(payloadJson).toBe(vector.payload_json_utf8);
+    expect(payloadBytes.byteLength).toBe(vector.payload_bytes);
+    expect(payloadSha).toBe(vector.payload_sha256_hex);
+
+    const tupleParts = vector.identity_tuple_fields.map((field) => {
+      const bytes = new TextEncoder().encode(field);
+      const prefix = new Uint8Array(4);
+      new DataView(prefix.buffer).setUint32(0, bytes.byteLength, false);
+      return [prefix, bytes];
+    });
+    const tupleLength = tupleParts.reduce((total, parts) => total + parts[0].length + parts[1].length, 0);
+    const tupleBytes = new Uint8Array(tupleLength);
+    let offset = 0;
+    for (const [prefix, bytes] of tupleParts) {
+      tupleBytes.set(prefix, offset);
+      offset += prefix.length;
+      tupleBytes.set(bytes, offset);
+      offset += bytes.length;
+    }
+    const tupleHex = [...tupleBytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+    const identityDigest = await crypto.subtle.digest("SHA-256", tupleBytes);
+    const identityHex = [...new Uint8Array(identityDigest)]
+      .map((byte) => byte.toString(16).padStart(2, "0")).join("");
+    expect(tupleHex).toBe(vector.identity_tuple_bytes_hex);
+    expect("ev2_" + identityHex).toBe(vector.event_id);
+  });
+
   it("treats raw query order and percent-escape spelling as signature input", async () => {
     const vector = vectors.internal_request_hmac;
     const sign = (pathAndQuery: string) => signInternalRequest({

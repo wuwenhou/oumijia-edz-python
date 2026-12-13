@@ -22,5 +22,31 @@
     "body_sha256_hex": "9b7b471c99a2d20b28a0efc10c6ce00fae3f9c771a2b9753677e3fdb26050a59",
     "canonical_input_utf8": "POST\n/internal/v1/catalog/events?batch=1&cursor=a%2Fb\n1800000000\nVECTOR_NONCE_0001\n9b7b471c99a2d20b28a0efc10c6ce00fae3f9c771a2b9753677e3fdb26050a59",
     "signature_hex": "0aec0ae620bc0c7bc0130a1be7a0c01dba34bc260e1968fd5b1a2a91d9750a0d"
+  },
+  "catalog_event_v2": {
+    "algorithm": "SHA-256 over length-prefixed UTF-8 tuple fields",
+    "identity_version": "oumj-event-v2",
+    "entity_type": "catalog_artifact",
+    "entity_id": "artifact-vector-0001",
+    "entity_revision": 1,
+    "operation": "UPSERT",
+    "payload": {
+      "availability": "AVAILABLE",
+      "description": "Máy khởi động",
+      "size_bytes": 1234
+    },
+    "payload_json_utf8": "{\"availability\":\"AVAILABLE\",\"description\":\"Máy khởi động\",\"size_bytes\":1234}",
+    "payload_sha256_hex": "e11e75e8b7ff87a076dd64139fd63710cc45283b7af9a931f21d52e5fde04141",
+    "identity_tuple_fields": [
+      "oumj-event-v2",
+      "catalog_artifact",
+      "artifact-vector-0001",
+      "1",
+      "UPSERT",
+      "e11e75e8b7ff87a076dd64139fd63710cc45283b7af9a931f21d52e5fde04141"
+    ],
+    "identity_tuple_bytes_hex": "0000000d6f756d6a2d6576656e742d763200000010636174616c6f675f61727469666163740000001461727469666163742d766563746f722d303030310000000131000000065550534552540000004065313165373565386237666638376130373664643634313339666436333731306363343532383362376166396139333166323164353265356664653034313431",
+    "event_id": "ev2_01012e2116bdaef43bdd2b79d0c28c312a86556bd8bb8bb0d84c53abd1ab7f9d",
+    "payload_bytes": 82
   }
 }
