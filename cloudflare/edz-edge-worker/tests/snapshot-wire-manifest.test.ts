@@ -76,6 +76,34 @@ describe("Windows-proposed snapshot wire manifest candidate", () => {
     await expect(verifySnapshotWireManifest(bytes, await digest(bytes))).rejects.toThrow(/duplicate property/);
   });
 
+  it("rejects duplicate properties when one member name uses a JSON Unicode escape", async () => {
+    const valid = new TextDecoder().decode(serializeSnapshotWireManifest(base));
+    const duplicate = valid.replace(
+      '"schema_version":3,',
+      '"schema_version":3,"\\u0073chema_version":3,',
+    );
+    const bytes = new TextEncoder().encode(duplicate);
+    await expect(verifySnapshotWireManifest(bytes, await digest(bytes)))
+      .rejects.toThrow(/duplicate property/);
+  });
+
+  it("rejects excessive JSON nesting with a controlled manifest error", async () => {
+    const valid = new TextDecoder().decode(serializeSnapshotWireManifest(base));
+    const nested = valid.replace(
+      ',"shards":[',
+      ',"unexpected":' + "[".repeat(40) + "0" + "]".repeat(40) + ',"shards":[',
+    );
+    const bytes = new TextEncoder().encode(nested);
+    await expect(verifySnapshotWireManifest(bytes, await digest(bytes)))
+      .rejects.toThrow(/maximum nesting depth/);
+  });
+
+  it("rejects invalid UTF-8 after checking the exact-byte digest", async () => {
+    const bytes = new Uint8Array([0x7b, 0xff, 0x7d]);
+    await expect(verifySnapshotWireManifest(bytes, await digest(bytes)))
+      .rejects.toThrow(/valid UTF-8/);
+  });
+
   it("rejects duplicate shard properties", async () => {
     const valid = new TextDecoder().decode(serializeSnapshotWireManifest(base));
     const duplicate = valid.replace('"number":0,', '"number":0,"number":0,');
