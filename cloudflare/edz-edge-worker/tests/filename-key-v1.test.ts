@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { lexicographicPrefixSuccessor } from "../src/catalog/normalization";
 import {
   FILENAME_KEY_V1_PREFIX,
   filenameKeyV1D1IndexToWire,
@@ -52,7 +53,9 @@ describe("filename_key_v1 prefix compatibility candidate", () => {
     const wirePrefix = FILENAME_KEY_V1_PREFIX + "a";
     const d1Prefix = filenameKeyV1SearchPrefixToD1Index(wirePrefix);
     expect(d1Prefix).toBe("a");
-    expect(d1Prefix + "edz").toBe("aedz");
-    expect(d1Prefix + "b").toBe("ab");
+    const upper = lexicographicPrefixSuccessor(d1Prefix);
+    expect("a.edz" >= d1Prefix && "a.edz" < upper).toBe(true);
+    expect("ab.edz" >= d1Prefix && "ab.edz" < upper).toBe(true);
+    expect("b.edz" >= upper).toBe(true);
   });
 });
