@@ -93,8 +93,8 @@ def _validate_json_value(value, path="payload"):
         raise ValueError(f"non-integer number at {path}: canonical events allow integers only")
     if isinstance(value, dict):
         for key, item in value.items():
-            if not isinstance(key, str):
-                raise ValueError(f"JSON object key must be a string at {path}")
+            if not isinstance(key, str) or not key.isascii():
+                raise ValueError(f"JSON object key must be an ASCII string at {path}")
             _validate_json_value(item, f"{path}.{key}")
         return
     if isinstance(value, list):

@@ -127,6 +127,7 @@ class OutboxTests(OutboxBase):
             {"n": 1.5},
             {"n": MAX_SAFE_JSON_INTEGER + 1},
             {1: "non-string object key"},
+            {"Tên": "non-ASCII property name"},
             {"nested": (1, 2)},
         )
         for payload in invalid_payloads:
