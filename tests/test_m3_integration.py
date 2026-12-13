@@ -134,6 +134,48 @@ class Integration(unittest.TestCase):
         self.assertEqual(status, 401)
         self.assertEqual(body["error"]["code"], "UNAUTHORIZED_STALE")
 
+    def test_reservation_terminal_http_error_mapping(self):
+        token = self.activate()
+        base = {
+            "session_token": token,
+            "version_id": "ver-expired",
+            "idempotency_key": "idem-expired-01",
+            "expected_sha256": SHA,
+            "expected_size_bytes": 1000,
+        }
+        status, reserved, raw = self.post("/internal/v1/reservations", base)
+        self.assertEqual(status, 200, raw)
+        reservation_id = reserved["reservation_id"]
+
+        self.now[0] += 901
+        status, replay, raw = self.post("/internal/v1/reservations", base)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(replay["state"], "EXPIRED")
+
+        status, expired_error, _ = self.post(
+            f"/internal/v1/reservations/{reservation_id}/commit",
+            {"session_token": token, "sha256": SHA, "size_bytes": 1000},
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(expired_error["error"]["code"], "RESERVATION_EXPIRED")
+
+        new_base = dict(base, version_id="ver-released", idempotency_key="idem-released-02")
+        status, released, raw = self.post("/internal/v1/reservations", new_base)
+        self.assertEqual(status, 200, raw)
+        released_id = released["reservation_id"]
+        status, released, raw = self.post(
+            f"/internal/v1/reservations/{released_id}/release",
+            {"session_token": token, "reason": "user_cancel"},
+        )
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(released["state"], "RELEASED")
+        status, inactive_error, _ = self.post(
+            f"/internal/v1/reservations/{released_id}/commit",
+            {"session_token": token, "sha256": SHA, "size_bytes": 1000},
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(inactive_error["error"]["code"], "RESERVATION_NOT_ACTIVE")
+
     def test_quota_exhausted_http(self):
         token = self.activate()
         for i in range(2):
