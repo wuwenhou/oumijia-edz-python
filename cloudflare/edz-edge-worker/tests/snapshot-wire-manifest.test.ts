@@ -139,6 +139,33 @@ describe("Windows-proposed snapshot wire manifest candidate", () => {
     await expect(verifySnapshotWireManifest(bytes, await digest(bytes))).rejects.toThrow(/unknown property/);
   });
 
+  it("rejects schema versions this candidate does not implement", async () => {
+    const bytes = rawFrom((value) => { value.schema_version = 4; });
+    await expect(verifySnapshotWireManifest(bytes, await digest(bytes)))
+      .rejects.toThrow(/schema_version is not supported/);
+  });
+
+  it("rejects manifests larger than the candidate byte ceiling before parsing", async () => {
+    const bytes = new Uint8Array(2 * 1024 * 1024 + 1);
+    await expect(verifySnapshotWireManifest(bytes, "a".repeat(64)))
+      .rejects.toMatchObject({ code: "MANIFEST_TOO_LARGE" });
+  });
+
+  it("rejects shard arrays above the candidate shard ceiling", async () => {
+    const bytes = rawFrom((value) => {
+      const shards = Array.from({ length: 2049 }, (_, number) => ({
+        ...(base.shards[0]),
+        number,
+        payload_ref: "/internal/v1/shards/" + String(number).padStart(4, "0"),
+      }));
+      value.shards = shards;
+      value.record_count = shards.length;
+      value.total_bytes = shards.length * 100;
+    });
+    await expect(verifySnapshotWireManifest(bytes, await digest(bytes)))
+      .rejects.toThrow(/maximum supported shard count/);
+  });
+
   it("rejects wrong JSON types", async () => {
     const bytes = rawFrom((value) => { value.record_count = "3"; });
     await expect(verifySnapshotWireManifest(bytes, await digest(bytes))).rejects.toThrow(/record_count must be an integer/);
