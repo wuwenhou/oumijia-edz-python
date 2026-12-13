@@ -8,9 +8,9 @@ Last reviewed: 2026-12-14 (UTC).
 
 | Workstream | Branch HEAD | Latest coordinator/agent change |
 |---|---|---|
-| Cloudflare | `agent/m3-cloudflare-d1-workers-r2` @ `b7975369f053ca34ce2cd7b16018e4f260ca940e` (matrix/docs HEAD; code/test `a4ec4fd`) | Catalogue size safe-integer guard; CI run `49141117220` PASS (116/116 tests). |
-| Backend | `agent/m3-license-server-telegram-sync` @ `098c9445c72a87a7b397a0c1baa19bd6a0330736` (workflow HEAD; code/test `8c1750e`) | Standard public-repo CI run `49142247328` PASS (60 tests + 31 subtests); protocol review pending. |
-| Windows | `agent/m3-windows-catalog-client` @ `bc874189fc0ed0b595d546b30f861ace1ccd3808` (workflow HEAD; parser source/test `4653ff1`; docs `a3f2bdc`) | GitHub Actions run `49143288332` PASS: net48 x64 harness **103/103**. EPLAN 2022.0.3 probe still NOT RUN for this candidate. |
+| Cloudflare | `agent/m3-cloudflare-d1-workers-r2` @ `1de5c58c19ce0756edcadd9c76648d17e4e9f219` | Catalogue `size_bytes` safe-integer guard; code/test HEAD `a4ec4fd`, CI run `49141117220` PASS (116/116). |
+| Backend | `agent/m3-license-server-telegram-sync` @ `098c9445c72a87a7b397a0c1baa19bd6a0330736` | Code/test HEAD `8c1750e`; CI `49142247328` PASS (60 tests + 31 subtests); review pending. |
+| Windows | `agent/m3-windows-catalog-client` @ `fb3df706d0807597194531f5206e5446d57b45a1` (docs HEAD; code/test `3d0e206`) | Backend DTO §6 path/field mapping; CI run `49146250038` PASS (111/111 net48 x64). EPLAN probe remains separate. |
 
 No branch was merged to `main`.
 
@@ -20,7 +20,7 @@ No branch was merged to `main`.
 |---|---|---|
 | Cloudflare | GitHub Actions run [49141117220](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49141117220) completed SUCCESS on `a4ec4fd`: **14/14 Vitest files, 116/116 tests**, TypeScript typecheck, migration-copy check, local Miniflare migrations and snapshot write-barrier/nonce conformance all PASS. Catalog tests validate D1 `size_bytes` as positive safe integers. | CI/local emulator only; no remote D1/R2, live route or deployment evidence. |
 | Backend | GitHub Actions run [49142247328](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49142247328) SUCCESS on checkout `098c944` (code/test HEAD `8c1750e`): **60 passed, 31 subtests passed in 4.04s** across License Server, Sync Agent, shared vectors and signed HTTP integration. | Standard `ubuntu-latest` public-repository CI. No deploy. This does not imply AGENT-02 protocol approval or owner decisions. |
-| Windows | New standalone GitHub Actions run [49143288332](https://github.com/wuwenhou/Tool-Oumijia-EPLAN/actions/runs/49143288332): .NET Framework 4.8 x64 build and executable harness **TOTAL=103 PASS=103 FAIL=0 SKIP=0**. It includes provider tests, 25 strict parser cases + S-20 ZIP-name check, snapshot bootstrap and download tests. | This is standard Windows runner evidence, not EPLAN integration. Historic EPLAN 2022.0.3 probe 77/77 belongs only to old base `7876be8`; new EPLAN x64 probe, add-in unload/reload, MSI upgrade/rollback and catalog E2E remain NOT RUN. |
+| Windows | New standalone GitHub Actions run [49146250038](https://github.com/wuwenhou/Tool-Oumijia-EPLAN/actions/runs/49146250038): .NET Framework 4.8 x64 build/harness **TOTAL=111 PASS=111 FAIL=0 SKIP=0** on code/test HEAD `3d0e206`. It covers parser/S-20 plus D-01..D-21 including DTO path/field alignment, two expiry clocks, HTTP-status no-blind-refresh, `202 RESERVED` deferred signing, GET same-download URL renewal and unknown-state fail-closed. | Standard Windows runner, not EPLAN. The historic EPLAN 2022.0.3 probe 77/77 is only on old base `7876be8`; new EPLAN x64 probe, add-in unload/reload, MSI upgrade/rollback and catalog E2E remain NOT RUN. |
 
 ## IA-01..IA-08 — Backend protocol correction
 
@@ -108,9 +108,9 @@ Backend DTO description has been updated by coordinator commit `a3e52ce` to desc
 ## IA-11 remaining download / snapshot transport decisions
 
 Still not agreed across workstreams:
-- Exact download URL representation (SigV4 URL vs opaque Worker-resolved reference).
-- Allowed host set, required headers, TTL and redirect rules.
-- Binding of signed URL lifetime to remaining reservation time and refresh behavior, including a distinct URL-expiry signal; generic 403/404/410 must not trigger blind URL refresh. `RESERVATION_EXPIRED` is terminal and customer-facing 410; internal License Server uses 409.
+- Exact download URL representation (`SigV4` URL versus opaque Worker-resolved reference) and host allow-list.
+- Optional required headers and exact allowed redirect/host policy. Client-side rule is fixed: `url_expires_at` must precede reservation `expires_at`; renewal uses GET on the same `download_id` only while reservation remains live.
+- Expiry/refresh semantics are now aligned in the Windows candidate: separate reservation `expires_at` and signed URL `url_expires_at`; only GET `/api/v1/downloads/{download_id}` renews while the reservation remains live; `202 RESERVED` is not downloadable; `410 RESERVATION_EXPIRED` is terminal; R2 403/404/410 do not blindly renew. Worker endpoint behavior still needs implementation and cross-agent acceptance.
 - Authenticated transport binding of the out-of-band manifest SHA.
 - Snapshot export auth, bounded page DTO, opaque watermark and `payload_ref` resolution endpoint.
 - Exact Worker-scoped one-object cache-fill upload authorization DTO.
