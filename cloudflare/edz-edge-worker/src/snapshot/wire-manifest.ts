@@ -346,7 +346,7 @@ export async function verifySnapshotWireManifest(
 
   let source: string;
   try {
-    source = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
     fail("Manifest is not valid UTF-8.");
   }
