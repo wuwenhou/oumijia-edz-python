@@ -5,9 +5,13 @@ and the Cloudflare internal ingestion API (mocked here). No Telegram session,
 no Cloudflare call and no R2 mutation is performed by this module.
 
 Guarantees
-- enqueue is idempotent on (entity_type, entity_id, entity_revision);
+- enqueue is idempotent on (entity_type, entity_id, entity_revision); the same
+  tuple with a different operation/payload is a CONFLICT, never a silent merge;
 - dispatch retries only with the same event identity (server-side dedupe);
 - transient failures use bounded exponential backoff, permanent failures stop;
+- a 503 SNAPSHOT_BUILD_IN_PROGRESS keeps the event PENDING, does not advance
+  the contiguous SENT checkpoint, honors Retry-After and retries the same
+  event_id with identical payload bytes;
 - the checkpoint advances only over a contiguous SENT prefix;
 - an ambiguous send is retried with the same event_id, never with a new one.
 """
@@ -41,6 +45,10 @@ SCHEMA = (
     "INSERT OR IGNORE INTO outbox_state(id,checkpoint_seq,updated_at) VALUES(1,0,0)",
 )
 
+EVENT_IDENTITY_VERSION = "oumj-event-v2"
+MAX_PAYLOAD_BYTES = 65536
+MAX_BATCH_EVENTS = 500
+
 
 class TransientError(Exception):
     """Retryable transport failure (network, 5xx, rate limit, timeout)."""
@@ -50,25 +58,78 @@ class PermanentError(Exception):
     """Non-retryable transport failure (4xx contract violation)."""
 
 
+class SnapshotBuildInProgress(TransientError):
+    """HTTP 503 SNAPSHOT_BUILD_IN_PROGRESS with Retry-After."""
+
+    def __init__(self, retry_after):
+        self.retry_after = max(1.0, float(retry_after))
+        super().__init__("SNAPSHOT_BUILD_IN_PROGRESS")
+
+
+class EventConflict(Exception):
+    """Same (entity_type, entity_id, entity_revision) with different identity."""
+
+
 class SourceUnavailable(Exception):
     """Private source could not be read; do not fabricate or blindly retry."""
 
 
 def canonical_payload(payload: dict) -> str:
+    """Canonical JSON: sorted keys, no whitespace, Unicode preserved (UTF-8 later)."""
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
+def _reject_non_integer_numbers(value, path="payload"):
+    if isinstance(value, bool) or isinstance(value, int):
+        return
+    if isinstance(value, float):
+        raise ValueError(f"non-integer number at {path}: canonical events allow integers only")
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _reject_non_integer_numbers(item, f"{path}.{key}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _reject_non_integer_numbers(item, f"{path}[{index}]")
+
+
+def _length_prefixed(fields):
+    out = bytearray()
+    for field in fields:
+        raw = field.encode("utf-8") if isinstance(field, str) else field
+        out += len(raw).to_bytes(4, "big") + raw
+    return bytes(out)
+
+
 class CatalogEvent:
+    """Versioned event identity (v2).
+
+    Canonical payload bytes = UTF-8 of ``canonical_payload`` (integers only).
+    Identity = SHA-256 of the length-prefixed tuple
+    ``(oumj-event-v2, entity_type, entity_id, revision, operation, payload_sha256)``.
+    """
+
     def __init__(self, entity_type, entity_id, entity_revision, operation, payload):
         if operation not in ("UPSERT", "TOMBSTONE"):
             raise ValueError("invalid operation")
+        if not isinstance(entity_type, str) or not entity_type:
+            raise ValueError("invalid entity_type")
+        if not isinstance(entity_id, str) or not entity_id:
+            raise ValueError("invalid entity_id")
+        _reject_non_integer_numbers(payload)
         self.entity_type = entity_type
         self.entity_id = entity_id
         self.entity_revision = int(entity_revision)
+        if self.entity_revision <= 0:
+            raise ValueError("invalid entity_revision")
         self.operation = operation
         self.payload_json = canonical_payload(payload)
-        digest = hashlib.sha256(f"{entity_type}:{entity_id}:{entity_revision}:{self.payload_json}".encode()).hexdigest()
-        self.event_id = "ev_" + digest[:32]
+        self.payload_bytes = self.payload_json.encode("utf-8")
+        if len(self.payload_bytes) > MAX_PAYLOAD_BYTES:
+            raise ValueError("payload exceeds 64 KiB")
+        payload_sha = hashlib.sha256(self.payload_bytes).hexdigest()
+        identity = _length_prefixed([EVENT_IDENTITY_VERSION, entity_type, entity_id,
+                                     str(self.entity_revision), operation, payload_sha])
+        self.event_id = "ev2_" + hashlib.sha256(identity).hexdigest()
 
     def as_dict(self):
         return {"event_id": self.event_id, "entity_type": self.entity_type, "entity_id": self.entity_id,
@@ -79,16 +140,24 @@ class CatalogEvent:
 class MockIngestionClient:
     """Mock of the Cloudflare internal ingestion API with idempotent dedupe."""
 
-    def __init__(self, *, transient_failures=0, permanent=False, apply_then_raise=0):
+    def __init__(self, *, transient_failures=0, permanent=False, apply_then_raise=0,
+                 barrier_times=0, retry_after=30):
         self.applied = {}
         self.duplicates = 0
         self.calls = 0
         self.transient_failures = transient_failures
         self.permanent = permanent
         self.apply_then_raise = apply_then_raise
+        self.barrier_times = barrier_times
+        self.retry_after = retry_after
 
     def send_events(self, events):
+        if len(events) > MAX_BATCH_EVENTS:
+            raise PermanentError("batch too large")
         self.calls += 1
+        if self.barrier_times:
+            self.barrier_times -= 1
+            raise SnapshotBuildInProgress(self.retry_after)
         if self.transient_failures:
             self.transient_failures -= 1
             raise TransientError("503 unavailable")
@@ -142,11 +211,18 @@ class Outbox:
 
     def enqueue(self, event: CatalogEvent) -> bool:
         with self._tx() as db:
-            inserted = db.execute("""INSERT OR IGNORE INTO outbox_events(event_id,entity_type,entity_id,entity_revision,
+            existing = db.execute("""SELECT event_id FROM outbox_events
+                WHERE entity_type=? AND entity_id=? AND entity_revision=?""",
+                (event.entity_type, event.entity_id, event.entity_revision)).fetchone()
+            if existing is not None:
+                if existing["event_id"] != event.event_id:
+                    raise EventConflict("entity revision already recorded with a different operation/payload")
+                return False
+            db.execute("""INSERT INTO outbox_events(event_id,entity_type,entity_id,entity_revision,
                 operation,payload_json,created_at) VALUES(?,?,?,?,?,?,?)""",
                 (event.event_id, event.entity_type, event.entity_id, event.entity_revision,
-                 event.operation, event.payload_json, self.clock())).rowcount
-        return inserted == 1
+                 event.operation, event.payload_json, self.clock()))
+        return True
 
     def checkpoint(self):
         return self.db.execute("SELECT checkpoint_seq FROM outbox_state WHERE id=1").fetchone()[0]
@@ -163,10 +239,15 @@ class Outbox:
                             row["operation"], json.loads(row["payload_json"]))
 
     def dispatch_once(self, limit=50):
-        summary = {"sent": 0, "retry": 0, "failed": 0}
+        summary = {"sent": 0, "retry": 0, "barrier": 0, "failed": 0}
         for row in self.pending(limit):
             try:
                 self.transport.send_events([self._event(row)])
+            except SnapshotBuildInProgress as exc:
+                with self._tx() as db:
+                    db.execute("""UPDATE outbox_events SET next_attempt_at=?, last_error='SNAPSHOT_BUILD_IN_PROGRESS'
+                        WHERE seq=?""", (self.clock() + exc.retry_after, row["seq"]))
+                summary["barrier"] += 1
             except TransientError as exc:
                 with self._tx() as db:
                     attempts = row["attempts"] + 1

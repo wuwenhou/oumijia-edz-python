@@ -4,7 +4,7 @@ import tempfile
 import time
 import unittest
 
-from edzbot.sync_agent.outbox import (CatalogEvent, MockIngestionClient, Outbox, PermanentError,
+from edzbot.sync_agent.outbox import (CatalogEvent, EventConflict, MockIngestionClient, Outbox, PermanentError,
                                      SourceUnavailable, reconcile_source)
 from edzbot.sync_agent.transfer import MockTransferAdapter, TransferError
 
@@ -100,6 +100,37 @@ class OutboxTests(OutboxBase):
         self.outbox.dispatch_once()
         self.assertEqual(self.outbox.counts(), {"FAILED": 1})
 
+    def test_event_identity_includes_operation(self):
+        up = CatalogEvent("catalog_artifact", "a1", 1, "UPSERT", {"x": 1})
+        tomb = CatalogEvent("catalog_artifact", "a1", 1, "TOMBSTONE", {"x": 1})
+        self.assertNotEqual(up.event_id, tomb.event_id)
+        self.outbox.enqueue(up)
+        with self.assertRaises(EventConflict):
+            self.outbox.enqueue(tomb)
+
+    def test_event_canonical_unicode_and_numbers(self):
+        event = CatalogEvent("catalog_artifact", "a1", 1, "UPSERT", {"title": "Máy khởi động", "n": 10})
+        self.assertEqual(event.payload_json, '{"n":10,"title":"Máy khởi động"}')
+        with self.assertRaises(ValueError):
+            CatalogEvent("catalog_artifact", "a1", 1, "UPSERT", {"n": 1.5})
+
+    def test_barrier_503_keeps_pending_and_checkpoint(self):
+        self.client.barrier_times = 1
+        self.client.retry_after = 30
+        self.outbox.enqueue(self.event())
+        summary = self.outbox.dispatch_once()
+        self.assertEqual(summary["barrier"], 1)
+        self.assertEqual(self.outbox.counts(), {"PENDING": 1})
+        self.assertEqual(self.outbox.checkpoint(), 0)
+        row = self.outbox.db.execute("SELECT next_attempt_at,last_error,attempts FROM outbox_events").fetchone()
+        self.assertEqual(row["last_error"], "SNAPSHOT_BUILD_IN_PROGRESS")
+        self.assertEqual(row["attempts"], 0)
+        self.assertEqual(row["next_attempt_at"], self.clock.now + 30)
+        self.clock.now += 31
+        self.outbox.dispatch_once()
+        self.assertEqual(self.outbox.checkpoint(), 1)
+        self.assertEqual(len(self.client.applied), 1)
+
 
 class SourceReader:
     def __init__(self, result):
@@ -138,17 +169,20 @@ class TransferTests(unittest.TestCase):
         self.bytes = b"hello-edz" * 10
         import hashlib
         self.sha = hashlib.sha256(self.bytes).hexdigest()
-        self.adapter = MockTransferAdapter([{"job_id": "j1", "object_key": "edz/sha256/aa/x.edz",
+        self.adapter = MockTransferAdapter([{"job_id": "j1", "job_handle": "h-opaque-1",
+                                             "upload_authorization": "scoped-auth-1",
                                              "expected_sha256": self.sha, "expected_size": len(self.bytes)}],
                                            clock=self.clock)
 
     def test_claim_upload_complete(self):
         job = self.adapter.claim("agent-1")
         self.assertEqual(job["job_id"], "j1")
+        self.assertNotIn("object_key", job)
+        self.assertEqual(job["upload_authorization"], "scoped-auth-1")
         proof = self.adapter.upload(job, self.bytes)
         self.adapter.complete("j1", "agent-1", proof["sha256"], proof["size_bytes"])
         self.assertEqual(self.adapter.jobs["j1"]["state"], "COMPLETED")
-        self.assertIn("edz/sha256/aa/x.edz", self.adapter.objects)
+        self.assertIn("h-opaque-1", self.adapter.stored)
 
     def test_wrong_source_hash(self):
         job = self.adapter.claim("agent-1")
@@ -168,7 +202,7 @@ class TransferTests(unittest.TestCase):
         self.adapter.claim("agent-1")
         self.clock.now += 301
         again = self.adapter.claim("agent-2")
-        self.assertEqual(again["lease_owner"], "agent-2")
+        self.assertEqual(self.adapter.jobs[again["job_id"]]["lease_owner"], "agent-2")
 
 
 if __name__ == "__main__":

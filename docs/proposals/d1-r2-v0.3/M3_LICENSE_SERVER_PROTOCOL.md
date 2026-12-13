@@ -183,6 +183,21 @@ The Agent implements only a **pluggable transfer adapter** (`edzbot/sync_agent/t
 6. The download sequence should check eligibility (searchable) before availability, then License reserve, then URL (see §4 / DTO §6.4).
 7. The draft should state that the sync agent's cache-fill authorization is a scoped one-object URL, never bucket credentials.
 
+## 10. IA alignment (M3_INTEGRATION_ALIGNMENT.md)
+
+The shared cross-language vectors are consumed directly from `contracts/m3/m3_cross_language_vectors.v1.json` (the same file is mirrored in the Windows and Cloudflare repositories; no private copy is kept).
+
+- **IA-01 License Key refresh:** OWNER DECISION. Either the customer re-enters the key explicitly, or the owner approves OS-vault persistence. The prototype never persists the raw key; no silent persistence.
+- **IA-02 Session revocation:** activation, reservation, commit and release always call the License Server. Read-only catalogue requests may verify the token locally until expiry (cache TTL = token lifetime, max 1 h). Revocation is authoritative at the next server call. Outage: downloads fail closed (no reserve, `503`), local catalogue reads may continue with an unexpired token. Offline grace: OWNER DECISION (default 0).
+- **IA-03 Quota:** the `3 / 86400` example is ILLUSTRATIVE ONLY, not approved policy. Owner decides tiers and the rolling window.
+- **IA-04 Device ID:** OWNER DECISION (installation id vs hardware-derived, reinstall/restore, owner-controlled rebind). The prototype hashes the stable id the client supplies and binds one device per license.
+- **IA-05 Reservation:** terminal-state replay returns the terminal row (`RELEASED`/`EXPIRED`) and never re-reserves; a commit replay with identical SHA/size is idempotent; an ambiguous commit is retried with the same reservation id and values. A signed URL TTL must be shorter than the reservation's remaining lifetime; if the reservation expires, the Worker must re-reserve.
+- **IA-06 Event identity v2:** canonical payload is UTF-8 JSON with sorted keys, no whitespace, `ensure_ascii=false`, integers only. Identity = SHA-256 over the length-prefixed tuple `(oumj-event-v2, entity_type, entity_id, revision, operation, payload_sha256)`; `event_id = "ev2_" + hex`. Tuple conflict (same entity/revision, different operation or payload) is rejected, never merged. Payload limit 64 KiB, batch limit 500 events.
+- **IA-07 Cache fill:** the Agent never receives a raw R2 `object_key`. It receives an opaque `job_handle` and a one-object scoped `upload_authorization`; the Worker keeps the object key and verifies completion.
+- **IA-08 Snapshot barrier:** on `503 SNAPSHOT_BUILD_IN_PROGRESS` the outbox keeps the event `PENDING`, does not advance the contiguous SENT checkpoint, honors `Retry-After`, and retries the same `event_id` with identical payload bytes.
+- **Snapshot builder (Ubuntu):** restartable through Worker export pages and scoped upload URLs only (no D1/R2 credentials). Pages and shards are checkpointed; a lost lease/fence aborts the build and `READY` is never finalized without a live fence (the Worker verifies the fence at publication).
+
+
 ## 9. Open questions (owner / cross-agent)
 
 - Exact rolling quota window and plan tiers (commercial rule).
