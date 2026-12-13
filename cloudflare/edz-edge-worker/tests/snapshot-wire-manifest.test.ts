@@ -1,0 +1,171 @@
+import { createHash } from "node:crypto";
+import { describe, expect, it } from "vitest";
+import {
+  expectedSnapshotZipEntryName,
+  serializeSnapshotWireManifest,
+  verifySnapshotWireManifest,
+  type SnapshotWireManifest,
+} from "../src/snapshot/wire-manifest";
+
+const base: SnapshotWireManifest = {
+  schema_version: 3,
+  contract_version: "m3-snapshot-v1",
+  snapshot_id: "snapshot_20261213_01",
+  generation: 1,
+  generated_at_utc: "2026-12-13T15:00:00Z",
+  record_count: 3,
+  total_bytes: 300,
+  previous_snapshot_id: null,
+  min_client_version: "0.8.0.8",
+  data_watermark: "opaque-watermark-token-20261213",
+  shards: [
+    {
+      number: 0,
+      sha256: "a".repeat(64),
+      size_bytes: 100,
+      row_count: 1,
+      codec: "zip-deflate",
+      payload_ref: "/internal/v1/snapshots/snapshot_20261213_01/shards/00000",
+    },
+    {
+      number: 1,
+      sha256: "b".repeat(64),
+      size_bytes: 200,
+      row_count: 2,
+      codec: "zip-deflate",
+      payload_ref: "/internal/v1/snapshots/snapshot_20261213_01/shards/00001",
+    },
+  ],
+};
+
+function digest(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function rawFrom(change: (value: Record<string, unknown>) => void): Uint8Array {
+  const value = JSON.parse(JSON.stringify(base)) as Record<string, unknown>;
+  change(value);
+  return new TextEncoder().encode(JSON.stringify(value));
+}
+
+describe("Windows-proposed snapshot wire manifest candidate", () => {
+  it("serializes the fixed property template without an embedded self-hash", async () => {
+    const bytes = serializeSnapshotWireManifest(base);
+    const text = new TextDecoder().decode(bytes);
+    expect(text.startsWith('{"schema_version":3,"contract_version":"m3-snapshot-v1"')).toBe(true);
+    expect(text).not.toContain("manifest_sha256");
+    const result = await verifySnapshotWireManifest(bytes, digest(bytes));
+    expect(result.manifest).toEqual(base);
+  });
+
+  it("checks the external digest over exact bytes before parsing", async () => {
+    const invalid = new TextEncoder().encode("{not-json");
+    await expect(verifySnapshotWireManifest(invalid, "0".repeat(64)))
+      .rejects.toMatchObject({ code: "MANIFEST_HASH_MISMATCH" });
+  });
+
+  it("rejects a UTF-8 BOM", async () => {
+    const bytes = new Uint8Array([0xef, 0xbb, 0xbf, ...serializeSnapshotWireManifest(base)]);
+    await expect(verifySnapshotWireManifest(bytes, digest(bytes))).rejects.toThrow(/BOM/);
+  });
+
+  it("rejects duplicate top-level properties", async () => {
+    const valid = new TextDecoder().decode(serializeSnapshotWireManifest(base));
+    const duplicate = valid.replace('"schema_version":3,', '"schema_version":3,"schema_version":3,');
+    const bytes = new TextEncoder().encode(duplicate);
+    await expect(verifySnapshotWireManifest(bytes, digest(bytes))).rejects.toThrow(/duplicate property/);
+  });
+
+  it("rejects duplicate shard properties", async () => {
+    const valid = new TextDecoder().decode(serializeSnapshotWireManifest(base));
+    const duplicate = valid.replace('"number":0,', '"number":0,"number":0,');
+    const bytes = new TextEncoder().encode(duplicate);
+    await expect(verifySnapshotWireManifest(bytes, digest(bytes))).rejects.toThrow(/duplicate property/);
+  });
+
+  it("rejects unknown top-level properties", async () => {
+    const valid = new TextDecoder().decode(serializeSnapshotWireManifest(base));
+    const unknown = valid.replace(',"shards":[', ',"unexpected":true,"shards":[');
+    const bytes = new TextEncoder().encode(unknown);
+    await expect(verifySnapshotWireManifest(bytes, digest(bytes))).rejects.toThrow(/unknown property/);
+  });
+
+  it("rejects unknown shard properties", async () => {
+    const valid = new TextDecoder().decode(serializeSnapshotWireManifest(base));
+    const unknown = valid.replace('"codec":"zip-deflate",', '"unexpected":true,"codec":"zip-deflate",');
+    const bytes = new TextEncoder().encode(unknown);
+    await expect(verifySnapshotWireManifest(bytes, digest(bytes))).rejects.toThrow(/unknown property/);
+  });
+
+  it("rejects missing required properties", async () => {
+    const valid = new TextDecoder().decode(serializeSnapshotWireManifest(base));
+    const missing = valid.replace('"generation":1,', "");
+    const bytes = new TextEncoder().encode(missing);
+    await expect(verifySnapshotWireManifest(bytes, digest(bytes))).rejects.toThrow(/missing required property/);
+  });
+
+  it("rejects an embedded self-hash field", async () => {
+    const valid = new TextDecoder().decode(serializeSnapshotWireManifest(base));
+    const withSelfHash = valid.replace(',"shards":[', ',"manifest_sha256":"' + "a".repeat(64) + '","shards":[');
+    const bytes = new TextEncoder().encode(withSelfHash);
+    await expect(verifySnapshotWireManifest(bytes, digest(bytes))).rejects.toThrow(/unknown property/);
+  });
+
+  it("rejects wrong JSON types", async () => {
+    const bytes = rawFrom((value) => { value.record_count = "3"; });
+    await expect(verifySnapshotWireManifest(bytes, digest(bytes))).rejects.toThrow(/record_count must be an integer/);
+  });
+
+  it("rejects fractional numeric values", async () => {
+    const valid = new TextDecoder().decode(serializeSnapshotWireManifest(base));
+    const fractional = valid.replace('"record_count":3', '"record_count":3.5');
+    const bytes = new TextEncoder().encode(fractional);
+    await expect(verifySnapshotWireManifest(bytes, digest(bytes))).rejects.toThrow(/record_count must be an integer/);
+  });
+
+  it("rejects exponent-form numeric values as non-canonical bytes", async () => {
+    const valid = new TextDecoder().decode(serializeSnapshotWireManifest(base));
+    const exponent = valid.replace('"record_count":3', '"record_count":3e0');
+    const bytes = new TextEncoder().encode(exponent);
+    await expect(verifySnapshotWireManifest(bytes, digest(bytes))).rejects.toThrow(/fixed canonical property order/);
+  });
+
+  it("rejects an invalid timestamp", async () => {
+    const bytes = rawFrom((value) => { value.generated_at_utc = "2026-13-40T25:61:61Z"; });
+    await expect(verifySnapshotWireManifest(bytes, digest(bytes))).rejects.toThrow(/timestamp/);
+  });
+
+  it("rejects trailing JSON content", async () => {
+    const bytes = new TextEncoder().encode(new TextDecoder().decode(serializeSnapshotWireManifest(base)) + "{}");
+    await expect(verifySnapshotWireManifest(bytes, digest(bytes))).rejects.toThrow(/trailing JSON content/);
+  });
+
+  it("rejects non-opaque URL payload references", async () => {
+    const bytes = rawFrom((value) => {
+      const shards = value.shards as Array<Record<string, unknown>>;
+      shards[0].payload_ref = "https://example.invalid/object";
+    });
+    await expect(verifySnapshotWireManifest(bytes, digest(bytes))).rejects.toThrow(/opaque API reference/);
+  });
+
+  it("rejects non-ZIP codecs and does not enable Zstandard", async () => {
+    const bytes = rawFrom((value) => {
+      const shards = value.shards as Array<Record<string, unknown>>;
+      shards[0].codec = "zstd";
+    });
+    await expect(verifySnapshotWireManifest(bytes, digest(bytes))).rejects.toThrow(/Zstd is disabled/);
+  });
+
+  it("rejects row and payload total mismatches", async () => {
+    const badRows = rawFrom((value) => { value.record_count = 4; });
+    await expect(verifySnapshotWireManifest(badRows, digest(badRows))).rejects.toMatchObject({ code: "ROW_COUNT_MISMATCH" });
+    const badBytes = rawFrom((value) => { value.total_bytes = 301; });
+    await expect(verifySnapshotWireManifest(badBytes, digest(badBytes))).rejects.toMatchObject({ code: "SIZE_MISMATCH" });
+  });
+
+  it("uses the agreed five-digit ZIP entry naming candidate", () => {
+    expect(expectedSnapshotZipEntryName(0)).toBe("shard-00000.sqlite");
+    expect(expectedSnapshotZipEntryName(12)).toBe("shard-00012.sqlite");
+    expect(expectedSnapshotZipEntryName(100000)).toBe("shard-100000.sqlite");
+  });
+});
