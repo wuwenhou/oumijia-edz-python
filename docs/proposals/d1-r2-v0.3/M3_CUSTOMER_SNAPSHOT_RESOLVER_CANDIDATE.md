@@ -42,4 +42,6 @@ The shard-resolution `data` object contains `url`, `url_expires_at`, `sha256`, `
 
 `tests/snapshot-resolver.test.ts` covers authentication, minimum client version, READY-only behavior, exact manifest digest, payload-ref lookup/ambiguity, cross-snapshot collisions, signer TTL, URL scheme/host allow-list, missing signer/object key, reserved headers, CR/LF injection, prototype keys and case-insensitive duplicate header names.
 
+Latest Cloudflare Actions run [49250768247](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49250768247) passed **18/18 Vitest files, 157/157 tests**, TypeScript typecheck, local Miniflare migrations and snapshot write-barrier/internal nonce conformance. The resolver test file contains 14 tests within that suite. The same run includes the strict `pr1_` wire parser contract.
+
 The implementation is a pure resolver service with injectable signer and synthetic registry rows. It does not query D1, call R2, create a real signed URL, configure HMAC secrets, authenticate a real License Key, or register an API route. The customer route prefix in `src/index.ts` must remain fail-closed until the session DTO is accepted and the approved D1 migration supplies generation, opaque watermark and payload_ref. No deployment or remote resource operation is part of this candidate.
