@@ -21,7 +21,7 @@ The authenticator therefore does **not** query current License Key status or the
 
 `tests/snapshot-authenticated-route-candidate.test.ts` signs synthetic `oumj1` tokens with a test-only HMAC key and exercises the complete bearer → local token verification → v1 envelope → manifest SHA / shard resolver flow. It checks valid manifest access and shard URL resolution; tampered signature; wrong audience; expired token; unknown `kid`; malformed client version before key lookup; unavailable key store; and no token/object-key leakage.
 
-Cloudflare Actions run [49291304676](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49291304676) passed **20/20 Vitest files, 176/176 tests**, TypeScript typecheck, local Miniflare migrations and snapshot write-barrier/internal nonce conformance.
+Cloudflare Actions run [49300690877](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49300690877) passed **22/22 Vitest files, 186/186 tests**, TypeScript typecheck, local Miniflare migrations and snapshot write-barrier/internal nonce conformance. The current suite also covers the complete signed `oumj1` → bounded fake-D1 → manifest/HMAC → `pr1_` resolver → signer E2E.
 
 ## Not implemented / no authority implied
 
