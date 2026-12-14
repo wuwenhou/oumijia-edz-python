@@ -8,7 +8,7 @@ Last reviewed: 2026-12-14 (UTC).
 
 | Workstream | Branch HEAD | Latest coordinator/agent change |
 |---|---|---|
-| Cloudflare | `agent/m3-cloudflare-d1-workers-r2` @ `9061d6323a5e89881aeda1b44083ee1c92704bc5` (source/test HEAD); docs tip `54938cc43fb4ae7a83b2d8ac3f679c81b9261455` | Run `49184862620` SUCCESS: 14/14 Vitest files, 117/117 tests; response-envelope assertions and explicit fail-closed activation/download routes. |
+| Cloudflare | `agent/m3-cloudflare-d1-workers-r2` @ `9061d6323a5e89881aeda1b44083ee1c92704bc5` (source/test HEAD); docs tip `8f5f50917967cf1afe178d2a252350907e9e5be9` | Run `49184862620` SUCCESS: 14/14 Vitest files, 117/117 tests; response-envelope assertions and explicit fail-closed activation/download routes. |
 | Backend | `agent/m3-license-server-telegram-sync` @ `905a156112c2daa7c82bc173da140641f3d99a8b` (DTO documentation tip; code/test through `8c1750e`, CI workflow `098c944`) | Run `49142247328` SUCCESS: 60 tests + 31 subtests; DTO now explicitly requires the versioned envelope and defines `/api/v1/session/activate`. Protocol sign-off remains pending. |
 | Windows | `agent/m3-windows-catalog-client` @ `cbfba2b3a3e740fccf110c1d9ad432cfffbfa5b6` (docs tip; functional code/test `5619696`) | Run `49184205072` SUCCESS: .NET Framework 4.8 x64 **112/112** including strict API-envelope parsing; EPLAN 2022.0.3 probe remains NOT RUN. |
 
@@ -55,6 +55,8 @@ Candidate properties:
 - ZIP archive / Deflate method 8; single `shard-NNNNN.sqlite` entry. Wire codec literal candidate: `zip-deflate`. Zstd remains disabled.
 - `payload_ref` is an opaque API reference, not a URL, R2 key or numeric-only sequence.
 - The candidate remains parallel to the old registry manifest. No Worker route, registry wiring or catalogue SQL integration is made.
+
+A direct schema audit also confirms that the current D1 migration does **not** define a `catalog_records` table; it defines the operational catalogue model (`catalog_artifacts`, publications, versions, evidence, metadata and related tables). Therefore the Windows customer-shard DDL is a separate projection contract, not an exportable table already present in M1/D1. A deterministic projection query/materializer, stable `record_id` mapping, shard partitioning and export endpoint are still required before IA-09 can be implemented. No `catalog_records` table or export path was added.
 
 CI evidence for the source/test follow-up is recorded above. CI does **not** validate remote D1/R2 or deploy the Worker.
 
