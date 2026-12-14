@@ -51,13 +51,17 @@ The route returns only the short-lived HTTPS URL, its expiry, SHA-256, size and 
 
 ## Existing-schema blocker
 
-The current M1 migration migrations/0001_catalog_m1.sql has neither catalog_snapshots.generation nor catalog_snapshot_shards.payload_ref. It also does not persist a compression column in catalog_snapshots; the current internal publish manifest knows compression, but a customer read projection must not guess it from object keys. Therefore this query contract cannot yet run against the existing D1 schema.
+The current M1 migration migrations/0001_catalog_m1.sql has neither catalog_snapshots.generation nor catalog_snapshot_shards.payload_ref. Therefore the resolver SQL cannot yet run against the existing D1 schema.
 
-A separately reviewed migration must define generation semantics, immutable globally unique payload_ref values and an explicit ZIP-only compression proof/field. It must add the corresponding indexes before any route wiring. Existing rows remain unservable until rebuilt with the approved v3 fields. No migration, D1 write, route registration, R2 operation, Worker secret or deployment is performed by this proposal.
+No separate compression column is required for this candidate: the repository derives compression only by comparing every private object_key byte-for-byte with snapshotShardObjectKey(snapshot_id, shard_number, 'zip'), 'zstd' or 'none'. The wire adapter accepts only the proven ZIP mapping and rejects the other two. A missing, mixed or non-canonical object-key pattern fails closed; the repository never guesses codec from a loose suffix match.
+
+A separately reviewed migration must define generation semantics, immutable globally unique payload_ref values and the supporting indexes before any route wiring. Existing rows remain unservable until rebuilt with the approved v3 fields. No migration, D1 write, route registration, R2 operation, Worker secret or deployment is performed by this proposal.
 
 ## Test evidence
 
 - Unit tests cover duplicate global matches, mismatched parent/global descriptors and unbounded index results.
 - Route tests verify loadShardResolverContext(payloadRef) receives the exact opaque reference and malformed path segments are rejected before any registry query.
 - The authenticated route candidate verifies the oumj1 session before registry access and proves that the object signer is called with exactly two parameters: private object key and TTL.
-- These are synthetic row/mocked signer tests, not D1 query or R2 end-to-end evidence.
+- The D1 adapter implementation is in `src/snapshot/d1-resolver-source-candidate.ts`; its 6 tests use fake D1 query results and verify `LIMIT 2`, parent-only `LIMIT 2049`, watermark derivation, duplicate detection, object-key proof and fail-closed behavior with the M1 schema.
+- Cloudflare CI [49294019560](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49294019560) passes 21/21 test files and 184/184 tests, including TypeScript and local Miniflare write-barrier/nonce checks.
+- These are synthetic row/fake-D1/mocked signer tests, not a real D1 query, R2 end-to-end request or Worker route.
