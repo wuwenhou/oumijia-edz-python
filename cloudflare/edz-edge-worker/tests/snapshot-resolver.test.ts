@@ -18,7 +18,7 @@ const readySnapshot: SnapshotRegistryReadRow = {
   previous_snapshot_id: null,
   total_bytes: 123,
   minimum_client_version: "0.8.0.8",
-  data_watermark_token: "w1.ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+  data_watermark_token: "w1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
   snapshot_state: "READY",
   compression: "zip",
   internal_manifest_sha256: "f".repeat(64),
