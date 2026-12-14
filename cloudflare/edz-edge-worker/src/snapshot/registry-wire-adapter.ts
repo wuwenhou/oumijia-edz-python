@@ -1,3 +1,4 @@
+import { isSnapshotPayloadRef } from "./payload-ref";
 import {
   serializeSnapshotWireManifest,
   type SnapshotWireManifest,
@@ -115,8 +116,7 @@ export async function buildSnapshotWireArtifact(
     if (row.shard_number !== index) {
       return fail("SNAPSHOT_SHARD_SEQUENCE_INVALID", "Shard numbers must be contiguous from zero.");
     }
-    if (!row.payload_ref || typeof row.payload_ref !== "string" || /^\d+$/.test(row.payload_ref) ||
-        row.payload_ref.includes("://") || /[?#]/.test(row.payload_ref)) {
+    if (!isSnapshotPayloadRef(row.payload_ref)) {
       return fail("SNAPSHOT_PAYLOAD_REF_INVALID", "Each shard requires an opaque API payload_ref.");
     }
     if (seenRefs.has(row.payload_ref)) {
