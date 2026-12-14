@@ -59,16 +59,18 @@ class FilenameKeyAuditTests(unittest.TestCase):
     def test_classifies_known_legacy_forms_without_rewriting(self):
         with tempfile.TemporaryDirectory() as temp:
             db = Path(temp) / "legacy.sqlite"
-            filename = "İstanbul.edz"
-            py_legacy = filename.lower()
-            ascii_legacy = filename.translate(str.maketrans(
+            py_filename = "ΟΣ.edz"
+            ascii_filename = "ĐỘNG CƠ.EDZ"
+            wire_filename = "Part.edz"
+            py_legacy = py_filename.lower()
+            ascii_legacy = ascii_filename.translate(str.maketrans(
                 "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"
             ))
             rows = [
-                ("a1", filename, py_legacy),
-                ("a2", filename, ascii_legacy),
-                ("a3", filename, wire_key_v1(filename)),
-                ("a4", filename, "some-other-key"),
+                ("a1", py_filename, py_legacy),
+                ("a2", ascii_filename, ascii_legacy),
+                ("a3", wire_filename, wire_key_v1(wire_filename)),
+                ("a4", "other.edz", "some-other-key"),
             ]
             create_database(db, rows)
             before = hashlib.sha256(db.read_bytes()).hexdigest()
