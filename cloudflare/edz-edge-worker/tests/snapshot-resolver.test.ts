@@ -209,6 +209,32 @@ describe("candidate snapshot resolver", () => {
     )).rejects.toMatchObject({ code: "SIGNED_URL_HEADERS_INVALID" });
   });
 
+  it("rejects prototype and case-insensitive duplicate storage headers", async () => {
+    await expect(resolveSnapshotShard(
+      authenticated, [readySnapshot], [shard], payloadRef,
+      async () => ({
+        url: "https://storage.example/object",
+        url_expires_at: "2026-12-14T05:02:00.000Z",
+        required_headers: JSON.parse('{"__proto__":"pollute"}'),
+      }),
+      { now: new Date("2026-12-14T05:00:00.000Z"), allowedStorageHosts: ["storage.example"] },
+    )).rejects.toMatchObject({ code: "SIGNED_URL_HEADERS_INVALID" });
+
+    const duplicateHeaders: Record<string, string> = {
+      "X-Object-Key": "first",
+      "x-object-key": "second",
+    };
+    await expect(resolveSnapshotShard(
+      authenticated, [readySnapshot], [shard], payloadRef,
+      async () => ({
+        url: "https://storage.example/object",
+        url_expires_at: "2026-12-14T05:02:00.000Z",
+        required_headers: duplicateHeaders,
+      }),
+      { now: new Date("2026-12-14T05:00:00.000Z"), allowedStorageHosts: ["storage.example"] },
+    )).rejects.toMatchObject({ code: "SIGNED_URL_HEADERS_INVALID" });
+  });
+
   it("rejects a signed URL that exceeds the requested TTL", async () => {
     await expect(resolveSnapshotShard(
       authenticated, [readySnapshot], [shard], payloadRef,
