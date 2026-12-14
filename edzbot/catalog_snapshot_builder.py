@@ -7,10 +7,12 @@ historical filename-key audit is an exact MATCH.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import sys
@@ -38,6 +40,7 @@ SNAPSHOT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
 CLIENT_VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 WATERMARK_RE = re.compile(r"^[A-Za-z0-9._~-]{16,2048}$")
 MAX_SAFE_INTEGER = 9_007_199_254_740_991
+PAYLOAD_REF_RE = re.compile(r"^pr1_[A-Za-z0-9_-]{22}$")
 
 CATALOG_RECORDS_DDL = """
 CREATE TABLE catalog_records(
@@ -439,6 +442,23 @@ def _zip_shard(sqlite_path: Path, zip_path: Path, entry_name: str) -> None:
         archive.writestr(info, sqlite_path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
 
 
+def _new_payload_ref() -> str:
+    """Generate a random 128-bit versioned opaque shard reference."""
+    encoded = base64.urlsafe_b64encode(secrets.token_bytes(16)).decode("ascii").rstrip("=")
+    return "pr1_" + encoded
+
+
+def _validate_payload_refs(values: Iterable[str] | None, shard_count: int) -> list[str]:
+    refs = list(values) if values is not None else [_new_payload_ref() for _ in range(shard_count)]
+    if len(refs) != shard_count:
+        raise SnapshotBuildError("PAYLOAD_REF_COUNT_MISMATCH")
+    if any(not isinstance(value, str) or not PAYLOAD_REF_RE.fullmatch(value) for value in refs):
+        raise SnapshotBuildError("INVALID_PAYLOAD_REF")
+    if len(set(refs)) != len(refs):
+        raise SnapshotBuildError("DUPLICATE_PAYLOAD_REF")
+    return refs
+
+
 def build_local_snapshot(
     database: str | Path,
     output_dir: str | Path,
@@ -450,10 +470,13 @@ def build_local_snapshot(
     max_rows: int,
     previous_snapshot_id: str | None = None,
     generated_at: datetime | None = None,
+    payload_refs: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Build a ZIP-Deflate snapshot directory without network or database writes."""
     _validate_manifest_inputs(snapshot_id, generation, min_client_version, data_watermark, max_rows)
     records, audit = materialize_customer_records(database)
+    shard_count = (len(records) + max_rows - 1) // max_rows
+    resolved_payload_refs = _validate_payload_refs(payload_refs, shard_count)
 
     if previous_snapshot_id is not None and not SNAPSHOT_ID_RE.fullmatch(previous_snapshot_id):
         raise SnapshotBuildError("INVALID_PREVIOUS_SNAPSHOT_ID")
@@ -486,7 +509,7 @@ def build_local_snapshot(
                 "size_bytes": len(payload),
                 "row_count": len(chunk),
                 "codec": "zip-deflate",
-                "payload_ref": "catalog-shard-" + snapshot_id + "-" + str(shard_number).zfill(5),
+                "payload_ref": resolved_payload_refs[shard_number],
             })
             sqlite_path.unlink()
 
