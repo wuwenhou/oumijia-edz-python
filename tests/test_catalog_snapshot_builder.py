@@ -196,7 +196,7 @@ class CatalogSnapshotBuilderTests(unittest.TestCase):
             snapshot_id="snapshot-local-0001",
             generation=1,
             min_client_version="1.0.0.0",
-            data_watermark="local-projection-watermark-v1",
+            data_watermark="w1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             max_rows=1,
         )
 
@@ -268,7 +268,7 @@ class CatalogSnapshotBuilderTests(unittest.TestCase):
             snapshot_id="snapshot-deterministic-0001",
             generation=7,
             min_client_version="1.0.0.0",
-            data_watermark="local-projection-watermark-v1",
+            data_watermark="w1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             max_rows=1,
             generated_at=generated_at,
             payload_refs=[
@@ -297,7 +297,7 @@ class CatalogSnapshotBuilderTests(unittest.TestCase):
             snapshot_id="snapshot-random-refs-0001",
             generation=1,
             min_client_version="1.0.0.0",
-            data_watermark="local-projection-watermark-v1",
+            data_watermark="w1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             max_rows=1,
         )
         manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
@@ -305,6 +305,27 @@ class CatalogSnapshotBuilderTests(unittest.TestCase):
         self.assertEqual(report["shard_count"], 2)
         self.assertEqual(len(refs), len(set(refs)))
         self.assertTrue(all(re.fullmatch(r"pr1_[A-Za-z0-9_-]{22}", value) for value in refs))
+
+    def test_invalid_watermark_version_or_length_blocks_build(self):
+        invalid_watermarks = [
+            "w2_" + ("A" * 43),
+            "w1_short",
+            "12345678901234567890123456789012345678901234567",
+        ]
+        for index, watermark in enumerate(invalid_watermarks):
+            with self.subTest(watermark=watermark):
+                output = self.root / ("invalid-watermark-" + str(index))
+                with self.assertRaisesRegex(SnapshotBuildError, "INVALID_OPAQUE_WATERMARK"):
+                    build_local_snapshot(
+                        self.database,
+                        output,
+                        snapshot_id="snapshot-invalid-watermark-" + str(index),
+                        generation=1,
+                        min_client_version="1.0.0.0",
+                        data_watermark=watermark,
+                        max_rows=1,
+                    )
+                self.assertFalse(output.exists())
 
     def test_invalid_duplicate_or_wrong_count_payload_refs_block_build(self):
         invalid_cases = [
@@ -322,7 +343,7 @@ class CatalogSnapshotBuilderTests(unittest.TestCase):
                         snapshot_id="snapshot-invalid-refs-" + str(index),
                         generation=1,
                         min_client_version="1.0.0.0",
-                        data_watermark="local-projection-watermark-v1",
+                        data_watermark="w1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                         max_rows=1,
                         payload_refs=payload_refs,
                     )
@@ -344,7 +365,7 @@ class CatalogSnapshotBuilderTests(unittest.TestCase):
                 snapshot_id="snapshot-local-0002",
                 generation=1,
                 min_client_version="1.0.0.0",
-                data_watermark="local-projection-watermark-v1",
+                data_watermark="w1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                 max_rows=100,
             )
         self.assertFalse(output.exists())
@@ -366,7 +387,7 @@ class CatalogSnapshotBuilderTests(unittest.TestCase):
                 snapshot_id="snapshot-local-0003",
                 generation=1,
                 min_client_version="1.0.0.0",
-                data_watermark="local-projection-watermark-v1",
+                data_watermark="w1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                 max_rows=100,
             )
         self.assertFalse(output.exists())
@@ -381,7 +402,7 @@ class CatalogSnapshotBuilderTests(unittest.TestCase):
                 snapshot_id="snapshot-local-0004",
                 generation=1,
                 min_client_version="1.0.0.0",
-                data_watermark="local-projection-watermark-v1",
+                data_watermark="w1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                 max_rows=100,
             )
 
