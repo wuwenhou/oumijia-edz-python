@@ -29,7 +29,7 @@ const shardRows: SnapshotShardReadRow[] = [
     sha256: "b".repeat(64),
     size_bytes: 200,
     row_count: 2,
-    payload_ref: "pr1.snapshot-20261214-01-00001",
+    payload_ref: "pr1_BBBBBBBBBBBBBBBBBBBBBB",
     object_key: "private/r2/object/path/shard-00001.zip",
   },
   {
@@ -38,7 +38,7 @@ const shardRows: SnapshotShardReadRow[] = [
     sha256: "a".repeat(64),
     size_bytes: 100,
     row_count: 1,
-    payload_ref: "pr1.snapshot-20261214-01-00000",
+    payload_ref: "pr1_AAAAAAAAAAAAAAAAAAAAAA",
     object_key: "private/r2/object/path/shard-00000.zip",
   },
 ];
@@ -98,6 +98,13 @@ describe("snapshot registry → schema-v3 wire adapter candidate", () => {
     await expectAdapterError(
       buildSnapshotWireArtifact({ ...snapshot, compression: "zstd" }, shardRows),
       "SNAPSHOT_CODEC_UNSUPPORTED",
+    );
+  });
+
+  it("rejects payload refs that do not match the versioned 128-bit token format", async () => {
+    await expectAdapterError(
+      buildSnapshotWireArtifact(snapshot, [{ ...shardRows[1], payload_ref: "opaque-but-not-pr1" }]),
+      "SNAPSHOT_PAYLOAD_REF_INVALID",
     );
   });
 
