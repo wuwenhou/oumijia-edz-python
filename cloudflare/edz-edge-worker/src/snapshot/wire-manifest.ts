@@ -37,7 +37,7 @@ export class SnapshotWireManifestError extends Error {
 const SHA256 = /^[0-9a-f]{64}$/;
 const SNAPSHOT_ID = /^[A-Za-z0-9_-]{8,80}$/;
 const CONTRACT_VERSION = /^[A-Za-z0-9._-]{1,48}$/;
-const WATERMARK = /^[A-Za-z0-9._~-]{16,2048}$/;
+const WATERMARK = /^w1_[A-Za-z0-9_-]{43}$/;
 const PAYLOAD_REF = /^pr1_[A-Za-z0-9_-]{22}$/;
 const encoder = new TextEncoder();
 const MAX_JSON_NESTING_DEPTH = 32;
@@ -264,7 +264,7 @@ export function validateSnapshotWireManifest(value: unknown): SnapshotWireManife
 
   assertString(value.data_watermark, "data_watermark", 2048);
   if (!WATERMARK.test(value.data_watermark) || /^\d+$/.test(value.data_watermark)) {
-    fail("data_watermark must be an opaque token, not a raw sequence number.");
+    fail("data_watermark must use the versioned w1_ HMAC-SHA-256 token format.");
   }
 
   if (!Array.isArray(value.shards)) fail("shards must be an array.");
