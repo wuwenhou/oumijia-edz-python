@@ -48,7 +48,7 @@ The License Key is not echoed or persisted by the customer client. After activat
 | `product_id` | opaque string (UUID) | YES | |
 | `part_key` | string | YES | exact EPLAN part key, case preserved |
 | `filename` | string | YES | published EDZ basename |
-| `filename_key_v1` | string | YES | Canonical customer wire value: `@edz-file:` + NFC(basename).lower(); legacy M1/D1 storage may remain prefixless as an internal index representation, pending Backend approval |
+| `filename_key_v1` | string | YES | Candidate wire value: `@edz-file:` + NFC basename processed by the pinned Unicode 15.1 per-scalar single-scalar lowercase map in `contracts/filename_key_v1_unicode_15_1.json`; prefixless storage candidate is the same computed value without the sentinel, using BINARY comparison. NOT FROZEN pending all-workstream acceptance. |
 | `sha256` | 64 lowercase hex | YES | blob content identity |
 | `size_bytes` | integer | YES | |
 | `destination_id` / `destination_message_id` | integer | **NO** | backend only |
@@ -57,6 +57,12 @@ The License Key is not echoed or persisted by the customer client. After activat
 | operator identity, private paths, signed URLs | string | **NO** | never |
 
 `catalog_record_id` used by the Windows local catalog is `version_id + ':' + product_id` (both opaque).
+
+### 2.1 Filename-key Unicode candidate (IA-10, NOT FROZEN)
+
+The shared candidate is defined by `contracts/filename_key_v1_unicode_15_1.json` (Unicode 15.1.0). Extract basename after the last `/` or `\\`, normalize to NFC, then map each Unicode scalar through the frozen one-scalar lowercase offset table. If a Unicode lowercase mapping expands to multiple scalars (for example U+0130 LATIN CAPITAL LETTER I WITH DOT ABOVE), preserve the original scalar. This is deliberately per-scalar and context-free (capital Greek sigma maps to ordinary small sigma, not contextual final sigma). Do not use `str.lower()`, `ToLowerInvariant()`, JavaScript `toLowerCase()`, `casefold()` or SQL `lower()` as the definition.
+
+The proposed wire key adds exactly `@edz-file:`; the proposed historical-storage representation omits that prefix. Both values are computed by application code from the same map and compared/stored with SQLite/D1 BINARY semantics. No SQL lowercase function is used. The table SHA-256 is `6b5d676001ecf42bc03fb53af7335fe29c076be2bdee6b000f646f2efdf12d6e`. This is a candidate implementation only: prefixless-storage compatibility, Unicode 15.1 adoption, and all 19 shared vectors still require explicit Backend, Cloudflare and Windows acceptance. No M1 rewrite or migration is authorized.
 
 ## 3. Enums
 
