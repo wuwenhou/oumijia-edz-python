@@ -24,7 +24,7 @@ const base: SnapshotWireManifest = {
       size_bytes: 100,
       row_count: 1,
       codec: "zip-deflate",
-      payload_ref: "/internal/v1/snapshots/snapshot_20261213_01/shards/00000",
+      payload_ref: "pr1_AAAAAAAAAAAAAAAAAAAAAA",
     },
     {
       number: 1,
@@ -32,7 +32,7 @@ const base: SnapshotWireManifest = {
       size_bytes: 200,
       row_count: 2,
       codec: "zip-deflate",
-      payload_ref: "/internal/v1/snapshots/snapshot_20261213_01/shards/00001",
+      payload_ref: "pr1_BBBBBBBBBBBBBBBBBBBBBB",
     },
   ],
 };
@@ -156,7 +156,7 @@ describe("Windows-proposed snapshot wire manifest candidate", () => {
       const shards = Array.from({ length: 2049 }, (_, number) => ({
         ...(base.shards[0]),
         number,
-        payload_ref: "/internal/v1/shards/" + String(number).padStart(4, "0"),
+        payload_ref: "pr1_" + String(number).padStart(22, "0"),
       }));
       value.shards = shards;
       value.record_count = shards.length;
