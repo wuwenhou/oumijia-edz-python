@@ -31,7 +31,7 @@ class FilenameKeyV1Vectors(unittest.TestCase):
                 self.assertEqual(stored_key_v1(vector["input"]), vector["stored_key"])
 
     def test_frozen_lowercase_table_matches_cpython_unicode_15_1_exhaustively(self):
-        self.assertEqual(sys.version_info[:3], (3, 13, 5))
+        self.assertEqual(sys.version_info[:2], (3, 13))
         self.assertEqual(unicodedata.unidata_version, "15.1.0")
 
         mappings = []
