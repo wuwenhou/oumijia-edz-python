@@ -7,18 +7,19 @@ export class CatalogInputError extends Error {
   }
 }
 
-// D1 M1 migration and the M2 backend generator persist NFC + lower() without
-// the "@edz-file:" sentinel. The Windows local DB contract currently includes
-// that sentinel; this cross-workstream discrepancy is recorded for review.
+import { filenameKeyV1SearchPrefixToD1Index } from "./filename-key-v1";
+
+// The shared Unicode 15.1 map computes the prefixless physical D1 key.
+// No runtime lowercase API or SQL lower() is part of filename identity.
 export function normalizeFilenamePrefix(input: string): string {
-  const trimmed = input.trim();
-  if (!trimmed || trimmed.length > 240) {
+  if (typeof input !== "string" || input.length === 0 || input.length > 240) {
     throw new CatalogInputError("INVALID_FILENAME_PREFIX", "filename_prefix must contain 1..240 characters.");
   }
-  if (trimmed.includes("/") || trimmed.includes("\\")) {
-    throw new CatalogInputError("INVALID_FILENAME_PREFIX", "filename_prefix must not be a path.");
+  try {
+    return filenameKeyV1SearchPrefixToD1Index(input);
+  } catch {
+    throw new CatalogInputError("INVALID_FILENAME_PREFIX", "filename_prefix must be a basename prefix, not a path.");
   }
-  return trimmed.normalize("NFC").toLowerCase();
 }
 
 // Smallest Unicode scalar string strictly above every string with this prefix,
