@@ -1,0 +1,45 @@
+# M3 Customer Snapshot Resolver — Local Service Candidate
+
+**Status: PURE SERVICE IMPLEMENTED / SYNTHETICALLY TESTED / NOT REGISTERED AS A WORKER ROUTE.**
+
+This module prepares the logic needed by the future customer snapshot endpoints after the License-Key-backed session verifier and D1 registry schema are approved. It is deliberately separated from `src/index.ts`: the catalogue route prefix remains fail-closed and returns `SESSION_AUTH_NOT_CONFIGURED`.
+
+## Candidate operations
+
+### Latest manifest
+
+`resolveLatestSnapshotManifest(authContext, readySnapshot, shardRows)`:
+- requires an auth context produced only after the upstream License-Key session verifier succeeds;
+- validates canonical client version and enforces `minimum_client_version`;
+- requires an immutable `READY` snapshot;
+- invokes the pure registry→wire adapter, validating every shard descriptor and canonical schema-v3 manifest;
+- returns base64 exact manifest bytes and an out-of-band SHA-256 over those exact bytes.
+
+### Shard resolver
+
+`resolveSnapshotShard(authContext, snapshots, shards, payload_ref, signer, options)`:
+- validates a versioned `pr1_` 128-bit payload reference;
+- fails on missing or ambiguous references, duplicate snapshot IDs, BUILDING/FAILED/RETIRED parents, and below-minimum clients;
+- rebuilds/validates the complete parent wire manifest before signing any object URL;
+- confirms per-shard SHA-256 and size metadata are valid;
+- requires an explicit exact storage-host allow-list;
+- bounds requested URL TTL to 30–900 seconds and rejects signer URLs that are expired or exceed the request plus 30 seconds;
+- requires HTTPS, no URL credentials/fragments, exact allow-listed hostname and default/443 port;
+- rejects unsafe headers (Authorization, cookies, hop-by-hop headers, CR/LF injection, duplicates after case-fold, prototype keys, excessive count/size);
+- returns only the short-lived URL, expiry, SHA, size and validated required headers. It does not return `object_key` or any API session bearer.
+
+## Intended HTTP envelope (still a candidate)
+
+The eventual Worker handler would wrap the resolver results in the existing v1 API envelope:
+
+```json
+{ "api_version": 1, "request_id": "<opaque>", "data": { "manifest_bytes_base64": "...", "manifest_sha256": "..." }, "error": null }
+```
+
+The shard-resolution `data` object contains `url`, `url_expires_at`, `sha256`, `size_bytes`, `required_headers`. The subsequent object download is a separate HTTPS GET and must not receive the Worker API bearer token.
+
+## Test evidence
+
+`tests/snapshot-resolver.test.ts` covers authentication, minimum client version, READY-only behavior, exact manifest digest, payload-ref lookup/ambiguity, cross-snapshot collisions, signer TTL, URL scheme/host allow-list, missing signer/object key, reserved headers, CR/LF injection, prototype keys and case-insensitive duplicate header names.
+
+The implementation is a pure resolver service with injectable signer and synthetic registry rows. It does not query D1, call R2, create a real signed URL, configure HMAC secrets, authenticate a real License Key, or register an API route. The customer route prefix in `src/index.ts` must remain fail-closed until the session DTO is accepted and the approved D1 migration supplies generation, opaque watermark and payload_ref. No deployment or remote resource operation is part of this candidate.
