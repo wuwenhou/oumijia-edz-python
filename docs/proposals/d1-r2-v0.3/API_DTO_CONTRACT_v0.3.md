@@ -187,24 +187,56 @@ Error body example:
 
 Not exposed to customers. Draft interface (see D1 design §12): reserve / commit / release with idempotency key, states `RESERVED → DOWNLOADING → VERIFIED → COMMITTED` and `RESERVED → EXPIRED | RELEASED | FAILED`. The Worker never issues a presigned URL before a successful reserve. No license secret or device secret appears in D1, snapshots or customer DTOs.
 
-## 8. Snapshot manifest
+## 8. Snapshot manifest — revised transport candidate
+
+**Status: proposed correction for cross-workstream review; NOT FROZEN.** The earlier DTO shape in this section did not preserve the exact canonical schema-v3 manifest bytes required by the Windows parser and the Cloudflare `snapshot/wire-manifest.ts` candidate. This revised candidate keeps the canonical manifest as an immutable byte sequence and supplies its trusted digest separately.
+
+### 8.1 Fetch latest manifest
 
 `GET /api/v1/catalog/snapshot/latest`
-```json
-{ "catalog_schema_version": 3,
-  "snapshot_id": "<opaque>",
-  "generated_at": "...",
-  "record_count": 0,
-  "previous_snapshot_id": "<opaque|null>",
-  "data_watermark": "<opaque>",
-  "total_bytes": 0,
-  "manifest_sha256": "<64hex>",
-  "minimum_client_version": "0.8.0.8",
-  "shards": [ { "shard_number": 0, "sha256": "<64hex>", "size_bytes": 0, "row_count": 0 } ] }
-```
-`data_watermark` is opaque to clients; the raw D1 sequence is never exposed. `minimum_client_version` is the canonical 4-part string `MAJOR.MINOR.PATCH.BUILD`, compared numerically part by part.
 
-Shard retrieval: `GET /api/v1/catalog/snapshot/{snapshot_id}/shards/{shard_number}` returns `{ "url": "<short-lived signed URL>", "url_expires_at": "...", "sha256": "<64hex>", "size_bytes": 0 }`. Storage object keys are never exposed; the client requests by snapshot id + shard number and verifies SHA-256 and size before use.
+Required headers:
+- `Authorization: Bearer <session_token>`
+- `X-OUMIJIA-Catalog-Client-Version: MAJOR.MINOR.PATCH.BUILD`
+
+Standard API envelope `data` payload:
+
+```json
+{
+  "manifest_bytes_base64": "<base64 of exact canonical UTF-8 manifest bytes>",
+  "manifest_sha256": "<lowercase SHA-256 over those exact bytes>"
+}
+```
+
+The manifest bytes use the fixed schema-v3 wire template: `schema_version`, `contract_version`, `snapshot_id`, `generation`, `generated_at_utc`, `record_count`, `total_bytes`, `previous_snapshot_id`, `min_client_version`, `data_watermark`, `shards`. Each shard descriptor uses `number`, `sha256`, `size_bytes`, `row_count`, `codec`, and `payload_ref`. Property order and compact UTF-8 serialization are fixed by the shared wire-manifest candidate. The manifest itself has no embedded self-hash. The Worker returns `manifest_sha256` out-of-band in the envelope data; the client verifies the digest against the exact decoded bytes before parsing.
+
+The watermark remains opaque to clients; the internal D1 event sequence must never be exposed. `min_client_version` is canonical four-part `MAJOR.MINOR.PATCH.BUILD`, compared numerically.
+
+### 8.2 Resolve and fetch a shard
+
+`GET /api/v1/catalog/snapshot/shards/{payload_ref}`
+
+Required headers are the same as §8.1. `payload_ref` is an opaque API reference from the authenticated manifest, never a numeric sequence, R2 object key or URL.
+
+Standard API envelope `data` payload:
+
+```json
+{
+  "url": "https://<allow-listed-storage-host>/<short-lived-signed-object-url>",
+  "url_expires_at": "<RFC3339 UTC>",
+  "sha256": "<same lowercase hash as the manifest shard>",
+  "size_bytes": 12345,
+  "required_headers": {}
+}
+```
+
+The resolved SHA and byte size must exactly match the selected manifest descriptor. The URL is short-lived and memory-only. The client validates HTTPS, the configured exact-host allow-list and expiry; redirects are blocked by default. The API bearer token is never forwarded to the object URL. The client verifies exact payload size and SHA before decompressing/using the shard.
+
+R2 object keys, bucket identifiers, source Telegram references, job/lease IDs and signed URLs must not appear in the manifest or durable customer state.
+
+### 8.3 Reconciliation
+
+This candidate aligns with the Windows `HttpSnapshotTransport` loopback implementation and Cloudflare `SnapshotWireManifest` candidate. It deliberately supersedes the previous §8 proposal to resolve shards by `snapshot_id + shard_number`; Backend, Cloudflare and Windows must explicitly ACCEPT / CHANGE REQUIRED before any customer route is implemented. No Worker route, D1 migration, remote R2 operation or deployment is authorized by this documentation change.
 
 ## 9. Delta events
 
