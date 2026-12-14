@@ -53,10 +53,10 @@ describe("Windows-proposed snapshot wire manifest candidate", () => {
   it("matches the shared cross-language schema-v3 golden byte vector", async () => {
     const bytes = serializeSnapshotWireManifest(goldenManifest as SnapshotWireManifest);
     expect(new TextDecoder().decode(bytes)).toBe(JSON.stringify(goldenManifest));
-    expect(await digest(bytes)).toBe("95534e6dd7636f01c2c3774498083693d7a6b73c116e75c048b05daf8ef49ada");
+    expect(await digest(bytes)).toBe("55b9c827a824c01a0fbeb4c3014def2447ce8d3ef1c8acf599c213509f2e6ce7");
     const verified = await verifySnapshotWireManifest(
       bytes,
-      "95534e6dd7636f01c2c3774498083693d7a6b73c116e75c048b05daf8ef49ada",
+      "55b9c827a824c01a0fbeb4c3014def2447ce8d3ef1c8acf599c213509f2e6ce7",
     );
     expect(verified.manifest).toEqual(goldenManifest);
   });
