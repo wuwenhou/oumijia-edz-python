@@ -28,6 +28,7 @@ export function createAuthenticatedSnapshotRouteCandidate(
     registry,
     signer,
     allowedStorageHosts,
+    now,
     requestId,
   } = dependencies;
   const authenticate = createLocalCatalogSessionAuthenticator({
@@ -39,6 +40,7 @@ export function createAuthenticatedSnapshotRouteCandidate(
     registry,
     signer,
     allowedStorageHosts,
+    now,
     requestId,
   });
 }
