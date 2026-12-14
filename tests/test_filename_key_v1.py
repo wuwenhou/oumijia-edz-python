@@ -32,7 +32,7 @@ class FilenameKeyV1Vectors(unittest.TestCase):
         self.assertEqual(wire_to_stored_key_v1("@edz-file:part.edz"), "part.edz")
         self.assertEqual(search_prefix_to_stored_key_v1("Part"), "part")
         self.assertEqual(search_prefix_to_stored_key_v1("@edz-file:ĐỘNG"), "động")
-        self.assertEqual(search_prefix_to_stored_key_v1("Ma\\u0301y"), "máy")
+        self.assertEqual(search_prefix_to_stored_key_v1("Ma\u0301y"), "máy")
 
     def test_rejects_bad_inputs(self):
         for value in ("", "dir/part.edz"):
