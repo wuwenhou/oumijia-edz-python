@@ -64,6 +64,8 @@ The shared candidate is defined by `contracts/filename_key_v1_unicode_15_1.json`
 
 The proposed wire key adds exactly `@edz-file:`; the proposed historical-storage representation omits that prefix. Both values are computed by application code from the same map and compared/stored with SQLite/D1 BINARY semantics. No SQL lowercase function is used. The table SHA-256 is `6b5d676001ecf42bc03fb53af7335fe29c076be2bdee6b000f646f2efdf12d6e`. This is a candidate implementation only: prefixless-storage compatibility, Unicode 15.1 adoption, and all 19 shared vectors still require explicit Backend, Cloudflare and Windows acceptance. No M1 rewrite or migration is authorized.
 
+**Historical-key compatibility gate — unresolved:** The shared algorithm does not prove that existing M1/D1 values were generated with this exact rule. Historical rows may have been populated by Python full `str.lower()` or SQLite ASCII-only `lower()`, both of which can differ (for example U+0130 and contextual sigma). Before enabling any reader or export, recompute the candidate key from every authoritative `filename_original` and compare byte-for-byte with the stored `filename_key_v1`. If any mismatch exists, keep customer routes disabled and submit a separately approved versioned reindex/backfill plan. Never silently overwrite existing keys; the no-rewrite compatibility proposal remains unproven.
+
 ## 3. Enums
 
 ### 3.1 `validation_level` (customer-visible subset)
