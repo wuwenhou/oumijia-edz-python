@@ -178,7 +178,7 @@ export async function resolveSnapshotShard(
   shards: readonly SnapshotShardReadRow[],
   payloadRef: string,
   signer: SnapshotObjectSigner,
-  options: { expiresInSeconds?: number; now?: Date; allowedStorageHosts: readonly string[] },
+  options: { expiresInSeconds?: number; now?: Date; allowedStorageHosts?: readonly string[] } = {},
 ): Promise<{
   url: string;
   url_expires_at: string;
