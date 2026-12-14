@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import sessionVector from "./fixtures/session_token_v1_golden.json";
 import {
   createAuthenticatedSnapshotRouteCandidate,
 } from "../src/snapshot/authenticated-route-candidate";
@@ -112,6 +113,41 @@ async function json(response: Response) {
 }
 
 describe("oumj1-authenticated HTTP snapshot route candidate", () => {
+  it("accepts the exact oumj1 token emitted by the Backend Python issuer", async () => {
+    const keyBytes = Uint8Array.from(
+      sessionVector.secret_hex.match(/.{2}/g)!.map((byte) => parseInt(byte, 16)),
+    );
+    const handler = createAuthenticatedSnapshotRouteCandidate({
+      resolveKey: (kid) => kid === sessionVector.kid ? keyBytes : null,
+      nowSeconds: () => sessionVector.now_seconds,
+      now: () => new Date(sessionVector.now_seconds * 1000),
+      registry: {
+        loadLatestReadySnapshot: async () => ({ snapshot, shards: [shard] }),
+        loadShardResolverIndex: async () => ({ snapshots: [snapshot], shards: [shard] }),
+      },
+      signer: async (_objectKey, ttl) => ({
+        url: "https://storage.example/backend-session-vector",
+        url_expires_at: new Date((sessionVector.now_seconds + ttl) * 1000).toISOString(),
+        required_headers: {},
+      }),
+      allowedStorageHosts: ["storage.example"],
+      requestId: () => "request-backend-session-vector",
+    });
+    const response = await handler(new Request(
+      "https://worker.example/api/v1/catalog/snapshot/latest",
+      {
+        headers: {
+          Authorization: "Bearer " + sessionVector.token,
+          "X-OUMIJIA-Catalog-Client-Version": "1.0.0.0",
+        },
+      },
+    ));
+    expect(response?.status).toBe(200);
+    const envelope = await json(response!);
+    expect(envelope.request_id).toBe("request-backend-session-vector");
+    expect(envelope.data.manifest_sha256).toMatch(/^[0-9a-f]{64}$/);
+  });
+
   it("verifies a License Server-signed read-only session before returning a manifest", async () => {
     const token = await signToken(claims);
     const { handler, authenticateKeyCalls } = makeHandler();
