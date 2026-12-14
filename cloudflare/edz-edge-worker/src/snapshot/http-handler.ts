@@ -9,6 +9,7 @@ import type {
   SnapshotShardReadRow,
 } from "./registry-wire-adapter";
 import type { SnapshotShardResolverReadContext } from "./resolver";
+import { assertSnapshotPayloadRef } from "./payload-ref";
 
 export type LatestSnapshotReadModel = {
   snapshot: SnapshotRegistryReadRow | null;
@@ -160,6 +161,11 @@ export async function handleSnapshotHttpRequest(
       return jsonResponse(200, requestId, data, null);
     }
 
+    try {
+      assertSnapshotPayloadRef(route.payloadRef);
+    } catch {
+      throw new SnapshotResolverError("PAYLOAD_REF_INVALID", 400, "Opaque payload_ref is invalid.");
+    }
     const registry = await deps.lookupPayloadRef(route.payloadRef);
     const data = await resolveSnapshotShard(
       authContext,
