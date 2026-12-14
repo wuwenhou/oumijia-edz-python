@@ -7,8 +7,8 @@ import { StaleCatalogCursorError } from "../src/catalog/cursor";
 const secret = "local-test-cursor-secret-with-at-least-32-chars";
 
 describe("filename normalization and prefix ranges", () => {
-  it("matches the current D1 M1 representation NFC + lower without sentinel", () => {
-    expect(normalizeFilenamePrefix("  MÔ-TƠ.edz  ")).toBe("mô-tơ.edz");
+  it("uses pinned NFC + Unicode 15.1 mapping without sentinel or trimming", () => {
+    expect(normalizeFilenamePrefix("  MÔ-TƠ.edz  ")).toBe("  mô-tơ.edz  ");
     expect(normalizeFilenamePrefix("điện")).toBe("điện");
   });
   it("computes strict exclusive upper bounds for ASCII and Unicode", () => {
