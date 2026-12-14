@@ -95,10 +95,9 @@ export async function buildSnapshotWireArtifact(
   }
   if (
     typeof snapshot.data_watermark_token !== "string" ||
-    !snapshot.data_watermark_token ||
-    /^\d+$/.test(snapshot.data_watermark_token)
+    !/^w1_[A-Za-z0-9_-]{43}$/.test(snapshot.data_watermark_token)
   ) {
-    return fail("SNAPSHOT_WATERMARK_NOT_OPAQUE", "The public watermark must be an opaque token, never the D1 sequence.");
+    return fail("SNAPSHOT_WATERMARK_NOT_OPAQUE", "The public watermark must use the versioned w1_ HMAC-SHA-256 token format.");
   }
   if (snapshot.compression !== "zip") {
     return fail("SNAPSHOT_CODEC_UNSUPPORTED", "The first-integration wire contract accepts ZIP-Deflate only.");
