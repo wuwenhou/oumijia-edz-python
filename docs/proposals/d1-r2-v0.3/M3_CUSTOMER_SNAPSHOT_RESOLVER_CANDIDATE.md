@@ -28,6 +28,12 @@ This module prepares the logic needed by the future customer snapshot endpoints 
 - rejects unsafe headers (Authorization, cookies, hop-by-hop headers, CR/LF injection, duplicates after case-fold, prototype keys, excessive count/size);
 - returns only the short-lived URL, expiry, SHA, size and validated required headers. It does not return `object_key` or any API session bearer.
 
+## Isolated HTTP route handler candidate
+
+`src/snapshot/route-candidate.ts` exposes `createSnapshotRouteCandidate()` as a dependency-injected handler factory. It handles only the two Windows candidate GET paths and emits the exact `{ api_version, request_id, data, error }` response envelope. It obtains a bearer token and client-version header, delegates session validation to an injected authenticator, and delegates registry reads/object URL signing to injected ports. Eight tests exercise latest-manifest success, shard URL resolution, authorization/client-version handling, common error envelope, non-GET rejection, unrelated path pass-through and path traversal rejection.
+
+The factory is intentionally not imported into `src/index.ts`; the Worker customer route still returns `SESSION_AUTH_NOT_CONFIGURED`. No License Server session verifier, D1 reader, R2 signer/secret or production route is provided by the candidate.
+
 ## Intended HTTP envelope (still a candidate)
 
 The eventual Worker handler would wrap the resolver results in the existing v1 API envelope:
@@ -42,6 +48,6 @@ The shard-resolution `data` object contains `url`, `url_expires_at`, `sha256`, `
 
 `tests/snapshot-resolver.test.ts` covers authentication, minimum client version, READY-only behavior, exact manifest digest, payload-ref lookup/ambiguity, cross-snapshot collisions, signer TTL, URL scheme/host allow-list, missing signer/object key, reserved headers, CR/LF injection, prototype keys and case-insensitive duplicate header names.
 
-Latest Cloudflare Actions run [49285201760](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49285201760) passed **18/18 Vitest files, 161/161 tests**, TypeScript typecheck, local Miniflare migrations and snapshot write-barrier/internal nonce conformance. The resolver test file contains 14 tests within that suite. The same run includes the strict `pr1_` wire parser contract. The wire and adapter layers also require `data_watermark` to match `w1_` + 43 base64url characters; the cross-language HMAC known-answer vector is verified separately by all three CI suites.
+Latest Cloudflare Actions run [49285201760](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49285201760) passed **18/18 Vitest files, 161/161 tests**, TypeScript typecheck, local Miniflare migrations and snapshot write-barrier/internal nonce conformance. The resolver test file contains 14 tests and the isolated HTTP route candidate adds 8 tests within that suite. The same run includes the strict `pr1_` wire parser contract. The wire and adapter layers also require `data_watermark` to match `w1_` + 43 base64url characters; the cross-language HMAC known-answer vector is verified separately by all three CI suites.
 
 The implementation is a pure resolver service with injectable signer and synthetic registry rows. It does not query D1, call R2, create a real signed URL, configure HMAC secrets, authenticate a real License Key, or register an API route. The customer route prefix in `src/index.ts` must remain fail-closed until the session DTO is accepted and the approved D1 migration supplies generation, opaque watermark and payload_ref. No deployment or remote resource operation is part of this candidate.
