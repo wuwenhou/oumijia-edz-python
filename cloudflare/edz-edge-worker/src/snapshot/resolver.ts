@@ -111,9 +111,7 @@ export async function resolveSnapshotShard(
   shards: readonly SnapshotShardReadRow[],
   payloadRef: string,
   signer: SnapshotObjectSigner,
-  *,
-  expiresInSeconds = 120,
-  now = new Date(),
+  options: { expiresInSeconds?: number; now?: Date } = {},
 ): Promise<{
   url: string;
   url_expires_at: string;
@@ -122,6 +120,8 @@ export async function resolveSnapshotShard(
   required_headers: Record<string, string>;
 }> {
   requireAuthorized(context);
+  const expiresInSeconds = options.expiresInSeconds ?? 120;
+  const now = options.now ?? new Date();
   try {
     assertSnapshotPayloadRef(payloadRef);
   } catch {
