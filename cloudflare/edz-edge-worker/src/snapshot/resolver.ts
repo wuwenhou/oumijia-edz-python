@@ -180,10 +180,31 @@ export async function resolveLatestSnapshotManifest(
   }
 }
 
+export type SnapshotShardResolverReadContext = {
+  /** Exactly one parent snapshot row loaded by the matched shard's snapshot_id. */
+  snapshot: SnapshotRegistryReadRow | null;
+  /** All shard descriptors for that one snapshot only; bounded by the wire contract. */
+  parentShards: readonly SnapshotShardReadRow[];
+  /** Global exact payload_ref lookup with SQL LIMIT 2; >1 means a uniqueness violation. */
+  payloadRefMatches: readonly SnapshotShardReadRow[];
+};
+
+function sameShardDescriptor(
+  left: SnapshotShardReadRow,
+  right: SnapshotShardReadRow,
+): boolean {
+  return left.snapshot_id === right.snapshot_id &&
+    left.shard_number === right.shard_number &&
+    left.sha256 === right.sha256 &&
+    left.size_bytes === right.size_bytes &&
+    left.row_count === right.row_count &&
+    left.payload_ref === right.payload_ref &&
+    left.object_key === right.object_key;
+}
+
 export async function resolveSnapshotShard(
   context: SnapshotResolverAuthContext,
-  snapshots: readonly SnapshotRegistryReadRow[],
-  shards: readonly SnapshotShardReadRow[],
+  registry: SnapshotShardResolverReadContext,
   payloadRef: string,
   signer: SnapshotObjectSigner,
   options: { expiresInSeconds?: number; now?: Date; allowedStorageHosts?: readonly string[] } = {},
@@ -205,38 +226,44 @@ export async function resolveSnapshotShard(
   if (!Number.isSafeInteger(expiresInSeconds) || expiresInSeconds < 30 || expiresInSeconds > 900) {
     throw new SnapshotResolverError("URL_TTL_INVALID", 500, "Snapshot object URL TTL is outside the allowed range.");
   }
+  if (!registry || !Array.isArray(registry.payloadRefMatches) ||
+      !Array.isArray(registry.parentShards) || registry.payloadRefMatches.length > 2 ||
+      registry.parentShards.length > 2048) {
+    throw new SnapshotResolverError("SNAPSHOT_RESOLVER_INDEX_INVALID", 503, "Snapshot resolver index is incomplete or unbounded.", true);
+  }
 
-  const matchingShards = shards.filter((row) => row.payload_ref === payloadRef);
+  // The repository must perform an indexed global lookup (WHERE payload_ref = ? LIMIT 2).
+  // It must not fetch every shard row in the catalogue into Worker memory.
+  const matchingShards = registry.payloadRefMatches.filter((row) => row.payload_ref === payloadRef);
   if (matchingShards.length === 0) {
     throw new SnapshotResolverError("SHARD_NOT_FOUND", 404, "Snapshot shard reference was not found.");
   }
   if (matchingShards.length !== 1) {
     throw new SnapshotResolverError("PAYLOAD_REF_AMBIGUOUS", 503, "Opaque payload_ref is not unique in the registry.", true);
   }
-  const shard = matchingShards[0];
-  const matchingSnapshots = snapshots.filter((row) => row.snapshot_id === shard.snapshot_id);
-  if (matchingSnapshots.length > 1) {
-    throw new SnapshotResolverError("SNAPSHOT_REGISTRY_AMBIGUOUS", 503, "Snapshot registry contains duplicate snapshot IDs.", true);
-  }
-  const snapshot = matchingSnapshots[0];
-  if (!snapshot || snapshot.snapshot_state !== "READY") {
+
+  const indexedShard = matchingShards[0];
+  const snapshot = registry.snapshot;
+  if (!snapshot || snapshot.snapshot_id !== indexedShard.snapshot_id ||
+      snapshot.snapshot_state !== "READY") {
     throw new SnapshotResolverError("SNAPSHOT_NOT_READY", 404, "The shard does not belong to a READY snapshot.");
   }
   requireClientVersion(context.client_version, snapshot.minimum_client_version);
 
-  // Validate the complete parent snapshot and reject reference collisions
-  // across snapshots before asking the storage signer for any URL.
-  const parentShards = shards.filter((row) => row.snapshot_id === snapshot.snapshot_id);
+  // Load only the matched parent snapshot's complete (bounded) shard set and
+  // make sure the global index row agrees byte-for-byte on identity fields.
+  const parentMatches = registry.parentShards.filter((row) => row.payload_ref === payloadRef);
+  if (parentMatches.length !== 1 || !sameShardDescriptor(parentMatches[0], indexedShard)) {
+    throw new SnapshotResolverError("SNAPSHOT_SHARD_INDEX_MISMATCH", 503, "The shard lookup and parent snapshot registry disagree.", true);
+  }
+  const shard = parentMatches[0];
   try {
-    await buildSnapshotWireArtifact(snapshot, parentShards);
+    await buildSnapshotWireArtifact(snapshot, registry.parentShards);
   } catch (error) {
     if (error instanceof SnapshotRegistryWireError) {
       throw new SnapshotResolverError(error.code, 503, error.message, true);
     }
     throw error;
-  }
-  if (shards.some((row) => row.snapshot_id !== snapshot.snapshot_id && row.payload_ref === payloadRef)) {
-    throw new SnapshotResolverError("PAYLOAD_REF_AMBIGUOUS", 503, "Opaque payload_ref collides with another snapshot.", true);
   }
   if (!SHA256.test(shard.sha256) || !Number.isSafeInteger(shard.size_bytes) || shard.size_bytes <= 0) {
     throw new SnapshotResolverError("SHARD_METADATA_INVALID", 503, "Shard integrity metadata is invalid.", true);
