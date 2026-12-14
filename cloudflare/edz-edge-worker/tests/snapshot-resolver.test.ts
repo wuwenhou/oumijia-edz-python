@@ -161,10 +161,6 @@ describe("candidate snapshot resolver", () => {
       ...shard,
       snapshot_id: "snapshot_other_20261214",
     };
-    const otherSnapshot: SnapshotRegistryReadRow = {
-      ...readySnapshot,
-      snapshot_id: "snapshot_other_20261214",
-    };
     await expect(resolveSnapshotShard(
       authenticated,
       resolverContext(readySnapshot, [shard], [shard, duplicateShard]),
