@@ -6,11 +6,11 @@ Last reviewed: 2026-12-14 (UTC).
 
 ## Current remote baselines
 
-| Workstream | Branch HEAD | Latest coordinator/agent change |
+| Workstream | Branch / verified refs | Latest verified CI result |
 |---|---|---|
-| Cloudflare | `agent/m3-cloudflare-d1-workers-r2` branch HEAD `eba26c76c578035486d4ddb181731b12df2f7c00` (matrix/docs tip); source/test HEAD `6b6b6a868f271c22c287f1886900ff3fa9574467`; projection doc `da0e37bc` | Run [`49191292889`](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49191292889) SUCCESS: 14/14 Vitest files, **123/123 tests**, TypeScript typecheck, migration-copy verification, local Miniflare migrations and snapshot-barrier/nonce conformance. Customer routes remain disabled. |
-| Backend | `agent/m3-license-server-telegram-sync` branch HEAD `f9c49b6f981dd5ab5655f6c7bac5b3c38266c2dc` (projection/docs tip; source/test HEAD `f7c7a46f7f15feed3a096789c62a88f91cc12c7a`) | Run [`49191599651`](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49191599651) SUCCESS: **65 passed, 52 subtests passed** on CPython 3.13.18 / Unicode 15.1.0; exhaustive reconstruction of the complete single-scalar lowercase table matches the frozen contract exactly. |
-| Windows | `agent/m3-windows-catalog-client` branch HEAD `94a033be2a373a9b533361ba965760b9b83f1a88` (docs tip; source/test HEAD `1daf648ccbf85dac99b8dea47d471673cd5fd4a6`) | Run [`49191089321`](https://github.com/wuwenhou/Tool-Oumijia-EPLAN/actions/runs/49191089321) SUCCESS: .NET Framework 4.8 x64 **121/121 PASS, 0 FAIL, 0 SKIP** including pinned Unicode mapping, prefixless-key conformance and rejection of mismatched filename keys. EPLAN 2022.0.3 probe remains NOT RUN. |
+| Cloudflare | `agent/m3-cloudflare-d1-workers-r2`; source/test HEAD `6b6b6a868f271c22c287f1886900ff3fa9574467`; projection doc `da0e37bc` | Run [`49191292889`](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49191292889) SUCCESS: 14/14 Vitest files, **123/123 tests**, TypeScript typecheck, migration-copy verification, local Miniflare migrations and snapshot-barrier/nonce conformance. Customer routes remain disabled. |
+| Backend | `agent/m3-license-server-telegram-sync`; source/test + Unicode 3.13 CI HEAD `f7c7a46f7f15feed3a096789c62a88f91cc12c7a`; DTO doc `1cdb520`, projection doc `f9c49b6` | Run [`49191599651`](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49191599651) SUCCESS: **65 passed, 52 subtests passed** on CPython 3.13.18 / Unicode 15.1.0; exhaustive reconstruction of the complete single-scalar lowercase table matches the frozen contract exactly. |
+| Windows | `agent/m3-windows-catalog-client`; source/test HEAD `1daf648ccbf85dac99b8dea47d471673cd5fd4a6`; contract docs `94a033be` | Run [`49191089321`](https://github.com/wuwenhou/Tool-Oumijia-EPLAN/actions/runs/49191089321) SUCCESS: .NET Framework 4.8 x64 **121/121 PASS, 0 FAIL, 0 SKIP** including pinned Unicode mapping, prefixless-key conformance and rejection of mismatched filename keys. EPLAN 2022.0.3 probe remains NOT RUN. |
 
 No branch was merged to `main`.
 
