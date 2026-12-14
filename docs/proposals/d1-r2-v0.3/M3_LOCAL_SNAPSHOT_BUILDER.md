@@ -68,4 +68,4 @@ tests/test_catalog_snapshot_builder.py uses only a synthetic SQLite fixture. It 
 - refusal to build when historical filename keys mismatch;
 - refusal to build duplicate record identities or overwrite an existing output directory.
 
-Backend Actions run [49211170033](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49211170033) passed **90 tests + 65 subtests** on CPython 3.13.18 / Unicode 15.1.0. No historical or production SQLite database has been scanned; no real snapshot has been produced.
+Backend Actions run [49213712612](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49213712612) passed **91 tests + 65 subtests** on CPython 3.13.18 / Unicode 15.1.0. The added deterministic rebuild test confirms that identical source bytes and explicit build parameters produce byte-identical manifest and ZIP shard payloads. No historical or production SQLite database has been scanned; no real snapshot has been produced.
