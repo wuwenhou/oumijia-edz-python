@@ -63,5 +63,7 @@ A separately reviewed migration must define generation semantics, immutable glob
 - Route tests verify loadShardResolverContext(payloadRef) receives the exact opaque reference and malformed path segments are rejected before any registry query.
 - The authenticated route candidate verifies the oumj1 session before registry access and proves that the object signer is called with exactly two parameters: private object key and TTL.
 - The D1 adapter implementation is in `src/snapshot/d1-resolver-source-candidate.ts`; its 6 tests use fake D1 query results and verify `LIMIT 2`, parent-only `LIMIT 2049`, watermark derivation, duplicate detection, object-key proof and fail-closed behavior with the M1 schema.
-- Cloudflare CI [49294019560](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49294019560) passes 21/21 test files and 184/184 tests, including TypeScript and local Miniflare write-barrier/nonce checks.
+- Cloudflare CI [49294019560](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49294019560) passed the 21/21 file, 184/184 test D1-repository baseline.
+- The composed authenticated HTTP → bounded fake-D1 → HMAC manifest → `pr1_` shard resolver → signer mock E2E is covered by [49295904358](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49295904358), which passes **22/22 files, 185/185 tests**, plus TypeScript and local Miniflare write-barrier/nonce checks.
 - These are synthetic row/fake-D1/mocked signer tests, not a real D1 query, R2 end-to-end request or Worker route.
+- The composed HTTP E2E uses only fake D1 rows and a mock signer. It does not constitute a real D1 query, R2 request or deployed Worker route.
