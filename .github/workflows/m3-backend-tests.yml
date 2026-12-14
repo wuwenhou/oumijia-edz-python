@@ -36,4 +36,5 @@ jobs:
             tests/test_license_server.py \
             tests/test_sync_agent.py \
             tests/test_m3_vectors.py \
+            tests/test_filename_key_v1.py \
             tests/test_m3_integration.py
