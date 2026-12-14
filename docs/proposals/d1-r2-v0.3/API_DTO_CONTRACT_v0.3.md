@@ -18,7 +18,25 @@
 ```json
 { "api_version": 1, "request_id": "<opaque>", "data": { }, "error": null }
 ```
-On error `data` is null and `error` is an object (§11).
+This envelope is mandatory for every customer-facing API response, including activation, catalogue, downloads and snapshot/delta operations. `api_version` is the JSON integer `1`; `request_id` is a non-empty opaque string. On success, `error` is null and `data` contains the endpoint payload. On error, `data` is null and `error` is an object (§11). The response payload examples in sections 4–10 describe the contents of `data`, not the root HTTP response. Clients must reject malformed, missing or unsupported envelopes rather than treating root-level fields as a legacy payload.
+
+### 1.1 Customer activation and session
+
+`POST /api/v1/session/activate` (no bearer token; the customer supplies the single OUMIJIA License Key).
+
+Request body:
+```json
+{ "license_key": "<customer key, transient>", "device_id": "<stable installation id>",
+  "client_version": "MAJOR.MINOR.PATCH.BUILD" }
+```
+
+Successful HTTP `200` response uses the standard envelope with `data`:
+```json
+{ "license_ref": "lic_<opaque>", "session_token": "<short-lived bearer token>",
+  "expires_at": "<RFC3339 UTC>", "plan": "<owner-configured plan>" }
+```
+
+The License Key is not echoed or persisted by the customer client. After activation, subsequent customer requests use `Authorization: Bearer <session_token>`; the token is never placed in a URL. Session lifetime and revocation rules are defined in `M3_LICENSE_SERVER_PROTOCOL.md` §2.2. Activation failures use the standard error envelope and the error codes in §11.
 
 ## 2. Identifier and privacy contract
 
