@@ -101,6 +101,16 @@
       "input": "電動機.edz",
       "wire_key": "@edz-file:電動機.edz",
       "stored_key": "電動機.edz"
+    },
+    {
+      "input": "𐐀.edz",
+      "wire_key": "@edz-file:𐐨.edz",
+      "stored_key": "𐐨.edz"
+    },
+    {
+      "input": "𐐨.edz",
+      "wire_key": "@edz-file:𐐨.edz",
+      "stored_key": "𐐨.edz"
     }
   ],
   "notes": [
