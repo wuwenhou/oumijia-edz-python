@@ -65,6 +65,12 @@ Before any customer route is connected:
 - verify missing generation/payload_ref or wrong internal checksum fails closed;
 - cross-test the same bytes with Windows SnapshotManifest.Parse and Backend wire fixture parsing.
 
-## 6. Current execution boundary
+## 6. Pure adapter candidate and test evidence
+
+The Cloudflare branch now includes `snapshot/registry-wire-adapter.ts` and `tests/snapshot-registry-wire-adapter.test.ts` (adapter commit `5a6a3bd`, test commit `8bb7af9`). The adapter is intentionally pure: it accepts a normalized READY registry row plus shard rows that already contain a positive `generation`, opaque `data_watermark_token`, and opaque `payload_ref`; it does not query D1, use `object_key`, sign URLs, or serve routes. It maps only internal `zip` compression to wire `zip-deflate`, ignores the legacy internal manifest checksum, serializes through `serializeSnapshotWireManifest()`, and hashes the exact canonical bytes. It fails closed for non-READY snapshots, missing/invalid generation or watermark, unsupported compression, missing/duplicate payload refs, parent mismatch, invalid shard sequence, and totals/hash errors.
+
+Cloudflare Actions run [49214314907](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49214314907) SUCCESS: **15/15 Vitest files, 133/133 tests**, TypeScript typecheck, migration-copy verification, local Miniflare migration application, and snapshot write-barrier/internal nonce conformance PASS. The adapter's 8 tests use synthetic normalized registry rows and do not prove that the present D1 schema can supply the required values. The D1 migration still lacks `generation` and `payload_ref`; no route or migration was added.
+
+## 7. Current execution boundary
 
 No D1 migration, schema write, remote D1/R2 operation, Worker route, secrets, deployment, customer activation or publication action is implemented by this document. The existing customer catalogue routes remain fail-closed. This is a review/design gate only.
