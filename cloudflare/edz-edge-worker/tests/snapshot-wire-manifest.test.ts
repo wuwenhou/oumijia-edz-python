@@ -203,7 +203,15 @@ describe("Windows-proposed snapshot wire manifest candidate", () => {
     await expect(verifySnapshotWireManifest(bytes, await digest(bytes))).rejects.toThrow(/pr1_/);
   });
 
-  it("rejects payload references with the wrong pr1 version or length", async () => {\n    const bytes = rawFrom((value) => {\n      const shards = value.shards as Array<Record<string, unknown>>;\n      shards[0].payload_ref = "pr2_" + "A".repeat(22);\n    });\n    await expect(verifySnapshotWireManifest(bytes, await digest(bytes))).rejects.toThrow(/pr1_/);\n  });\n\n  it("rejects numeric-only payload references", async () => {
+  it("rejects payload references with the wrong pr1 version or length", async () => {
+    const bytes = rawFrom((value) => {
+      const shards = value.shards as Array<Record<string, unknown>>;
+      shards[0].payload_ref = "pr2_" + "A".repeat(22);
+    });
+    await expect(verifySnapshotWireManifest(bytes, await digest(bytes))).rejects.toThrow(/pr1_/);
+  });
+
+  it("rejects numeric-only payload references", async () => {
     const bytes = rawFrom((value) => {
       const shards = value.shards as Array<Record<string, unknown>>;
       shards[0].payload_ref = "00017";
