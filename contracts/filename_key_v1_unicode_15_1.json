@@ -1,0 +1,112 @@
+{
+  "schema_version": 1,
+  "status": "PROPOSED_CANDIDATE_NOT_FROZEN",
+  "unicode_version": "15.1.0",
+  "algorithm": "basename after last slash or backslash; NFC normalize; map each Unicode scalar using the frozen one-scalar lowercase table below; prepend @edz-file: for wire values. Mapping is per scalar, context-free. If a lowercase result expands to multiple scalars, preserve the original scalar. No casefold, trimming, diacritic removal or compatibility normalization.",
+  "lowercase_ranges_encoding": "HEX_START-HEX_END:SIGNED_HEX_OFFSET, ...; add the signed offset to each code point in the inclusive range.",
+  "lowercase_ranges_sha256": "6b5d676001ecf42bc03fb53af7335fe29c076be2bdee6b000f646f2efdf12d6e",
+  "lowercase_ranges": "41-5A:+20,C0-D6:+20,D8-DE:+20,100-100:+1,102-102:+1,104-104:+1,106-106:+1,108-108:+1,10A-10A:+1,10C-10C:+1,10E-10E:+1,110-110:+1,112-112:+1,114-114:+1,116-116:+1,118-118:+1,11A-11A:+1,11C-11C:+1,11E-11E:+1,120-120:+1,122-122:+1,124-124:+1,126-126:+1,128-128:+1,12A-12A:+1,12C-12C:+1,12E-12E:+1,132-132:+1,134-134:+1,136-136:+1,139-139:+1,13B-13B:+1,13D-13D:+1,13F-13F:+1,141-141:+1,143-143:+1,145-145:+1,147-147:+1,14A-14A:+1,14C-14C:+1,14E-14E:+1,150-150:+1,152-152:+1,154-154:+1,156-156:+1,158-158:+1,15A-15A:+1,15C-15C:+1,15E-15E:+1,160-160:+1,162-162:+1,164-164:+1,166-166:+1,168-168:+1,16A-16A:+1,16C-16C:+1,16E-16E:+1,170-170:+1,172-172:+1,174-174:+1,176-176:+1,178-178:-79,179-179:+1,17B-17B:+1,17D-17D:+1,181-181:+D2,182-182:+1,184-184:+1,186-186:+CE,187-187:+1,189-18A:+CD,18B-18B:+1,18E-18E:+4F,18F-18F:+CA,190-190:+CB,191-191:+1,193-193:+CD,194-194:+CF,196-196:+D3,197-197:+D1,198-198:+1,19C-19C:+D3,19D-19D:+D5,19F-19F:+D6,1A0-1A0:+1,1A2-1A2:+1,1A4-1A4:+1,1A6-1A6:+DA,1A7-1A7:+1,1A9-1A9:+DA,1AC-1AC:+1,1AE-1AE:+DA,1AF-1AF:+1,1B1-1B2:+D9,1B3-1B3:+1,1B5-1B5:+1,1B7-1B7:+DB,1B8-1B8:+1,1BC-1BC:+1,1C4-1C4:+2,1C5-1C5:+1,1C7-1C7:+2,1C8-1C8:+1,1CA-1CA:+2,1CB-1CB:+1,1CD-1CD:+1,1CF-1CF:+1,1D1-1D1:+1,1D3-1D3:+1,1D5-1D5:+1,1D7-1D7:+1,1D9-1D9:+1,1DB-1DB:+1,1DE-1DE:+1,1E0-1E0:+1,1E2-1E2:+1,1E4-1E4:+1,1E6-1E6:+1,1E8-1E8:+1,1EA-1EA:+1,1EC-1EC:+1,1EE-1EE:+1,1F1-1F1:+2,1F2-1F2:+1,1F4-1F4:+1,1F6-1F6:-61,1F7-1F7:-38,1F8-1F8:+1,1FA-1FA:+1,1FC-1FC:+1,1FE-1FE:+1,200-200:+1,202-202:+1,204-204:+1,206-206:+1,208-208:+1,20A-20A:+1,20C-20C:+1,20E-20E:+1,210-210:+1,212-212:+1,214-214:+1,216-216:+1,218-218:+1,21A-21A:+1,21C-21C:+1,21E-21E:+1,220-220:-82,222-222:+1,224-224:+1,226-226:+1,228-228:+1,22A-22A:+1,22C-22C:+1,22E-22E:+1,230-230:+1,232-232:+1,23A-23A:+2A2B,23B-23B:+1,23D-23D:-A3,23E-23E:+2A28,241-241:+1,243-243:-C3,244-244:+45,245-245:+47,246-246:+1,248-248:+1,24A-24A:+1,24C-24C:+1,24E-24E:+1,370-370:+1,372-372:+1,376-376:+1,37F-37F:+74,386-386:+26,388-38A:+25,38C-38C:+40,38E-38F:+3F,391-3A1:+20,3A3-3AB:+20,3CF-3CF:+8,3D8-3D8:+1,3DA-3DA:+1,3DC-3DC:+1,3DE-3DE:+1,3E0-3E0:+1,3E2-3E2:+1,3E4-3E4:+1,3E6-3E6:+1,3E8-3E8:+1,3EA-3EA:+1,3EC-3EC:+1,3EE-3EE:+1,3F4-3F4:-3C,3F7-3F7:+1,3F9-3F9:-7,3FA-3FA:+1,3FD-3FF:-82,400-40F:+50,410-42F:+20,460-460:+1,462-462:+1,464-464:+1,466-466:+1,468-468:+1,46A-46A:+1,46C-46C:+1,46E-46E:+1,470-470:+1,472-472:+1,474-474:+1,476-476:+1,478-478:+1,47A-47A:+1,47C-47C:+1,47E-47E:+1,480-480:+1,48A-48A:+1,48C-48C:+1,48E-48E:+1,490-490:+1,492-492:+1,494-494:+1,496-496:+1,498-498:+1,49A-49A:+1,49C-49C:+1,49E-49E:+1,4A0-4A0:+1,4A2-4A2:+1,4A4-4A4:+1,4A6-4A6:+1,4A8-4A8:+1,4AA-4AA:+1,4AC-4AC:+1,4AE-4AE:+1,4B0-4B0:+1,4B2-4B2:+1,4B4-4B4:+1,4B6-4B6:+1,4B8-4B8:+1,4BA-4BA:+1,4BC-4BC:+1,4BE-4BE:+1,4C0-4C0:+F,4C1-4C1:+1,4C3-4C3:+1,4C5-4C5:+1,4C7-4C7:+1,4C9-4C9:+1,4CB-4CB:+1,4CD-4CD:+1,4D0-4D0:+1,4D2-4D2:+1,4D4-4D4:+1,4D6-4D6:+1,4D8-4D8:+1,4DA-4DA:+1,4DC-4DC:+1,4DE-4DE:+1,4E0-4E0:+1,4E2-4E2:+1,4E4-4E4:+1,4E6-4E6:+1,4E8-4E8:+1,4EA-4EA:+1,4EC-4EC:+1,4EE-4EE:+1,4F0-4F0:+1,4F2-4F2:+1,4F4-4F4:+1,4F6-4F6:+1,4F8-4F8:+1,4FA-4FA:+1,4FC-4FC:+1,4FE-4FE:+1,500-500:+1,502-502:+1,504-504:+1,506-506:+1,508-508:+1,50A-50A:+1,50C-50C:+1,50E-50E:+1,510-510:+1,512-512:+1,514-514:+1,516-516:+1,518-518:+1,51A-51A:+1,51C-51C:+1,51E-51E:+1,520-520:+1,522-522:+1,524-524:+1,526-526:+1,528-528:+1,52A-52A:+1,52C-52C:+1,52E-52E:+1,531-556:+30,10A0-10C5:+1C60,10C7-10C7:+1C60,10CD-10CD:+1C60,13A0-13EF:+97D0,13F0-13F5:+8,1C90-1CBA:-BC0,1CBD-1CBF:-BC0,1E00-1E00:+1,1E02-1E02:+1,1E04-1E04:+1,1E06-1E06:+1,1E08-1E08:+1,1E0A-1E0A:+1,1E0C-1E0C:+1,1E0E-1E0E:+1,1E10-1E10:+1,1E12-1E12:+1,1E14-1E14:+1,1E16-1E16:+1,1E18-1E18:+1,1E1A-1E1A:+1,1E1C-1E1C:+1,1E1E-1E1E:+1,1E20-1E20:+1,1E22-1E22:+1,1E24-1E24:+1,1E26-1E26:+1,1E28-1E28:+1,1E2A-1E2A:+1,1E2C-1E2C:+1,1E2E-1E2E:+1,1E30-1E30:+1,1E32-1E32:+1,1E34-1E34:+1,1E36-1E36:+1,1E38-1E38:+1,1E3A-1E3A:+1,1E3C-1E3C:+1,1E3E-1E3E:+1,1E40-1E40:+1,1E42-1E42:+1,1E44-1E44:+1,1E46-1E46:+1,1E48-1E48:+1,1E4A-1E4A:+1,1E4C-1E4C:+1,1E4E-1E4E:+1,1E50-1E50:+1,1E52-1E52:+1,1E54-1E54:+1,1E56-1E56:+1,1E58-1E58:+1,1E5A-1E5A:+1,1E5C-1E5C:+1,1E5E-1E5E:+1,1E60-1E60:+1,1E62-1E62:+1,1E64-1E64:+1,1E66-1E66:+1,1E68-1E68:+1,1E6A-1E6A:+1,1E6C-1E6C:+1,1E6E-1E6E:+1,1E70-1E70:+1,1E72-1E72:+1,1E74-1E74:+1,1E76-1E76:+1,1E78-1E78:+1,1E7A-1E7A:+1,1E7C-1E7C:+1,1E7E-1E7E:+1,1E80-1E80:+1,1E82-1E82:+1,1E84-1E84:+1,1E86-1E86:+1,1E88-1E88:+1,1E8A-1E8A:+1,1E8C-1E8C:+1,1E8E-1E8E:+1,1E90-1E90:+1,1E92-1E92:+1,1E94-1E94:+1,1E9E-1E9E:-1DBF,1EA0-1EA0:+1,1EA2-1EA2:+1,1EA4-1EA4:+1,1EA6-1EA6:+1,1EA8-1EA8:+1,1EAA-1EAA:+1,1EAC-1EAC:+1,1EAE-1EAE:+1,1EB0-1EB0:+1,1EB2-1EB2:+1,1EB4-1EB4:+1,1EB6-1EB6:+1,1EB8-1EB8:+1,1EBA-1EBA:+1,1EBC-1EBC:+1,1EBE-1EBE:+1,1EC0-1EC0:+1,1EC2-1EC2:+1,1EC4-1EC4:+1,1EC6-1EC6:+1,1EC8-1EC8:+1,1ECA-1ECA:+1,1ECC-1ECC:+1,1ECE-1ECE:+1,1ED0-1ED0:+1,1ED2-1ED2:+1,1ED4-1ED4:+1,1ED6-1ED6:+1,1ED8-1ED8:+1,1EDA-1EDA:+1,1EDC-1EDC:+1,1EDE-1EDE:+1,1EE0-1EE0:+1,1EE2-1EE2:+1,1EE4-1EE4:+1,1EE6-1EE6:+1,1EE8-1EE8:+1,1EEA-1EEA:+1,1EEC-1EEC:+1,1EEE-1EEE:+1,1EF0-1EF0:+1,1EF2-1EF2:+1,1EF4-1EF4:+1,1EF6-1EF6:+1,1EF8-1EF8:+1,1EFA-1EFA:+1,1EFC-1EFC:+1,1EFE-1EFE:+1,1F08-1F0F:-8,1F18-1F1D:-8,1F28-1F2F:-8,1F38-1F3F:-8,1F48-1F4D:-8,1F59-1F59:-8,1F5B-1F5B:-8,1F5D-1F5D:-8,1F5F-1F5F:-8,1F68-1F6F:-8,1F88-1F8F:-8,1F98-1F9F:-8,1FA8-1FAF:-8,1FB8-1FB9:-8,1FBA-1FBB:-4A,1FBC-1FBC:-9,1FC8-1FCB:-56,1FCC-1FCC:-9,1FD8-1FD9:-8,1FDA-1FDB:-64,1FE8-1FE9:-8,1FEA-1FEB:-70,1FEC-1FEC:-7,1FF8-1FF9:-80,1FFA-1FFB:-7E,1FFC-1FFC:-9,2126-2126:-1D5D,212A-212A:-20BF,212B-212B:-2046,2132-2132:+1C,2160-216F:+10,2183-2183:+1,24B6-24CF:+1A,2C00-2C2F:+30,2C60-2C60:+1,2C62-2C62:-29F7,2C63-2C63:-EE6,2C64-2C64:-29E7,2C67-2C67:+1,2C69-2C69:+1,2C6B-2C6B:+1,2C6D-2C6D:-2A1C,2C6E-2C6E:-29FD,2C6F-2C6F:-2A1F,2C70-2C70:-2A1E,2C72-2C72:+1,2C75-2C75:+1,2C7E-2C7F:-2A3F,2C80-2C80:+1,2C82-2C82:+1,2C84-2C84:+1,2C86-2C86:+1,2C88-2C88:+1,2C8A-2C8A:+1,2C8C-2C8C:+1,2C8E-2C8E:+1,2C90-2C90:+1,2C92-2C92:+1,2C94-2C94:+1,2C96-2C96:+1,2C98-2C98:+1,2C9A-2C9A:+1,2C9C-2C9C:+1,2C9E-2C9E:+1,2CA0-2CA0:+1,2CA2-2CA2:+1,2CA4-2CA4:+1,2CA6-2CA6:+1,2CA8-2CA8:+1,2CAA-2CAA:+1,2CAC-2CAC:+1,2CAE-2CAE:+1,2CB0-2CB0:+1,2CB2-2CB2:+1,2CB4-2CB4:+1,2CB6-2CB6:+1,2CB8-2CB8:+1,2CBA-2CBA:+1,2CBC-2CBC:+1,2CBE-2CBE:+1,2CC0-2CC0:+1,2CC2-2CC2:+1,2CC4-2CC4:+1,2CC6-2CC6:+1,2CC8-2CC8:+1,2CCA-2CCA:+1,2CCC-2CCC:+1,2CCE-2CCE:+1,2CD0-2CD0:+1,2CD2-2CD2:+1,2CD4-2CD4:+1,2CD6-2CD6:+1,2CD8-2CD8:+1,2CDA-2CDA:+1,2CDC-2CDC:+1,2CDE-2CDE:+1,2CE0-2CE0:+1,2CE2-2CE2:+1,2CEB-2CEB:+1,2CED-2CED:+1,2CF2-2CF2:+1,A640-A640:+1,A642-A642:+1,A644-A644:+1,A646-A646:+1,A648-A648:+1,A64A-A64A:+1,A64C-A64C:+1,A64E-A64E:+1,A650-A650:+1,A652-A652:+1,A654-A654:+1,A656-A656:+1,A658-A658:+1,A65A-A65A:+1,A65C-A65C:+1,A65E-A65E:+1,A660-A660:+1,A662-A662:+1,A664-A664:+1,A666-A666:+1,A668-A668:+1,A66A-A66A:+1,A66C-A66C:+1,A680-A680:+1,A682-A682:+1,A684-A684:+1,A686-A686:+1,A688-A688:+1,A68A-A68A:+1,A68C-A68C:+1,A68E-A68E:+1,A690-A690:+1,A692-A692:+1,A694-A694:+1,A696-A696:+1,A698-A698:+1,A69A-A69A:+1,A722-A722:+1,A724-A724:+1,A726-A726:+1,A728-A728:+1,A72A-A72A:+1,A72C-A72C:+1,A72E-A72E:+1,A732-A732:+1,A734-A734:+1,A736-A736:+1,A738-A738:+1,A73A-A73A:+1,A73C-A73C:+1,A73E-A73E:+1,A740-A740:+1,A742-A742:+1,A744-A744:+1,A746-A746:+1,A748-A748:+1,A74A-A74A:+1,A74C-A74C:+1,A74E-A74E:+1,A750-A750:+1,A752-A752:+1,A754-A754:+1,A756-A756:+1,A758-A758:+1,A75A-A75A:+1,A75C-A75C:+1,A75E-A75E:+1,A760-A760:+1,A762-A762:+1,A764-A764:+1,A766-A766:+1,A768-A768:+1,A76A-A76A:+1,A76C-A76C:+1,A76E-A76E:+1,A779-A779:+1,A77B-A77B:+1,A77D-A77D:-8A04,A77E-A77E:+1,A780-A780:+1,A782-A782:+1,A784-A784:+1,A786-A786:+1,A78B-A78B:+1,A78D-A78D:-A528,A790-A790:+1,A792-A792:+1,A796-A796:+1,A798-A798:+1,A79A-A79A:+1,A79C-A79C:+1,A79E-A79E:+1,A7A0-A7A0:+1,A7A2-A7A2:+1,A7A4-A7A4:+1,A7A6-A7A6:+1,A7A8-A7A8:+1,A7AA-A7AA:-A544,A7AB-A7AB:-A54F,A7AC-A7AC:-A54B,A7AD-A7AD:-A541,A7AE-A7AE:-A544,A7B0-A7B0:-A512,A7B1-A7B1:-A52A,A7B2-A7B2:-A515,A7B3-A7B3:+3A0,A7B4-A7B4:+1,A7B6-A7B6:+1,A7B8-A7B8:+1,A7BA-A7BA:+1,A7BC-A7BC:+1,A7BE-A7BE:+1,A7C0-A7C0:+1,A7C2-A7C2:+1,A7C4-A7C4:-30,A7C5-A7C5:-A543,A7C6-A7C6:-8A38,A7C7-A7C7:+1,A7C9-A7C9:+1,A7D0-A7D0:+1,A7D6-A7D6:+1,A7D8-A7D8:+1,A7F5-A7F5:+1,FF21-FF3A:+20,10400-10427:+28,104B0-104D3:+28,10570-1057A:+27,1057C-1058A:+27,1058C-10592:+27,10594-10595:+27,10C80-10CB2:+40,118A0-118BF:+20,16E40-16E5F:+20,1E900-1E921:+22",
+  "vectors": [
+    {
+      "input": "Part.edz",
+      "wire_key": "@edz-file:part.edz",
+      "stored_key": "part.edz"
+    },
+    {
+      "input": "PART.EDZ",
+      "wire_key": "@edz-file:part.edz",
+      "stored_key": "part.edz"
+    },
+    {
+      "input": "Động cơ.edz",
+      "wire_key": "@edz-file:động cơ.edz",
+      "stored_key": "động cơ.edz"
+    },
+    {
+      "input": "ĐỘNG CƠ.EDZ",
+      "wire_key": "@edz-file:động cơ.edz",
+      "stored_key": "động cơ.edz"
+    },
+    {
+      "input": "Máy.edz",
+      "wire_key": "@edz-file:máy.edz",
+      "stored_key": "máy.edz"
+    },
+    {
+      "input": "Máy.edz",
+      "wire_key": "@edz-file:máy.edz",
+      "stored_key": "máy.edz"
+    },
+    {
+      "input": "C:\\dir\\Part.edz",
+      "wire_key": "@edz-file:part.edz",
+      "stored_key": "part.edz"
+    },
+    {
+      "input": "/dir/Part.edz",
+      "wire_key": "@edz-file:part.edz",
+      "stored_key": "part.edz"
+    },
+    {
+      "input": "dir/sub/Part.edz",
+      "wire_key": "@edz-file:part.edz",
+      "stored_key": "part.edz"
+    },
+    {
+      "input": " Part.edz",
+      "wire_key": "@edz-file: part.edz",
+      "stored_key": " part.edz"
+    },
+    {
+      "input": "a.b.c.edz",
+      "wire_key": "@edz-file:a.b.c.edz",
+      "stored_key": "a.b.c.edz"
+    },
+    {
+      "input": "İstanbul.edz",
+      "wire_key": "@edz-file:İstanbul.edz",
+      "stored_key": "İstanbul.edz"
+    },
+    {
+      "input": "Istanbul.edz",
+      "wire_key": "@edz-file:istanbul.edz",
+      "stored_key": "istanbul.edz"
+    },
+    {
+      "input": "ıstanbul.edz",
+      "wire_key": "@edz-file:ıstanbul.edz",
+      "stored_key": "ıstanbul.edz"
+    },
+    {
+      "input": "ẞtraße.edz",
+      "wire_key": "@edz-file:ßtraße.edz",
+      "stored_key": "ßtraße.edz"
+    },
+    {
+      "input": "ßtraße.edz",
+      "wire_key": "@edz-file:ßtraße.edz",
+      "stored_key": "ßtraße.edz"
+    },
+    {
+      "input": "ΟΣ.edz",
+      "wire_key": "@edz-file:οσ.edz",
+      "stored_key": "οσ.edz"
+    },
+    {
+      "input": "ÉPLAN.edz",
+      "wire_key": "@edz-file:éplan.edz",
+      "stored_key": "éplan.edz"
+    },
+    {
+      "input": "電動機.edz",
+      "wire_key": "@edz-file:電動機.edz",
+      "stored_key": "電動機.edz"
+    }
+  ],
+  "notes": [
+    "The mapping table was generated from CPython 3.13.5 / Unicode 15.1.0 per-scalar str.lower() results, retaining only mappings that produce exactly one Unicode scalar; the mapping table is frozen in this file.",
+    "NFC is stable across Unicode versions for code points assigned in the applicable version; newly assigned code points are outside this candidate's defined input domain.",
+    "The stored key is the wire key with exactly one @edz-file: prefix removed. Store/query the precomputed key with SQLite/D1 BINARY semantics; do not call SQL lower() on Unicode values.",
+    "This file defines candidate behavior only. It does not approve historical prefixless-value compatibility, data rewrites, schema migrations or production deployment."
+  ]
+}
