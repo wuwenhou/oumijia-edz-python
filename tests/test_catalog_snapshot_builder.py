@@ -8,6 +8,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from datetime import datetime, timezone
 
 from edzbot.catalog_snapshot_builder import (
     SnapshotBuildError,
@@ -256,6 +257,31 @@ class CatalogSnapshotBuilderTests(unittest.TestCase):
         self.assertEqual(related["relation_type"], "Related")
         self.assertEqual(related["is_conflict_hidden"], 1)
         self.assertEqual(related["download_capable"], 0)
+
+    def test_same_source_and_parameters_produce_byte_identical_snapshot(self):
+        first = self.root / "snapshot-first"
+        second = self.root / "snapshot-second"
+        generated_at = datetime(2026, 12, 14, 4, 0, 0, tzinfo=timezone.utc)
+        options = dict(
+            snapshot_id="snapshot-deterministic-0001",
+            generation=7,
+            min_client_version="1.0.0.0",
+            data_watermark="local-projection-watermark-v1",
+            max_rows=1,
+            generated_at=generated_at,
+        )
+
+        build_local_snapshot(self.database, first, **options)
+        build_local_snapshot(self.database, second, **options)
+
+        first_manifest = (first / "manifest.json").read_bytes()
+        second_manifest = (second / "manifest.json").read_bytes()
+        self.assertEqual(first_manifest, second_manifest)
+
+        manifest = json.loads(first_manifest.decode("utf-8"))
+        for shard in manifest["shards"]:
+            name = "shard-" + str(shard["number"]).zfill(5) + ".zip"
+            self.assertEqual((first / name).read_bytes(), (second / name).read_bytes())
 
     def test_mismatched_historical_key_blocks_build_without_output(self):
         connection = sqlite3.connect(self.database)
