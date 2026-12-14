@@ -1,0 +1,94 @@
+# M3 Snapshot Registry v3 Extension — Migration Proposal
+
+**Status: PROPOSAL ONLY / NOT AN EXECUTABLE MIGRATION / OWNER + WORKSTREAM APPROVAL REQUIRED.**
+
+This proposal supplies a concrete schema evolution for the registry gaps documented in `M3_SNAPSHOT_REGISTRY_WIRE_RECONCILIATION.md`. No migration file was created or applied.
+
+## 1. Proposed fields
+
+| Table | Field | Proposed type | Purpose |
+|---|---|---|---|
+| `catalog_snapshots` | `generation` | `INTEGER NULL` during compatibility period | Positive monotonically increasing generation for the new v3 customer-wire cohort. |
+| `catalog_snapshot_shards` | `payload_ref` | `TEXT NULL` during compatibility period | Random opaque API resolver ID; unique across shard rows. Never an R2 key. |
+
+Existing historical rows remain NULL and are not backfilled automatically. A READY snapshot with missing generation or any shard with missing payload_ref is not eligible for the new customer snapshot endpoint. This makes rollout fail closed.
+
+## 2. Proposed migration shape (illustrative SQL only)
+
+```sql
+ALTER TABLE catalog_snapshots ADD COLUMN generation INTEGER;
+ALTER TABLE catalog_snapshot_shards ADD COLUMN payload_ref TEXT;
+
+CREATE UNIQUE INDEX idx_snapshot_generation_v3
+  ON catalog_snapshots(schema_version, generation)
+  WHERE generation IS NOT NULL;
+
+CREATE UNIQUE INDEX idx_snapshot_shard_payload_ref_v3
+  ON catalog_snapshot_shards(payload_ref)
+  WHERE payload_ref IS NOT NULL;
+
+CREATE TRIGGER trg_snapshot_v3_ready_requires_generation
+BEFORE UPDATE OF snapshot_state ON catalog_snapshots
+WHEN NEW.snapshot_state='READY' AND OLD.snapshot_state='BUILDING'
+ AND (NEW.generation IS NULL OR NEW.generation<=0)
+BEGIN SELECT RAISE(ABORT,'v3 READY snapshot requires positive generation'); END;
+
+CREATE TRIGGER trg_snapshot_v3_ready_requires_payload_refs
+BEFORE UPDATE OF snapshot_state ON catalog_snapshots
+WHEN NEW.snapshot_state='READY' AND OLD.snapshot_state='BUILDING'
+ AND EXISTS (SELECT 1 FROM catalog_snapshot_shards s
+             WHERE s.snapshot_id=NEW.snapshot_id
+               AND (s.payload_ref IS NULL OR length(s.payload_ref)<16))
+BEGIN SELECT RAISE(ABORT,'v3 READY snapshot requires opaque shard payload_refs'); END;
+```
+
+This is a design sketch only. Exact D1-supported trigger/index syntax and migration-copy tests must be verified in local Miniflare. It must not be applied to a remote database without separate approval.
+
+## 3. Generation assignment
+
+- Assign only while the existing global snapshot build fence is held.
+- Compute `MAX(generation) + 1` within the same `schema_version` cohort; insert the new BUILDING snapshot with that generation.
+- A unique index prevents duplicate generations in one schema cohort.
+- Generation is immutable once set; no generation may be silently changed or reused.
+- Existing READY rows with generation NULL are not upgraded in place. A new v3 generation is built from a valid source watermark. The exact `previous_snapshot_id` rule for the first v3 snapshot must be agreed.
+
+## 4. Opaque payload_ref
+
+- Generate at build time with a cryptographically secure random source (at least 128 random bits), e.g. `pr1_` + base64url(random bytes).
+- Persist on `catalog_snapshot_shards.payload_ref`; enforce global uniqueness.
+- The customer receives only this reference. The resolver queries by payload_ref, joins to its parent snapshot, and requires parent state READY plus matching schema/client/session policy.
+- Keep `object_key` private. Never encode an object key or presigned URL inside payload_ref.
+- Make payload_ref immutable after the shard is registered. Do not regenerate it on repeated GETs.
+
+## 5. Opaque watermark token
+
+Do not add or expose a raw `data_watermark_seq` field in the public contract. Candidate token:
+
+`w1_` + base64url(HMAC-SHA256(key_v1, UTF8("oumijia.snapshot-watermark.v1\0" + snapshot_id + "\0" + data_watermark_seq)))`.
+
+- Use a dedicated Worker secret/key version and constant-time MAC construction; never use a general License Server signing key without an explicit security review.
+- The prefix `w1_` supports key rotation/versioning. The token is stable for a given snapshot and committed watermark, but reveals neither the sequence nor internal event identifiers.
+- The token is metadata in the manifest, not a D1 cursor and not accepted as an authorization credential.
+
+## 6. Wire checksum and internal checksum separation
+
+- Preserve current `catalog_snapshots.manifest_sha256` semantics for the internal registry manifest unless a separately approved data migration changes its meaning.
+- Build `SnapshotWireManifest` from an immutable READY row + complete shard rows and opaque payload refs.
+- Map internal compression `zip` to wire codec `zip-deflate`; reject `zstd` and `none` for the first integration.
+- Normalize `generated_at` to the approved `generated_at_utc` second-precision canonical form.
+- Serialize with `serializeSnapshotWireManifest()` and calculate the external SHA-256 over those exact bytes. Return these exact bytes (base64) and the external digest in the API envelope. Never copy the internal `manifest_sha256` into the external digest field.
+- Since a READY snapshot and its shards are immutable, the wire bytes and external digest must be deterministic. Cache or persist the external digest only if its invalidation and immutability invariants are formally specified.
+
+## 7. Release gates
+
+1. Backend, Cloudflare and Windows ACCEPT / CHANGE REQUIRED on field names, generation semantics, payload_ref format and watermark token.
+2. Local Miniflare migration-copy tests on old nullable rows and new v3 rows.
+3. Tests for generation uniqueness/immutability, payload_ref uniqueness/immutability, READY eligibility, and historical READY snapshots with NULL fields remaining unservable.
+4. Wire adapter tests against real D1 query result shapes, including ZIP-only, totals, canonical timestamps and exact-byte external hash.
+5. Windows `HttpSnapshotTransport` + `SnapshotManifest.Parse` consumes the exact Cloudflare-generated manifest fixture byte-for-byte.
+6. Resolver tests prove cross-snapshot payload_ref denial, READY-only serving, session/client-version enforcement, URL expiry, host allow-list, required headers and no bearer forwarding.
+7. Only after all approvals may a migration or customer route be implemented; remote migration/deployment remains a separate approval.
+
+## 8. Current boundary
+
+No schema or data has been changed by this proposal. No migration has been added to the active migration chain, no remote D1/R2 has been touched, no Worker route has been enabled or deployed, and no customer traffic can use this path yet.
