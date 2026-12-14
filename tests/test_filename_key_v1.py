@@ -2,6 +2,8 @@
 import hashlib
 import json
 import pathlib
+import sys
+import unicodedata
 import unittest
 
 from edzbot.filename_key_v1 import (
@@ -27,6 +29,40 @@ class FilenameKeyV1Vectors(unittest.TestCase):
             with self.subTest(input=vector["input"]):
                 self.assertEqual(wire_key_v1(vector["input"]), vector["wire_key"])
                 self.assertEqual(stored_key_v1(vector["input"]), vector["stored_key"])
+
+    def test_frozen_lowercase_table_matches_cpython_unicode_15_1_exhaustively(self):
+        self.assertEqual(sys.version_info[:3], (3, 13, 5))
+        self.assertEqual(unicodedata.unidata_version, "15.1.0")
+
+        mappings = []
+        for code_point in range(sys.maxunicode + 1):
+            lowered = chr(code_point).lower()
+            if len(lowered) == 1 and ord(lowered) != code_point:
+                mappings.append((code_point, ord(lowered) - code_point))
+
+        ranges = []
+        start = previous = None
+        offset = None
+        for code_point, current_offset in mappings:
+            if start is not None and code_point == previous + 1 and current_offset == offset:
+                previous = code_point
+                continue
+            if start is not None:
+                ranges.append((start, previous, offset))
+            start = previous = code_point
+            offset = current_offset
+        if start is not None:
+            ranges.append((start, previous, offset))
+
+        encoded = ",".join(
+            f"{first:X}-{last:X}:{'+' if delta >= 0 else '-'}{abs(delta):X}"
+            for first, last, delta in ranges
+        )
+        self.assertEqual(encoded, CONTRACT["lowercase_ranges"])
+        self.assertEqual(
+            hashlib.sha256(encoded.encode("ascii")).hexdigest(),
+            CONTRACT["lowercase_ranges_sha256"],
+        )
 
     def test_wire_and_query_prefix_conversion(self):
         self.assertEqual(wire_to_stored_key_v1("@edz-file:part.edz"), "part.edz")
