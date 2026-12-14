@@ -60,13 +60,13 @@ function validateStorageUrl(
   } catch {
     throw new SnapshotResolverError("SIGNED_URL_INVALID", 503, "Storage signer returned an invalid URL.", true);
   }
-  const allowed = new Set(allowedHosts.map((host) => host.toLowerCase().replace(/\\.$/, "")));
+  const allowed = new Set(allowedHosts.map((host) => host.toLowerCase().replace(/\.$/, "")));
   if (
     url.protocol !== "https:" ||
     url.username !== "" ||
     url.password !== "" ||
     url.hash !== "" ||
-    !allowed.has(url.hostname.toLowerCase().replace(/\\.$/, "")) ||
+    !allowed.has(url.hostname.toLowerCase().replace(/\.$/, "")) ||
     (url.port !== "" && url.port !== "443")
   ) {
     throw new SnapshotResolverError("STORAGE_HOST_NOT_ALLOWED", 503, "Storage URL must use HTTPS on an exact allow-listed host.", true);
@@ -92,7 +92,7 @@ function validateRequiredHeaders(
       RESERVED_STORAGE_HEADERS.has(normalizedName) ||
       typeof rawValue !== "string" ||
       rawValue.length > 8192 ||
-      /[\\r\\n]/.test(rawValue)
+      /[\r\n]/.test(rawValue)
     ) {
       throw new SnapshotResolverError("SIGNED_URL_HEADERS_INVALID", 503, "Storage signer returned an unsafe required header.", true);
     }
