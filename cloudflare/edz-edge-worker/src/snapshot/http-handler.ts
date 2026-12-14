@@ -4,9 +4,11 @@ import {
   resolveSnapshotShard,
   SnapshotResolverError,
   type SnapshotObjectSigner,
-  type SnapshotRegistryReadRow,
-  type SnapshotShardReadRow,
 } from "./resolver";
+import type {
+  SnapshotRegistryReadRow,
+  SnapshotShardReadRow,
+} from "./registry-wire-adapter";
 
 const API_VERSION = 1;
 const LATEST_PATH = "/api/v1/catalog/snapshot/latest";
