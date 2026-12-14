@@ -79,6 +79,16 @@ function makeHandler(options: {
   keyResolver?: (kid: string) => string | Uint8Array | null | Promise<string | Uint8Array | null>;
 } = {}) {
   const authenticateKeyCalls: string[] = [];
+  const loadShardResolverContext = vi.fn(async (payloadRef: string) => ({
+    snapshot,
+    parentShards: [shard],
+    payloadRefMatches: payloadRef === shard.payload_ref ? [shard] : [],
+  }));
+  const signer = vi.fn(async (_objectKey: string, ttl: number) => ({
+    url: "https://storage.example/short-lived",
+    url_expires_at: new Date((nowSeconds + ttl) * 1000).toISOString(),
+    required_headers: { "x-object-sha": shard.sha256 },
+  }));
   const handler = createAuthenticatedSnapshotRouteCandidate({
     resolveKey: options.keyResolver ?? ((kid) => {
       authenticateKeyCalls.push(kid);
@@ -87,22 +97,14 @@ function makeHandler(options: {
     nowSeconds: () => nowSeconds,
     registry: {
       loadLatestReadySnapshot: async () => ({ snapshot, shards: [shard] }),
-      loadShardResolverContext: async (payloadRef: string) => ({
-        snapshot,
-        parentShards: [shard],
-        payloadRefMatches: payloadRef === shard.payload_ref ? [shard] : [],
-      }),
+      loadShardResolverContext,
     },
-    signer: async (_objectKey, ttl) => ({
-      url: "https://storage.example/short-lived",
-      url_expires_at: new Date((nowSeconds + ttl) * 1000).toISOString(),
-      required_headers: { "x-object-sha": shard.sha256 },
-    }),
+    signer,
     allowedStorageHosts: ["storage.example"],
     now: () => new Date(nowSeconds * 1000),
     requestId: () => "request-authenticated-0001",
   });
-  return { handler, authenticateKeyCalls };
+  return { handler, authenticateKeyCalls, loadShardResolverContext, signer };
 }
 
 async function json(response: Response) {
@@ -133,7 +135,7 @@ describe("oumj1-authenticated HTTP snapshot route candidate", () => {
 
   it("uses the locally verified session for the shard resolver without exposing the token", async () => {
     const token = await signToken(claims);
-    const { handler } = makeHandler();
+    const { handler, loadShardResolverContext, signer } = makeHandler();
     const response = await handler(request("/api/v1/catalog/snapshot/shards/" + shard.payload_ref, token));
     expect(response?.status).toBe(200);
     const envelope = await json(response!);
@@ -144,6 +146,9 @@ describe("oumj1-authenticated HTTP snapshot route candidate", () => {
     });
     expect(JSON.stringify(envelope)).not.toContain(token);
     expect(JSON.stringify(envelope)).not.toContain(shard.object_key);
+    expect(loadShardResolverContext).toHaveBeenCalledWith(shard.payload_ref);
+    expect(signer).toHaveBeenCalledWith(shard.object_key, 120);
+    expect(signer.mock.calls[0]).toHaveLength(2);
   });
 
   it("rejects tampered signature, wrong audience, expired token and unknown signing key", async () => {
