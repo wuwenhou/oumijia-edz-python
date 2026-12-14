@@ -48,6 +48,14 @@ const RESERVED_STORAGE_HEADERS = new Set([
   "connection",
   "transfer-encoding",
   "content-length",
+  "keep-alive",
+  "proxy-connection",
+  "te",
+  "trailer",
+  "upgrade",
+  "__proto__",
+  "prototype",
+  "constructor",
 ]);
 
 function validateStorageUrl(
@@ -84,7 +92,7 @@ function validateRequiredHeaders(
   if (entries.length > 32) {
     throw new SnapshotResolverError("SIGNED_URL_HEADERS_INVALID", 503, "Storage signer returned too many required headers.", true);
   }
-  const validated: Record<string, string> = {};
+  const validated = Object.create(null) as Record<string, string>;
   for (const [name, rawValue] of entries) {
     const normalizedName = name.toLowerCase();
     if (
