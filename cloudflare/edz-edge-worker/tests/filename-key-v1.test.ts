@@ -13,6 +13,7 @@ import {
 describe("filename_key_v1 Unicode 15.1 candidate", () => {
   it("uses the pinned contract and mapping table checksum", () => {
     expect(contract.unicode_version).toBe("15.1.0");
+    expect(contract.vectors).toHaveLength(21);
     expect(contract.lowercase_ranges_sha256).toBe("6b5d676001ecf42bc03fb53af7335fe29c076be2bdee6b000f646f2efdf12d6e");
     expect(contract.notes.some((note) => note.includes("Historical compatibility is NOT proven"))).toBe(true);
   });
