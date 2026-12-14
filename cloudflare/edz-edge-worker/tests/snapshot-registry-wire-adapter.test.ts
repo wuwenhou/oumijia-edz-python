@@ -16,7 +16,7 @@ const snapshot: SnapshotRegistryReadRow = {
   previous_snapshot_id: "snapshot_20261213_01",
   total_bytes: 300,
   minimum_client_version: "0.8.0.8",
-  data_watermark_token: "wm1.opaque-snapshot-watermark-v7",
+  data_watermark_token: "w1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
   snapshot_state: "READY",
   compression: "zip",
   internal_manifest_sha256: "f".repeat(64),
@@ -55,7 +55,7 @@ describe("snapshot registry → schema-v3 wire adapter candidate", () => {
     const artifact = await buildSnapshotWireArtifact(snapshot, shardRows);
     expect(artifact.manifest.generation).toBe(7);
     expect(artifact.manifest.generated_at_utc).toBe("2026-12-14T04:00:01Z");
-    expect(artifact.manifest.data_watermark).toBe("wm1.opaque-snapshot-watermark-v7");
+    expect(artifact.manifest.data_watermark).toBe("w1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
     expect(artifact.manifest.shards.map((shard) => shard.number)).toEqual([0, 1]);
     expect(artifact.manifest.shards.map((shard) => shard.codec)).toEqual(["zip-deflate", "zip-deflate"]);
 
@@ -90,6 +90,17 @@ describe("snapshot registry → schema-v3 wire adapter candidate", () => {
   it("rejects a raw numeric D1 watermark", async () => {
     await expectAdapterError(
       buildSnapshotWireArtifact({ ...snapshot, data_watermark_token: "123456" }, shardRows),
+      "SNAPSHOT_WATERMARK_NOT_OPAQUE",
+    );
+  });
+
+  it("rejects an unsupported watermark version or length", async () => {
+    await expectAdapterError(
+      buildSnapshotWireArtifact({ ...snapshot, data_watermark_token: "w2_" + "A".repeat(43) }, shardRows),
+      "SNAPSHOT_WATERMARK_NOT_OPAQUE",
+    );
+    await expectAdapterError(
+      buildSnapshotWireArtifact({ ...snapshot, data_watermark_token: "w1_short" }, shardRows),
       "SNAPSHOT_WATERMARK_NOT_OPAQUE",
     );
   });
