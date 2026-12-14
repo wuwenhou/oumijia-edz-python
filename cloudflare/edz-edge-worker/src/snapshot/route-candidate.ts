@@ -30,6 +30,8 @@ export interface SnapshotRouteCandidateDependencies {
   registry: SnapshotRegistrySourceCandidate;
   signer: SnapshotObjectSigner;
   allowedStorageHosts: readonly string[];
+  /** Test seam; production defaults to the current wall clock. */
+  now?: () => Date;
   requestId?: () => string;
 }
 
@@ -162,7 +164,7 @@ export function createSnapshotRouteCandidate(
         source.shards,
         payloadRef,
         dependencies.signer,
-        { allowedStorageHosts: dependencies.allowedStorageHosts },
+        { allowedStorageHosts: dependencies.allowedStorageHosts, now: dependencies.now?.() },
       );
       return response(requestId, 200, data, null);
     } catch (error) {
