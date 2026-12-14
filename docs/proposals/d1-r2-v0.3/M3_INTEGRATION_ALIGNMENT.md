@@ -8,9 +8,9 @@ Last reviewed: 2026-12-14 (UTC).
 
 | Workstream | Branch HEAD | Latest coordinator/agent change |
 |---|---|---|
-| Cloudflare | `agent/m3-cloudflare-d1-workers-r2` @ `9061d6323a5e89881aeda1b44083ee1c92704bc5` (source/test HEAD); docs tip `14ccbf594fe600c5f018520e803ac75ffbe0898d` | Run `49184862620` SUCCESS: 14/14 Vitest files, 117/117 tests; response-envelope assertions and explicit fail-closed activation/download routes. |
-| Backend | `agent/m3-license-server-telegram-sync` @ `905a156112c2daa7c82bc173da140641f3d99a8b` (DTO documentation tip; code/test through `8c1750e`, CI workflow `098c944`) | Run `49142247328` SUCCESS: 60 tests + 31 subtests; DTO now explicitly requires the versioned envelope and defines `/api/v1/session/activate`. Protocol sign-off remains pending. |
-| Windows | `agent/m3-windows-catalog-client` @ `cbfba2b3a3e740fccf110c1d9ad432cfffbfa5b6` (docs tip; functional code/test `5619696`) | Run `49184205072` SUCCESS: .NET Framework 4.8 x64 **112/112** including strict API-envelope parsing; EPLAN 2022.0.3 probe remains NOT RUN. |
+| Cloudflare | `agent/m3-cloudflare-d1-workers-r2` @ `6b6b6a868f271c22c287f1886900ff3fa9574467` (source/test HEAD); projection docs mirrored at `28aad3f2f2c151b6f43595a6360ce2ea86d3cc62` | Run [`49191292889`](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49191292889) SUCCESS: 14/14 Vitest files, **123/123 tests**, TypeScript typecheck, migration-copy verification, local Miniflare migrations and snapshot-barrier/nonce conformance. Customer routes remain disabled. |
+| Backend | `agent/m3-license-server-telegram-sync` @ `6db86d9358ea2e096696ad1b656331ae9b18358b` (docs tip; source/test includes pinned Unicode helper and 19 shared vectors) | Run [`49191137876`](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49191137876) SUCCESS: **64 passed, 52 subtests passed**. A new exhaustive CPython 3.13.5/UCD 15.1 table-regeneration assertion has since been added; its refreshed CI is pending. |
+| Windows | `agent/m3-windows-catalog-client` @ `1daf648ccbf85dac99b8dea47d471673cd5fd4a6` (source/test HEAD; candidate docs `62525678`) | Run [`49191089321`](https://github.com/wuwenhou/Tool-Oumijia-EPLAN/actions/runs/49191089321) SUCCESS: .NET Framework 4.8 x64 **121/121 PASS, 0 FAIL, 0 SKIP** including pinned Unicode mapping, prefixless-key conformance and rejection of mismatched filename keys. EPLAN 2022.0.3 probe remains NOT RUN. |
 
 No branch was merged to `main`.
 
@@ -90,29 +90,56 @@ Current parser candidate:
 - Requires contiguous shard numbering, matching total rows/bytes within the JavaScript safe-integer ceiling, lower-case SHA, opaque non-numeric `payload_ref`, a non-empty shard list and wire codec `zip-deflate`. Raw deflate is only a direct internal helper test, not a wire codec.
 - Before extracting ZIP, checks exactly one entry, Deflate method 8, and exact member name `shard-{number:D5}.sqlite`.
 
-**Test status:** the net48 x64 harness defines 25 strict parser cases (S-P01..S-P25) plus S-20 for ZIP-member binding and D-01..D-22 for download/API-client behavior. GitHub Actions run [49184205072](https://github.com/wuwenhou/Tool-Oumijia-EPLAN/actions/runs/49184205072) completed SUCCESS on source/test HEAD `5619696`: **112/112 PASS**, including API envelope parsing. This remains standalone harness evidence; it does not include EPLAN 2022.0.3.
+**Test status:** the net48 x64 harness defines 25 strict parser cases (S-P01..S-P25) plus S-20 for ZIP-member binding and D-01..D-22 for download/API-client behavior. GitHub Actions run [49191089321](https://github.com/wuwenhou/Tool-Oumijia-EPLAN/actions/runs/49191089321) completed SUCCESS on source/test HEAD `1daf648`: **121/121 PASS**, including API envelope parsing and the Unicode filename-key consistency checks. This remains standalone harness evidence; it does not include EPLAN 2022.0.3.
 
-## IA-10 filename-key source-of-truth discrepancy
+## IA-10 filename identity — shared Unicode 15.1 implementation candidate
 
-The source audit found a concrete inconsistency:
-1. `migrations/d1/0001_catalog_m1.sql` documents the physical `filename_key_v1` column as `NFC + lower()`, with no sentinel.
-2. Backend API DTO field table described `NFC + lower`, but its sample catalogue response emitted `@edz-file:`.
-3. Windows contract declares `@edz-file:` as the cross-system canonical prefix.
+**Status: IMPLEMENTED IN ISOLATED LIBRARIES / CI-VERIFIED / NOT FROZEN.**
 
-Proposed no-rewrite compatibility mapping:
-- Physical M1/D1 index stays prefixless: `NFC(basename).lower()`.
-- Customer wire/API projection adds `@edz-file:`.
-- Incoming wire prefix search strips only the sentinel before using the historical D1 index.
-- No M1 data rewrite or index migration.
+The three workstreams now contain an identical shared JSON contract:
+- Backend + Cloudflare: `contracts/filename_key_v1_unicode_15_1.json`
+- Windows: `src/Oumijia.CatalogClient/filename_key_v1_unicode_15_1.json`
+- Exact blob SHA in all three repositories: `771f3ca7f60e08d9a61419ceab4b9603aa88b2ea` (11,961 bytes).
+- Lowercase mapping table SHA-256: `6b5d676001ecf42bc03fb53af7335fe29c076be2bdee6b000f646f2efdf12d6e`.
+- Unicode database: CPython 3.13.5 / Unicode 15.1.0; 19 shared golden vectors.
 
-Backend DTO description has been updated by coordinator commit `a3e52ce` to describe the prefixed wire value while retaining the prefixless internal storage proposal. Backend and Windows explicit approval remains pending. Cloudflare helper remains **NOT WIRED** into `CatalogRepository` SQL until that approval is received.
+Candidate algorithm:
+1. Extract basename after the last `/` or `\\`, independent of host OS.
+2. Normalize to NFC.
+3. Apply the frozen per-scalar lowercase offset map. Only one-scalar lowercase mappings are used; if lowercase expands to multiple scalars (for example U+0130), preserve the original scalar. Mapping is context-free (`ΟΣ` → `οσ`, not contextual final sigma).
+4. Do not trim, casefold, strip diacritics or apply compatibility normalization.
+5. Wire value = `@edz-file:` + mapped basename. Prefixless index candidate = mapped basename without the sentinel.
+6. Store and query the application-computed prefixless value with SQLite/D1 BINARY semantics. SQL `lower()` is not part of the algorithm.
+
+Code/test status:
+- Backend: `edzbot/filename_key_v1.py` and `tests/test_filename_key_v1.py`; CI [`49191137876`](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49191137876) passed 64 tests + 52 subtests. An exhaustive table-reconstruction check against CPython 3.13.5 has now been added and needs its refreshed CI run.
+- Cloudflare: `filename-key-v1.ts` and Vitest vector/API-prefix tests; API normalization now uses the pinned table; run [`49191292889`](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49191292889) passed **123/123** with migration copy, typecheck and local Miniflare snapshot/nonce checks.
+- Windows: `FilenameIdentity` loads and checksum-verifies the shared contract resource; `SqliteCatalogProvider.UpsertRecord` rejects a supplied key that does not match the filename; run [`49191089321`](https://github.com/wuwenhou/Tool-Oumijia-EPLAN/actions/runs/49191089321) passed **121/121** on net48 x64.
+
+The migration comment now says app-computed Unicode 15.1 + BINARY; no SQL lowercase is used. The helper is not yet connected to a public customer route or production Tool runtime. Backend, Cloudflare and Windows must still explicitly ACCEPT the Unicode version, single-scalar expansion rule, whitespace behavior and prefixless-storage / sentinel-wire mapping. No data rewrite, new index or migration is authorized.
+
+## IA-09 customer projection — design candidate, not implementation
+
+The current D1 M1 migration does not create a `catalog_records` table. The Windows shard table is a customer projection of the operational M1 model. A detailed candidate is mirrored into both Backend and Cloudflare branches at:
+`docs/proposals/d1-r2-v0.3/M3_CUSTOMER_CATALOG_PROJECTION_CANDIDATE.md`.
+
+The candidate:
+- Uses `v_catalog_searchable` as the eligible artifact/version anchor, then expands PRIMARY and RELATED product relations.
+- Proposes stable `record_id = version_id + ':' + product_id`; duplicates fail snapshot build rather than silently merge.
+- Maps only customer-safe identifiers/metadata, verified SHA/size, validation, availability, selection and relation state. Telegram IDs, source references, evidence IDs, blob IDs, R2 keys, tokens and operator notes are excluded.
+- Uses the D1 C8 availability mapping; `DOWNLOAD_CAPABLE` requires `v_catalog_downloadable` and exact verified SHA/size.
+- Marks RELATED product quarantine as `is_conflict_hidden`; the primary eligibility anchor still blocks a quarantined PRIMARY relation.
+- Sorts the customer projection by BINARY `record_id` and partitions deterministic, contiguous, non-overlapping record-id ranges. Local query order `(part_key_norm, record_id)` is not the shard partition order.
+- Requires a snapshot fence at watermark W, consistent/staged projection reads, aggregate validation and BUILDING → READY publication only while the fence holds.
+
+**Not yet executable or accepted:** exact projection joins/fallbacks for description/EAN, search-normalized part/manufacturer/description fields, `updated_at` source set, EPLAN build rendering, related-quarantine display rules, shard thresholds, export auth/page DTO, and opaque `payload_ref` resolution need cross-workstream decisions and mock tests. The candidate query is illustrative only; no `catalog_records` table, export route, migration or D1 operation was added.
 
 ## IA-11 remaining download / snapshot transport decisions
 
 Still not agreed across workstreams:
 - Exact download URL representation (`SigV4` URL versus opaque Worker-resolved reference) and host allow-list.
 - Exact URL representation (`SigV4` URL versus opaque Worker-resolved reference), allowed host set, optional required headers and exact redirect policy remain pending. The explicit URL-expiry signal is `url_expires_at`; Windows uses it to GET the same `download_id` only while the reservation is live and never infers URL expiry from generic HTTP status.
-- Windows client conforms to the Backend §6 candidate and versioned envelope: POST `/api/v1/downloads` with `Idempotency-Key`; GET `/api/v1/downloads/{download_id}` for same-download renewal; parse the endpoint DTO only from envelope `data`; separate reservation `expires_at` and URL `url_expires_at`; `202 RESERVED` with no URL is not downloadable; only `DOWNLOADING` reaches R2; public 410 `RESERVATION_EXPIRED` is terminal; generic R2 403/404/410 never trigger blind renewal. Net48 x64 run `49184205072` passed 112/112 including D-22. Cloudflare explicitly tests activation POST and download POST remain 405, GET download remains 404 until cross-workstream approval and Worker implementation.
+- Windows client conforms to the Backend §6 candidate and versioned envelope: POST `/api/v1/downloads` with `Idempotency-Key`; GET `/api/v1/downloads/{download_id}` for same-download renewal; parse the endpoint DTO only from envelope `data`; separate reservation `expires_at` and URL `url_expires_at`; `202 RESERVED` with no URL is not downloadable; only `DOWNLOADING` reaches R2; public 410 `RESERVATION_EXPIRED` is terminal; generic R2 403/404/410 never trigger blind renewal. Net48 x64 run `49191089321` passed 121/121 including D-22 and IA-10 identity checks. Cloudflare explicitly tests activation POST and download POST remain 405, GET download remains 404 until cross-workstream approval and Worker implementation.
 - Authenticated transport binding of the out-of-band manifest SHA.
 - Snapshot export auth, bounded page DTO, opaque watermark and `payload_ref` resolution endpoint.
 - Exact Worker-scoped one-object cache-fill upload authorization DTO.
@@ -127,7 +154,7 @@ Before DTO freeze or runtime integration:
 - Backend reviews and signs off the corrected protocol document and shared vector semantics.
 - Backend + Cloudflare + Windows agree on `filename_key_v1` wire/storage mapping without M1 rewrite.
 - All parties confirm schema v3, exact canonical manifest bytes, external hash binding, ZIP-Deflate, ZIP entry naming and provisional capacity limits.
-- Windows standalone net48 x64 parser/bootstrap/download harness is now CI-verified at 112/112 on source/test `5619696`; this does not replace EPLAN 2022.0.3, add-in unload/reload, MSI upgrade/rollback or product catalogue E2E qualification.
+- Windows standalone net48 x64 parser/bootstrap/download harness is CI-verified at 121/121 on source/test `1daf648`; this does not replace EPLAN 2022.0.3, add-in unload/reload, MSI upgrade/rollback or product catalogue E2E qualification.
 - Backend/Worker/Windows agree the IA-11 download and cache-fill DTOs, URL TTL/headers/host strategy and reservation coupling.
 - Snapshot barrier/outbox and builder fence behavior pass cross-system mock integration.
 - Add-in unload/reload, MSI upgrade/rollback and actual EPLAN catalogue E2E remain NOT RUN and must be qualified before any Tool runtime/installer release.
@@ -145,25 +172,8 @@ Before DTO freeze or runtime integration:
 Coordinator edits and evidence are limited to GitHub branches/docs/tests and local/mock CI. No paid Cloudflare resources, billing changes, remote D1/R2 operations, Worker deployments, route/domain/secret changes, Telegram live access, production License Server, real License Keys, Tool runtime/installer modifications, releases or main merges have been performed or authorized.
 
 
-## IA-10 corrective finding — SQLite/D1 `lower()` is not Unicode normalization
+## IA-10 original SQLite/D1 finding — confirmed; candidate mitigation implemented
 
-**Status: BLOCKER / NOT FROZEN (2026-12-14).**
+The direct SQLite test remains evidence that its built-in `lower()` does not lowercase arbitrary Unicode without ICU. The migration has been corrected to describe application-computed Unicode 15.1 keys and BINARY SQL comparison. The shared contract and implementation/test status are recorded in the IA-10 section above.
 
-A direct runtime check against the standard SQLite library used by the local environment returned:
-
-| Input | SQLite `lower(input)` |
-|---|---|
-| `ÄBC` | `Äbc` |
-| `İstanbul` | `İstanbul` |
-| `ẞtraße` | `ẞtraße` |
-| `ÉPLAN` | `Éplan` |
-
-Only ASCII letters were lowercased. The D1-safe migration defines `filename_key_v1` as `NFC + lower()` but does not register or require the SQLite ICU extension. Therefore that phrase is not a portable definition of Unicode lowercase: Python's Unicode `str.lower()` and SQLite/D1 built-in `lower()` can produce different keys for non-ASCII filenames. A prefixless physical index plus a prefixed wire projection does not resolve this normalization mismatch.
-
-**Required before IA-10 acceptance:**
-1. Define one language/runtime-independent normalization algorithm, including Unicode data/version and behavior for at least Vietnamese diacritics, Turkish dotted/dotless I, German sharp S, and composed/decomposed forms.
-2. Produce shared golden vectors and verify identical output in Backend Python, Windows/.NET, and Cloudflare/Worker TypeScript.
-3. Treat the normalized key as an application-computed value stored and queried with SQLite/D1 binary semantics; do not rely on built-in SQL `lower()` for Unicode. Any alternative requiring ICU must first prove that the target D1 runtime provides the same extension and behavior.
-4. Keep the proposed `@edz-file:` wire sentinel separate from the physical key only after the normalization algorithm is agreed. No M1 data rewrite or index migration is authorized by this finding.
-
-**No implementation or data migration was made.** Existing CI results do not cover this cross-runtime Unicode normalization issue. IA-10 remains open pending a shared algorithm, golden vectors, and explicit Backend/Windows/Cloudflare acceptance.
+**Remaining blocker is acceptance, not absence of a candidate:** obtain explicit Backend, Cloudflare and Windows confirmation of Unicode 15.1, no-trim semantics, per-scalar single-scalar lowercase behavior, and the wire/storage sentinel mapping. The latest Cloudflare suite is 123/123 PASS and Windows is 121/121 PASS. Backend's exhaustive full-codepoint reconstruction assertion is in the latest branch and awaits refreshed CI. This does not authorize a historical key rewrite, schema/index migration or production route activation.
