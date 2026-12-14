@@ -201,7 +201,7 @@ describe("isolated snapshot HTTP handler candidate", () => {
     );
     expect(response.status).toBe(400);
     expect((await body(response)).error).toMatchObject({ code: "PAYLOAD_REF_INVALID" });
-    expect(deps.lookupPayloadRef).toHaveBeenCalledTimes(1);
+    expect(deps.lookupPayloadRef).not.toHaveBeenCalled();
   });
 
   it("rejects non-GET methods and unknown paths before authentication", async () => {
