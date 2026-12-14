@@ -1,4 +1,5 @@
 import { isSnapshotPayloadRef } from "./payload-ref";
+import { compareCanonicalClientVersions } from "../protocol/version";
 import {
   resolveLatestSnapshotManifest,
   resolveSnapshotShard,
@@ -86,7 +87,13 @@ function getBearerToken(request: Request): string | null {
 
 function getClientVersion(request: Request): string | null {
   const value = request.headers.get("x-oumijia-catalog-client-version");
-  return value && value.length <= 64 ? value : null;
+  if (!value || value.length > 64) return null;
+  try {
+    compareCanonicalClientVersions(value, value);
+    return value;
+  } catch {
+    return null;
+  }
 }
 
 function parseShardRef(pathname: string): string | null {
