@@ -14,6 +14,8 @@ python -m edzbot.filename_key_audit --database ./catalog-m1-copy.sqlite
 
 The tool opens SQLite using URI `mode=ro`, enables `PRAGMA query_only=ON`, starts a read transaction, verifies the required columns, then scans every `catalog_artifacts` row in BINARY ID order.
 
+The key helper also fails closed unless the running Python interpreter reports `unicodedata.unidata_version == 15.1.0`; the lowercase table alone is not sufficient to claim the full NFC + lowercase contract. The supported CI runtime is CPython 3.13 / UCD 15.1.0.
+
 It emits one JSON report with:
 - total / matched / mismatched / invalid row counts;
 - classifications for prefix-in-wire, historical Python full lowercase, SQLite ASCII-only lowercase and unexplained mismatches;
