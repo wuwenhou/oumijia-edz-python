@@ -47,6 +47,8 @@ executeFailsWith(
   "keep v3 shard payload_ref proposal-only on the current M1 schema",
 );
 
+console.log("M1 schema gate: PASS (generation and payload_ref columns remain absent pending approved v3 migration).");
+
 function cleanup() {
   execute(
     "DELETE FROM internal_request_nonces WHERE nonce = 'ci-internal-nonce-0001'",
