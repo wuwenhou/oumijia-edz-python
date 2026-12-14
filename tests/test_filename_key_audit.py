@@ -59,11 +59,11 @@ class FilenameKeyAuditTests(unittest.TestCase):
     def test_classifies_known_legacy_forms_without_rewriting(self):
         with tempfile.TemporaryDirectory() as temp:
             db = Path(temp) / "legacy.sqlite"
-            py_filename = "İstanbul.edz"
-            ascii_filename = "ĐỘNG CƠ.EDZ"
+            py_filename = r"C:\\EDZ\\İstanbul.edz"
+            ascii_filename = r"C:\\EDZ\\ĐỘNG CƠ.EDZ"
             wire_filename = "Part.edz"
-            py_legacy = py_filename.lower()
-            ascii_legacy = ascii_filename.translate(str.maketrans(
+            py_legacy = "İstanbul.edz".lower()
+            ascii_legacy = "ĐỘNG CƠ.EDZ".translate(str.maketrans(
                 "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"
             ))
             rows = [
@@ -135,6 +135,26 @@ class FilenameKeyAuditTests(unittest.TestCase):
                     "UPDATE catalog_artifacts SET filename_key_v1='changed' WHERE catalog_artifact_id='a1'"
                 )
             connection.close()
+
+    def test_malformed_sqlite_blob_values_are_reported_not_crashing_digest(self):
+        with tempfile.TemporaryDirectory() as temp:
+            db = Path(temp) / "blob.sqlite"
+            connection = sqlite3.connect(db)
+            connection.execute(
+                "CREATE TABLE catalog_artifacts (catalog_artifact_id, filename_original, filename_key_v1)"
+            )
+            connection.execute(
+                "INSERT INTO catalog_artifacts VALUES(?,?,?)",
+                ("blob-row", sqlite3.Binary(b"\\xff"), sqlite3.Binary(b"\\x00")),
+            )
+            connection.commit()
+            connection.close()
+
+            report = audit_database(db)
+            self.assertEqual(report["status"], "REQUIRES_REVIEW")
+            self.assertEqual(report["invalid_rows"], 1)
+            self.assertEqual(report["mismatch_reasons"], {"INVALID_FILENAME_ORIGINAL": 1})
+            self.assertRegex(report["audit_digest_sha256"], r"^[0-9a-f]{64}$")
 
     def test_cli_exits_nonzero_when_any_mismatch_exists(self):
         with tempfile.TemporaryDirectory() as temp:
