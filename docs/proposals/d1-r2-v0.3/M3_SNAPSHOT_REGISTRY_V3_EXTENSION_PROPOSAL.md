@@ -70,6 +70,10 @@ Do not add or expose a raw `data_watermark_seq` field in the public contract. Ca
 - The prefix `w1_` supports key rotation/versioning. The token is stable for a given snapshot and committed watermark, but reveals neither the sequence nor internal event identifiers.
 - The token is metadata in the manifest, not a D1 cursor and not accepted as an authorization credential.
 
+Implementation candidate now exists in `snapshot/watermark-token.ts`: `createSnapshotWatermarkToken()` and `verifySnapshotWatermarkToken()` use Web Crypto HMAC-SHA-256 with domain separation, version prefix `w1_`, and URL-safe base64 output. `tests/snapshot-watermark-token.test.ts` verifies determinism, no clear sequence/snapshot ID in the output, cross-snapshot/sequence/key rejection, malformed token rejection and invalid sequence handling. Cloudflare run [49214995827](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49214995827) passed **16/16 Vitest files, 138/138 tests**, plus typecheck, local Miniflare migrations and snapshot write-barrier/nonce conformance.
+
+This is a helper/test only. The HMAC key is not configured in Worker secrets and the helper is not wired to an API route or D1 registry. Key provisioning, key rotation and route integration remain separate review/approval gates.
+
 ## 6. Wire checksum and internal checksum separation
 
 - Preserve current `catalog_snapshots.manifest_sha256` semantics for the internal registry manifest unless a separately approved data migration changes its meaning.
