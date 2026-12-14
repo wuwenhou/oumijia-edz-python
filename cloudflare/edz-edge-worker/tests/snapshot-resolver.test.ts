@@ -203,7 +203,7 @@ describe("candidate snapshot resolver", () => {
       async () => ({
         url: "https://storage.example/object",
         url_expires_at: "2026-12-14T05:02:00.000Z",
-        required_headers: { "x-test": "ok\\r\\nAuthorization: injected" },
+        required_headers: { "x-test": "ok\r\nAuthorization: injected" },
       }),
       { now: new Date("2026-12-14T05:00:00.000Z"), allowedStorageHosts: ["storage.example"] },
     )).rejects.toMatchObject({ code: "SIGNED_URL_HEADERS_INVALID" });
