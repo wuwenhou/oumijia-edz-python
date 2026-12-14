@@ -99,7 +99,7 @@ describe("candidate snapshot resolver", () => {
       [shard],
       payloadRef,
       signer,
-      { now: new Date("2026-12-14T05:00:00.000Z") },
+      { now: new Date("2026-12-14T05:00:00.000Z"), allowedStorageHosts: ["storage.example"] },
     );
     expect(signer).toHaveBeenCalledTimes(1);
     expect(response).toEqual({
@@ -145,8 +145,80 @@ describe("candidate snapshot resolver", () => {
     });
     await expect(resolveSnapshotShard(
       authenticated, [readySnapshot], [shard], payloadRef, signer,
-      { now: new Date("2026-12-14T05:00:00.000Z") },
+      { now: new Date("2026-12-14T05:00:00.000Z"), allowedStorageHosts: ["storage.example"] },
     )).rejects.toMatchObject({ code: "SIGNED_URL_INVALID", status: 503 });
+  });
+
+  it("rejects a payload_ref collision across snapshot rows before signing", async () => {
+    const signer = vi.fn();
+    const duplicateShard = {
+      ...shard,
+      snapshot_id: "snapshot_other_20261214",
+    };
+    const otherSnapshot: SnapshotRegistryReadRow = {
+      ...readySnapshot,
+      snapshot_id: "snapshot_other_20261214",
+    };
+    await expect(resolveSnapshotShard(
+      authenticated,
+      [readySnapshot, otherSnapshot],
+      [shard, duplicateShard],
+      payloadRef,
+      signer,
+      { allowedStorageHosts: ["storage.example"] },
+    )).rejects.toMatchObject({ code: "PAYLOAD_REF_AMBIGUOUS", status: 503 });
+    expect(signer).not.toHaveBeenCalled();
+  });
+
+  it("requires HTTPS and an exact allow-listed storage hostname", async () => {
+    const signer = async (url: string) => ({
+      url,
+      url_expires_at: "2026-12-14T05:02:00.000Z",
+      required_headers: {},
+    });
+    await expect(resolveSnapshotShard(
+      authenticated, [readySnapshot], [shard], payloadRef,
+      () => signer("http://storage.example/object"),
+      { now: new Date("2026-12-14T05:00:00.000Z"), allowedStorageHosts: ["storage.example"] },
+    )).rejects.toMatchObject({ code: "STORAGE_HOST_NOT_ALLOWED" });
+    await expect(resolveSnapshotShard(
+      authenticated, [readySnapshot], [shard], payloadRef,
+      () => signer("https://evil.example/object"),
+      { now: new Date("2026-12-14T05:00:00.000Z"), allowedStorageHosts: ["storage.example"] },
+    )).rejects.toMatchObject({ code: "STORAGE_HOST_NOT_ALLOWED" });
+  });
+
+  it("rejects reserved authorization/cookie headers and CRLF header injection", async () => {
+    await expect(resolveSnapshotShard(
+      authenticated, [readySnapshot], [shard], payloadRef,
+      async () => ({
+        url: "https://storage.example/object",
+        url_expires_at: "2026-12-14T05:02:00.000Z",
+        required_headers: { Authorization: "Bearer secret" },
+      }),
+      { now: new Date("2026-12-14T05:00:00.000Z"), allowedStorageHosts: ["storage.example"] },
+    )).rejects.toMatchObject({ code: "SIGNED_URL_HEADERS_INVALID" });
+    await expect(resolveSnapshotShard(
+      authenticated, [readySnapshot], [shard], payloadRef,
+      async () => ({
+        url: "https://storage.example/object",
+        url_expires_at: "2026-12-14T05:02:00.000Z",
+        required_headers: { "x-test": "ok\\r\\nAuthorization: injected" },
+      }),
+      { now: new Date("2026-12-14T05:00:00.000Z"), allowedStorageHosts: ["storage.example"] },
+    )).rejects.toMatchObject({ code: "SIGNED_URL_HEADERS_INVALID" });
+  });
+
+  it("rejects a signed URL that exceeds the requested TTL", async () => {
+    await expect(resolveSnapshotShard(
+      authenticated, [readySnapshot], [shard], payloadRef,
+      async () => ({
+        url: "https://storage.example/object",
+        url_expires_at: "2026-12-14T05:20:00.000Z",
+        required_headers: {},
+      }),
+      { now: new Date("2026-12-14T05:00:00.000Z"), allowedStorageHosts: ["storage.example"], expiresInSeconds: 120 },
+    )).rejects.toMatchObject({ code: "SIGNED_URL_INVALID" });
   });
 
   it("rejects missing private object locator and unavailable signer", async () => {
