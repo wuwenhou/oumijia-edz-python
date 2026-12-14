@@ -98,7 +98,7 @@ CREATE TABLE catalog_artifacts (
   catalog_artifact_id TEXT PRIMARY KEY,          -- opaque public UUID
   artifact_type TEXT NOT NULL DEFAULT 'EDZ' CHECK(artifact_type='EDZ'),
   filename_original TEXT NOT NULL,
-  filename_key_v1 TEXT NOT NULL,                 -- NFC + lower(), frozen
+  filename_key_v1 TEXT NOT NULL,                 -- application-computed Unicode 15.1 NFC+scalar-map; BINARY; no SQL lower()
   lifecycle_state TEXT NOT NULL DEFAULT 'ACTIVE'
     CHECK(lifecycle_state IN ('ACTIVE','QUARANTINED','WITHDRAWN')),
   created_at TEXT NOT NULL,
