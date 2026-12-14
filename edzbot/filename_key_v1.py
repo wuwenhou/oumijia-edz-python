@@ -20,6 +20,11 @@ PREFIX = "@edz-file:"
 if CONTRACT.get("unicode_version") != "15.1.0":
     raise RuntimeError("UNSUPPORTED_FILENAME_KEY_UNICODE_VERSION")
 
+# NFC is provided by Python unicodedata, whose tables are tied to the
+# interpreter build. Refuse to claim Unicode 15.1 conformance on another UCD.
+if unicodedata.unidata_version != CONTRACT["unicode_version"]:
+    raise RuntimeError("UNSUPPORTED_FILENAME_KEY_NORMALIZATION_VERSION")
+
 _RANGE_TEXT = CONTRACT["lowercase_ranges"]
 if hashlib.sha256(_RANGE_TEXT.encode("ascii")).hexdigest() != CONTRACT["lowercase_ranges_sha256"]:
     raise RuntimeError("FILENAME_KEY_MAPPING_CHECKSUM_MISMATCH")
