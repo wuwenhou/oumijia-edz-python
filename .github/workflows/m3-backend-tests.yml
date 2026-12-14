@@ -41,4 +41,5 @@ jobs:
             tests/test_catalog_projection.py \
             tests/test_catalog_snapshot_builder.py \
             tests/test_snapshot_wire_golden.py \
+            tests/test_snapshot_watermark_golden.py \
             tests/test_m3_integration.py
