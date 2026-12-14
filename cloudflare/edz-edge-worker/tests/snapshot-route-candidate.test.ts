@@ -133,6 +133,9 @@ describe("isolated v1 snapshot HTTP route candidate", () => {
     });
     expect(JSON.stringify(envelope)).not.toContain(shard.object_key);
     expect(JSON.stringify(envelope)).not.toContain("session-token-for-tests-123456");
+    expect(deps.registry.loadShardResolverContext).toHaveBeenCalledWith(shard.payload_ref);
+    expect(deps.signer).toHaveBeenCalledTimes(1);
+    expect(deps.signer).toHaveBeenCalledWith(shard.object_key, 120);
   });
 
   it("rejects missing or malformed bearer authorization before registry access", async () => {
@@ -221,6 +224,7 @@ describe("isolated v1 snapshot HTTP route candidate", () => {
     ));
     expect(response?.status).toBe(400);
     expect((await body(response!)).error.code).toBe("PAYLOAD_REF_INVALID");
+    expect(deps.registry.loadShardResolverContext).not.toHaveBeenCalled();
     expect(deps.signer).not.toHaveBeenCalled();
   });
 });
