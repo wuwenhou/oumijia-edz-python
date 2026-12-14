@@ -123,7 +123,11 @@ describe("oumj1-authenticated HTTP snapshot route candidate", () => {
       now: () => new Date(sessionVector.now_seconds * 1000),
       registry: {
         loadLatestReadySnapshot: async () => ({ snapshot, shards: [shard] }),
-        loadShardResolverIndex: async () => ({ snapshots: [snapshot], shards: [shard] }),
+        loadShardResolverContext: async (payloadRef: string) => ({
+          snapshot,
+          parentShards: [shard],
+          payloadRefMatches: payloadRef === shard.payload_ref ? [shard] : [],
+        }),
       },
       signer: async (_objectKey, ttl) => ({
         url: "https://storage.example/backend-session-vector",
