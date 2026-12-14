@@ -59,7 +59,7 @@ class FilenameKeyAuditTests(unittest.TestCase):
     def test_classifies_known_legacy_forms_without_rewriting(self):
         with tempfile.TemporaryDirectory() as temp:
             db = Path(temp) / "legacy.sqlite"
-            py_filename = "ΟΣ.edz"
+            py_filename = "İstanbul.edz"
             ascii_filename = "ĐỘNG CƠ.EDZ"
             wire_filename = "Part.edz"
             py_legacy = py_filename.lower()
