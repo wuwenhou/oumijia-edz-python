@@ -54,9 +54,10 @@ function dependencies(): SnapshotRouteCandidateDependencies {
     })),
     registry: {
       loadLatestReadySnapshot: vi.fn(async () => ({ snapshot, shards: [shard] })),
-      loadShardResolverIndex: vi.fn(async () => ({
-        snapshots: [snapshot],
-        shards: [shard],
+      loadShardResolverContext: vi.fn(async (payloadRef: string) => ({
+        snapshot,
+        parentShards: [shard],
+        payloadRefMatches: payloadRef === shard.payload_ref ? [shard] : [],
       })),
     },
     signer: vi.fn(async (_objectKey: string, ttl: number) => ({
