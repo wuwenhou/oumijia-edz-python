@@ -103,13 +103,13 @@ describe("snapshot registry → schema-v3 wire adapter candidate", () => {
 
   it("rejects missing payload refs and duplicate payload refs", async () => {
     await expectAdapterError(
-      buildSnapshotWireArtifact(snapshot, [{ ...shardRows[0], payload_ref: "" }]),
+      buildSnapshotWireArtifact(snapshot, [{ ...shardRows[1], payload_ref: "" }]),
       "SNAPSHOT_PAYLOAD_REF_INVALID",
     );
     await expectAdapterError(
       buildSnapshotWireArtifact(snapshot, [
-        { ...shardRows[0], shard_number: 0 },
-        { ...shardRows[1], shard_number: 1, payload_ref: shardRows[0].payload_ref },
+        { ...shardRows[1], shard_number: 0 },
+        { ...shardRows[0], shard_number: 1, payload_ref: shardRows[1].payload_ref },
       ]),
       "SNAPSHOT_PAYLOAD_REF_DUPLICATE",
     );
