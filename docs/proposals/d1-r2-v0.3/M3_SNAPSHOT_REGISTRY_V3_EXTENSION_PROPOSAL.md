@@ -56,7 +56,7 @@ This is a design sketch only. Exact D1-supported trigger/index syntax and migrat
 
 - Generate at build time with a cryptographically secure random source (at least 128 random bits), exactly `pr1_` + base64url(16 random bytes) (22 URL-safe characters).
 - A pure generator/validator now exists in `snapshot/payload-ref.ts` (`createSnapshotPayloadRef`, `isSnapshotPayloadRef`, `assertSnapshotPayloadRef`; commit `a90f847`). The registry→wire adapter now enforces this exact format (commit `97246d0`).
-- The generator/validator is local candidate code only; persist the generated value on `catalog_snapshot_shards.payload_ref` under an approved migration and enforce global uniqueness.
+- The generator/validator is local candidate code only; persist the generated value on `catalog_snapshot_shards.payload_ref` under an approved migration and enforce global uniqueness. The registry-to-wire adapter enforces this exact `pr1_` format (commit `97246d0`); the adapter suite contains an invalid-format rejection test (commit `a503b3d`).
 - The customer receives only this reference. The resolver queries by payload_ref, joins to its parent snapshot, and requires parent state READY plus matching schema/client/session policy.
 - Keep `object_key` private. Never encode an object key or presigned URL inside payload_ref.
 - Make payload_ref immutable after the shard is registered. Do not regenerate it on repeated GETs.
@@ -71,7 +71,7 @@ Do not add or expose a raw `data_watermark_seq` field in the public contract. Ca
 - The prefix `w1_` supports key rotation/versioning. The token is stable for a given snapshot and committed watermark, but reveals neither the sequence nor internal event identifiers.
 - The token is metadata in the manifest, not a D1 cursor and not accepted as an authorization credential.
 
-Implementation candidate now exists in `snapshot/watermark-token.ts`: `createSnapshotWatermarkToken()` and `verifySnapshotWatermarkToken()` use Web Crypto HMAC-SHA-256 with domain separation, version prefix `w1_`, and URL-safe base64 output. `tests/snapshot-watermark-token.test.ts` verifies determinism, no clear sequence/snapshot ID in the output, cross-snapshot/sequence/key rejection, malformed token rejection and invalid sequence handling. Cloudflare run [49214995827](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49214995827) passed **16/16 Vitest files, 138/138 tests**, plus typecheck, local Miniflare migrations and snapshot write-barrier/nonce conformance.
+Implementation candidate now exists in `snapshot/watermark-token.ts`: `createSnapshotWatermarkToken()` and `verifySnapshotWatermarkToken()` use Web Crypto HMAC-SHA-256 with domain separation, version prefix `w1_`, and URL-safe base64 output. `tests/snapshot-watermark-token.test.ts` verifies determinism, no clear sequence/snapshot ID in the output, cross-snapshot/sequence/key rejection, malformed token rejection and invalid sequence handling. Cloudflare run [49215575607](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49215575607) passed **17/17 Vitest files, 142/142 tests**, plus typecheck, local Miniflare migrations and snapshot write-barrier/nonce conformance. The payload_ref generator/validator adds 3 tests; adapter strict-format coverage is included.
 
 This is a helper/test only. The HMAC key is not configured in Worker secrets and the helper is not wired to an API route or D1 registry. Key provisioning, key rotation and route integration remain separate review/approval gates.
 
