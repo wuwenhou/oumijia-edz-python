@@ -38,7 +38,7 @@ CONTRACT_VERSION = "m3-snapshot-v1"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 SNAPSHOT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
 CLIENT_VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
-WATERMARK_RE = re.compile(r"^[A-Za-z0-9._~-]{16,2048}$")
+WATERMARK_RE = re.compile(r"^w1_[A-Za-z0-9_-]{43}$")
 MAX_SAFE_INTEGER = 9_007_199_254_740_991
 PAYLOAD_REF_RE = re.compile(r"^pr1_[A-Za-z0-9_-]{22}$")
 
@@ -399,7 +399,7 @@ def _validate_manifest_inputs(
         raise SnapshotBuildError("INVALID_GENERATION")
     if not CLIENT_VERSION_RE.fullmatch(min_client_version):
         raise SnapshotBuildError("INVALID_MIN_CLIENT_VERSION")
-    if not WATERMARK_RE.fullmatch(data_watermark) or data_watermark.isdigit():
+    if not WATERMARK_RE.fullmatch(data_watermark):
         raise SnapshotBuildError("INVALID_OPAQUE_WATERMARK")
     if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
         raise SnapshotBuildError("INVALID_MAX_ROWS")
@@ -567,7 +567,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--snapshot-id", default="local-" + uuid.uuid4().hex[:24])
     parser.add_argument("--generation", type=int, default=1)
     parser.add_argument("--min-client-version", required=True, help="Canonical MAJOR.MINOR.PATCH.BUILD.")
-    parser.add_argument("--data-watermark", default="local-projection-watermark-v1")
+    parser.add_argument("--data-watermark", required=True, help="Versioned w1_ HMAC-SHA-256 token from the trusted watermark helper.")
     parser.add_argument("--max-rows", type=int, required=True, help="Caller-selected local shard row cap; not a production limit.")
     parser.add_argument("--previous-snapshot-id", default=None)
     args = parser.parse_args(argv)
