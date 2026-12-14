@@ -54,8 +54,9 @@ This is a design sketch only. Exact D1-supported trigger/index syntax and migrat
 
 ## 4. Opaque payload_ref
 
-- Generate at build time with a cryptographically secure random source (at least 128 random bits), e.g. `pr1_` + base64url(random bytes).
-- Persist on `catalog_snapshot_shards.payload_ref`; enforce global uniqueness.
+- Generate at build time with a cryptographically secure random source (at least 128 random bits), exactly `pr1_` + base64url(16 random bytes) (22 URL-safe characters).
+- A pure generator/validator now exists in `snapshot/payload-ref.ts` (`createSnapshotPayloadRef`, `isSnapshotPayloadRef`, `assertSnapshotPayloadRef`; commit `a90f847`). The registry→wire adapter now enforces this exact format (commit `97246d0`).
+- The generator/validator is local candidate code only; persist the generated value on `catalog_snapshot_shards.payload_ref` under an approved migration and enforce global uniqueness.
 - The customer receives only this reference. The resolver queries by payload_ref, joins to its parent snapshot, and requires parent state READY plus matching schema/client/session policy.
 - Keep `object_key` private. Never encode an object key or presigned URL inside payload_ref.
 - Make payload_ref immutable after the shard is registered. Do not regenerate it on repeated GETs.
