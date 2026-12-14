@@ -141,3 +141,27 @@ Before DTO freeze or runtime integration:
 ## Safety boundary
 
 Coordinator edits and evidence are limited to GitHub branches/docs/tests and local/mock CI. No paid Cloudflare resources, billing changes, remote D1/R2 operations, Worker deployments, route/domain/secret changes, Telegram live access, production License Server, real License Keys, Tool runtime/installer modifications, releases or main merges have been performed or authorized.
+
+
+## IA-10 corrective finding — SQLite/D1 `lower()` is not Unicode normalization
+
+**Status: BLOCKER / NOT FROZEN (2026-12-14).**
+
+A direct runtime check against the standard SQLite library used by the local environment returned:
+
+| Input | SQLite `lower(input)` |
+|---|---|
+| `ÄBC` | `Äbc` |
+| `İstanbul` | `İstanbul` |
+| `ẞtraße` | `ẞtraße` |
+| `ÉPLAN` | `Éplan` |
+
+Only ASCII letters were lowercased. The D1-safe migration defines `filename_key_v1` as `NFC + lower()` but does not register or require the SQLite ICU extension. Therefore that phrase is not a portable definition of Unicode lowercase: Python's Unicode `str.lower()` and SQLite/D1 built-in `lower()` can produce different keys for non-ASCII filenames. A prefixless physical index plus a prefixed wire projection does not resolve this normalization mismatch.
+
+**Required before IA-10 acceptance:**
+1. Define one language/runtime-independent normalization algorithm, including Unicode data/version and behavior for at least Vietnamese diacritics, Turkish dotted/dotless I, German sharp S, and composed/decomposed forms.
+2. Produce shared golden vectors and verify identical output in Backend Python, Windows/.NET, and Cloudflare/Worker TypeScript.
+3. Treat the normalized key as an application-computed value stored and queried with SQLite/D1 binary semantics; do not rely on built-in SQL `lower()` for Unicode. Any alternative requiring ICU must first prove that the target D1 runtime provides the same extension and behavior.
+4. Keep the proposed `@edz-file:` wire sentinel separate from the physical key only after the normalization algorithm is agreed. No M1 data rewrite or index migration is authorized by this finding.
+
+**No implementation or data migration was made.** Existing CI results do not cover this cross-runtime Unicode normalization issue. IA-10 remains open pending a shared algorithm, golden vectors, and explicit Backend/Windows/Cloudflare acceptance.
