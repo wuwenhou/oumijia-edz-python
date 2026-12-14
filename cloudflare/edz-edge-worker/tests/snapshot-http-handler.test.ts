@@ -231,11 +231,12 @@ describe("isolated snapshot HTTP handler candidate", () => {
       registryFailure,
     );
     expect(failedRegistry.status).toBe(503);
-    expect((await body(failedRegistry)).error).toMatchObject({
+    const failedRegistryBody = await body(failedRegistry);
+    expect(failedRegistryBody.error).toMatchObject({
       code: "SNAPSHOT_DEPENDENCY_UNAVAILABLE",
       retryable: true,
     });
-    expect(JSON.stringify(await body(failedRegistry))).not.toContain("private D1");
+    expect(JSON.stringify(failedRegistryBody)).not.toContain("private D1");
 
     const badSigner = dependencies({
       signObject: vi.fn(async () => ({
