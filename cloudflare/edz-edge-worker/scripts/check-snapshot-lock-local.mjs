@@ -33,6 +33,20 @@ function executeFailsWith(sql, marker, description) {
   }
 }
 
+// The approved M1 schema intentionally does not yet contain the v3 customer
+// snapshot fields. Prove the actual local Miniflare database still fails closed;
+// change these assertions only after a separately approved migration is added.
+executeFailsWith(
+  "SELECT generation FROM catalog_snapshots LIMIT 1",
+  "no such column",
+  "keep v3 snapshot generation proposal-only on the current M1 schema",
+);
+executeFailsWith(
+  "SELECT payload_ref FROM catalog_snapshot_shards LIMIT 1",
+  "no such column",
+  "keep v3 shard payload_ref proposal-only on the current M1 schema",
+);
+
 function cleanup() {
   execute(
     "DELETE FROM internal_request_nonces WHERE nonce = 'ci-internal-nonce-0001'",
