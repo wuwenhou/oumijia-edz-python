@@ -218,6 +218,27 @@ describe("oumj1-authenticated HTTP snapshot route candidate", () => {
     expect((await json(unknown!)).error.code).toBe("INVALID_SESSION");
   });
 
+  it("rejects malformed or non-pr1 shard references before repository lookup", async () => {
+    const token = await signToken(claims);
+    const { handler, loadShardResolverContext } = makeHandler();
+
+    const wrongVersion = await handler(request(
+      "/api/v1/catalog/snapshot/shards/pr2_AAAAAAAAAAAAAAAAAAAAAA",
+      token,
+    ));
+    expect(wrongVersion?.status).toBe(400);
+    expect((await json(wrongVersion!)).error.code).toBe("PAYLOAD_REF_INVALID");
+
+    const encodedSlash = await handler(request(
+      "/api/v1/catalog/snapshot/shards/pr1_AAAAAAAAAAAAAAAAAAAAAA%2Fextra",
+      token,
+    ));
+    expect(encodedSlash?.status).toBe(400);
+    expect((await json(encodedSlash!)).error.code).toBe("PAYLOAD_REF_INVALID");
+
+    expect(loadShardResolverContext).not.toHaveBeenCalled();
+  });
+
   it("rejects malformed client versions before attempting key resolution", async () => {
     const token = await signToken(claims);
     const resolver = vi.fn(() => sessionKey);
