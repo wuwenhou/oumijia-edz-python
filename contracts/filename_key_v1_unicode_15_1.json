@@ -107,6 +107,7 @@
     "The mapping table was generated from CPython 3.13.5 / Unicode 15.1.0 per-scalar str.lower() results, retaining only mappings that produce exactly one Unicode scalar; the mapping table is frozen in this file.",
     "NFC is stable across Unicode versions for code points assigned in the applicable version; newly assigned code points are outside this candidate's defined input domain.",
     "The stored key is the wire key with exactly one @edz-file: prefix removed. Store/query the precomputed key with SQLite/D1 BINARY semantics; do not call SQL lower() on Unicode values.",
-    "This file defines candidate behavior only. It does not approve historical prefixless-value compatibility, data rewrites, schema migrations or production deployment."
+    "This file defines candidate behavior only. It does not approve historical prefixless-value compatibility, data rewrites, schema migrations or production deployment.",
+    "Historical compatibility is NOT proven: previously stored filename_key_v1 values may have been produced by runtime full lowercase or SQLite ASCII-only lower. Before enabling a reader, recompute the pinned key from every authoritative filename_original and compare with the stored value. Any mismatch requires a separately approved versioned rebuild/backfill strategy; never silently overwrite historical keys."
   ]
 }
