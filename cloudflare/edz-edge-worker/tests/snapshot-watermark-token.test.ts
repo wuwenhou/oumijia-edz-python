@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import golden from "./fixtures/snapshot_watermark_v1_golden.json";
 import {
   createSnapshotWatermarkToken,
   SnapshotWatermarkTokenError,
@@ -16,6 +17,28 @@ async function testKey(seed: string): Promise<CryptoKey> {
 }
 
 describe("opaque snapshot watermark token", () => {
+  it("matches the shared cross-language HMAC-SHA-256 known-answer vector", async () => {
+    const keyBytes = Uint8Array.from(
+      golden.test_key_hex.match(/.{2}/g)!.map((byte) => parseInt(byte, 16)),
+    );
+    const key = await crypto.subtle.importKey(
+      "raw",
+      keyBytes,
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign", "verify"],
+    );
+    const token = await createSnapshotWatermarkToken(
+      golden.snapshot_id,
+      golden.data_watermark_seq,
+      key,
+    );
+    expect(token).toBe(golden.token);
+    await expect(
+      verifySnapshotWatermarkToken(token, golden.snapshot_id, golden.data_watermark_seq, key),
+    ).resolves.toBe(true);
+  });
+
   it("is deterministic, versioned and does not expose the snapshot sequence", async () => {
     const key = await testKey("local-test-key");
     const sequence = 987654321;
