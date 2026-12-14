@@ -8,8 +8,8 @@ Last reviewed: 2026-12-14 (UTC).
 
 | Workstream | Branch / verified refs | Latest verified CI result |
 |---|---|---|
-| Cloudflare | `agent/m3-cloudflare-d1-workers-r2`; source/test HEAD `9e5405575011633061c48e4d753ebbcf3a7d8e6b`; projection doc `da0e37bc` | Run [`49192220389`](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49192220389) SUCCESS: 14/14 Vitest files, **125/125 tests**, TypeScript typecheck, migration-copy verification, local Miniflare migrations and snapshot-barrier/nonce conformance. Shared contract has 21 vectors; customer routes remain disabled. |
-| Backend | `agent/m3-license-server-telegram-sync`; source/test HEAD `4a82c9b9e6f0764ef2dff20735af84a047e78da6`; latest DTO doc `85fc694b`; projection doc `f9c49b6` | Run [`49192080916`](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49192080916) SUCCESS: **65 passed, 54 subtests passed** on CPython 3.13.18 / Unicode 15.1.0; exhaustive full-codepoint reconstruction of the frozen lowercase table matches exactly. |
+| Cloudflare | `agent/m3-cloudflare-d1-workers-r2`; source/test HEAD `9e5405575011633061c48e4d753ebbcf3a7d8e6b`; latest branch docs `f26bceee` | Run [`49192220389`](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49192220389) SUCCESS: 14/14 Vitest files, **125/125 tests**, TypeScript typecheck, migration-copy verification, local Miniflare migrations and snapshot-barrier/nonce conformance. Shared contract has 21 vectors; candidate projection rules mirrored; customer routes remain disabled. |
+| Backend | `agent/m3-license-server-telegram-sync`; branch HEAD `a46ce485a2331d8ef38875c62def608c97ab4b63`; IA-09 reference code + audit code/tests included | Run [`49195127277`](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49195127277) SUCCESS: **84 passed, 65 subtests passed** on CPython 3.13.18 / Unicode 15.1.0; exhaustive Unicode table regeneration, read-only historic-key audit tests and local IA-09 projection/C8 tests all PASS. |
 | Windows | `agent/m3-windows-catalog-client`; source/test HEAD `892d0399efbbd859d1ecdec40f159347f9ae154b`; latest contract docs `5fa73227` | Run [`49192333568`](https://github.com/wuwenhou/Tool-Oumijia-EPLAN/actions/runs/49192333568) SUCCESS: .NET Framework 4.8 x64 **125/125 PASS, 0 FAIL, 0 SKIP**. Includes 21 shared vectors, Windows scalar-safe prefix successor, P-29/P-30 supplementary-plane range tests and D-22 envelope validation. EPLAN 2022.0.3 probe remains NOT RUN. |
 
 No branch was merged to `main`.
@@ -19,7 +19,7 @@ No branch was merged to `main`.
 | Workstream | Verified / reported evidence | Current qualification |
 |---|---|---|
 | Cloudflare | GitHub Actions run [49192220389](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49192220389) completed SUCCESS on source/test HEAD `9e54055`: **14/14 Vitest files, 125/125 tests**, TypeScript typecheck, migration-copy check, local Miniflare migrations and snapshot write-barrier/nonce conformance all PASS. It consumes the 21-vector shared Unicode 15.1 contract and routes API filename-prefix normalization through the pinned map. Activation POST remains 405, download POST 405 and download GET 404. | Local CI/emulator only; no remote D1/R2 or Worker deployment. Customer routes remain deliberately disabled. |
-| Backend | GitHub Actions run [49192080916](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49192080916) SUCCESS on code/test HEAD `4a82c9b`: **65 passed, 54 subtests passed** on CPython 3.13.18 / Unicode 15.1.0. The exhaustive test regenerates the complete one-scalar lowercase offset ranges over all Unicode code points and matches the contract and SHA-256 exactly. | Public-repo no-deploy CI. Passing tests do not constitute AGENT-02 protocol acceptance or owner decisions. |
+| Backend | GitHub Actions run [49195127277](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49195127277) SUCCESS on branch HEAD `a46ce48`: **84 passed, 65 subtests passed** on CPython 3.13.18 / Unicode 15.1.0. This includes exhaustive filename-map regeneration, 8 read-only historical-key audit tests and 11 local IA-09 reference projection tests (plus the existing License Server, Sync Agent, shared-vector and integration coverage). | Public-repo no-deploy CI. The audit has only been tested on synthetic SQLite files; no historical/production database has been scanned. Passing tests do not constitute AGENT-02 acceptance or owner decisions. |
 | Windows | GitHub Actions run [49192333568](https://github.com/wuwenhou/Tool-Oumijia-EPLAN/actions/runs/49192333568) completed SUCCESS on code/test HEAD `892d039`: .NET Framework 4.8 x64 harness **TOTAL=125 PASS=125 FAIL=0 SKIP=0**. D-22 verifies mandatory API-envelope parsing; 21 shared vectors, prefixless key parity, mismatched key rejection and P-29/P-30 supplementary prefix bounds also PASS. | Standard Windows runner, not EPLAN. EPLAN 2022.0.3 probe, add-in unload/reload, MSI upgrade/rollback and catalogue E2E remain NOT RUN. |
 
 ## IA-01..IA-08 — Backend protocol correction
@@ -118,21 +118,23 @@ Code/test status:
 
 The migration comment now says app-computed Unicode 15.1 + BINARY; no SQL lowercase is used. The helper is not yet connected to a public customer route or production Tool runtime. Backend, Cloudflare and Windows must still explicitly ACCEPT the Unicode version, single-scalar expansion rule, whitespace behavior and prefixless-storage / sentinel-wire mapping. No data rewrite, new index or migration is authorized. Historical compatibility with stored M1 keys is also unproven: the gate requires recomputing all keys from authoritative filenames and byte-comparing; any mismatches require a separately approved versioned reindex/backfill proposal. No silent rewrite is allowed.
 
-## IA-09 customer projection — design candidate, not implementation
+The Backend branch also contains `edzbot/filename_key_audit.py` and a read-only CLI (`python -m edzbot.filename_key_audit --database <local-copy.sqlite>`), documented at `M3_FILENAME_KEY_HISTORICAL_AUDIT.md`. It opens a local SQLite file with URI `mode=ro`, applies `PRAGMA query_only`, scans every `catalog_artifacts` key in BINARY ID order, classifies common historical forms and emits a deterministic digest/bounded mismatch sample. Its tests prove no write and fail-closed exits. CI #49195127277 includes these tests; **no historical or production database has been scanned yet**. Any mismatches still require a separately approved reindex plan.
 
-The current D1 M1 migration does not create a `catalog_records` table. The Windows shard table is a customer projection of the operational M1 model. A detailed candidate is mirrored into both Backend and Cloudflare branches at:
-`docs/proposals/d1-r2-v0.3/M3_CUSTOMER_CATALOG_PROJECTION_CANDIDATE.md`.
+## IA-09 customer projection — reference-tested candidate, not integrated
 
-The candidate:
-- Uses `v_catalog_searchable` as the eligible artifact/version anchor, then expands PRIMARY and RELATED product relations.
-- Proposes stable `record_id = version_id + ':' + product_id`; duplicates fail snapshot build rather than silently merge.
-- Maps only customer-safe identifiers/metadata, verified SHA/size, validation, availability, selection and relation state. Telegram IDs, source references, evidence IDs, blob IDs, R2 keys, tokens and operator notes are excluded.
-- Uses the D1 C8 availability mapping; `DOWNLOAD_CAPABLE` requires `v_catalog_downloadable` and exact verified SHA/size.
-- Marks RELATED product quarantine as `is_conflict_hidden`; the primary eligibility anchor still blocks a quarantined PRIMARY relation.
-- Sorts the customer projection by BINARY `record_id` and partitions deterministic, contiguous, non-overlapping record-id ranges. Local query order `(part_key_norm, record_id)` is not the shard partition order.
-- Requires a snapshot fence at watermark W, consistent/staged projection reads, aggregate validation and BUILDING → READY publication only while the fence holds.
+The current D1 M1 migration does not create a `catalog_records` table. The Windows shard table is a customer projection of the operational M1 model. The detailed candidate is mirrored in Backend + Cloudflare at `docs/proposals/d1-r2-v0.3/M3_CUSTOMER_CATALOG_PROJECTION_CANDIDATE.md`.
 
-**Not yet executable or accepted:** exact projection joins/fallbacks for description/EAN, search-normalized part/manufacturer/description fields, `updated_at` source set, EPLAN build rendering, related-quarantine display rules, shard thresholds, export auth/page DTO, and opaque `payload_ref` resolution need cross-workstream decisions and mock tests. The candidate query is illustrative only; no `catalog_records` table, export route, migration or D1 operation was added.
+The Backend branch now contains the pure-local reference materializer `edzbot/catalog_projection.py`, its 11 synthetic tests in `tests/test_catalog_projection.py`, and `M3_IA09_PROJECTION_REFERENCE.md`. Run [49195127277](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49195127277) passed these tests as part of **84 passed + 65 subtests**. The reference helper is not connected to any database or route.
+
+Important verified design corrections:
+- `v_catalog_searchable` emits PRIMARY relations only. The exporter must first reduce it to distinct artifact/publication/version anchors, then join `artifact_product_links` to expand PRIMARY and RELATED links.
+- `v_catalog_downloadable` is also derived from the PRIMARY-only searchable view. RELATED download capability must therefore be derived by `version_id` existence, not `version_id + product_id`; a quarantined RELATED row remains hidden and `download_capable=0`.
+- C8 availability is mapped using the blob state plus only boolean source-recovery / queued-refill facts; no Telegram source reference, R2 object key, lease ID or job ID enters customer rows.
+- Proposed identity remains `record_id = version_id + ':' + product_id`; duplicate IDs, multiple PRIMARY links, quarantined PRIMARY links and duplicate version IDs fail closed.
+- The reference partitioner uses caller-supplied row cap, BINARY/UTF-8 record-id sort and contiguous non-overlapping ranges. The cap is a test input, not a production capacity limit.
+- The proposal keeps the snapshot fence at watermark W and immutable staged projection requirements.
+
+**Still not executable or accepted:** final SQL/materializer against D1, metadata/EAN fallback order, version-level validation/build fields, search-normalized part/manufacturer/description algorithms, `updated_at` source set, byte/shard capacity, export auth/page DTO, opaque `payload_ref` resolution and workstream acceptance remain open. No `catalog_records` table, export route, migration, remote D1 operation or customer enablement was added.
 
 ## IA-11 remaining download / snapshot transport decisions
 
