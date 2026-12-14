@@ -16,19 +16,38 @@ describe("Worker foundation routes", () => {
     const response = await worker.fetch(request("/healthz"), {
       APP_ENV: "test",
     } as TestEnv as never);
-    const body = await response.json() as { data: { status: string; service: string } };
+    const body = await response.json() as {
+      api_version: number;
+      request_id: string;
+      data: { status: string; service: string };
+      error: null;
+    };
 
     expect(response.status).toBe(200);
+    expect(body.api_version).toBe(1);
+    expect(body.request_id).toBeTypeOf("string");
+    expect(body.request_id.length).toBeGreaterThan(0);
+    expect(body.error).toBeNull();
     expect(body.data.status).toBe("ok");
     expect(body.data.service).toBe("oumijia-edz-edge-api");
   });
 
   it("fails readiness closed when D1 is not bound", async () => {
     const response = await worker.fetch(request("/readyz"), {} as TestEnv as never);
-    const body = await response.json() as { error: { code: string; message: string } };
+    const body = await response.json() as {
+      api_version: number;
+      request_id: string;
+      data: null;
+      error: { code: string; message: string; retryable: boolean };
+    };
 
     expect(response.status).toBe(503);
+    expect(body.api_version).toBe(1);
+    expect(body.request_id).toBeTypeOf("string");
+    expect(body.request_id.length).toBeGreaterThan(0);
+    expect(body.data).toBeNull();
     expect(body.error.code).toBe("DEPENDENCY_UNAVAILABLE");
+    expect(body.error.retryable).toBe(true);
     expect(body.error.message).not.toContain("SQL");
   });
 
@@ -43,7 +62,15 @@ describe("Worker foundation routes", () => {
     expect(body.error.code).toBe("SESSION_AUTH_NOT_CONFIGURED");
   });
 
-  it("keeps customer download authorization and retrieval routes disabled", async () => {
+  it("keeps customer activation and download routes disabled", async () => {
+    const activation = await worker.fetch(
+      request("/api/v1/session/activate", "POST", { "Content-Type": "application/json" }),
+      {} as TestEnv as never,
+    );
+    const activationBody = await activation.json() as { error: { code: string } };
+    expect(activation.status).toBe(405);
+    expect(activationBody.error.code).toBe("METHOD_NOT_ALLOWED");
+
     const post = await worker.fetch(
       request("/api/v1/downloads", "POST", {
         Authorization: "Bearer synthetic-test-token",
