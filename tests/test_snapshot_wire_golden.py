@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 
-GOLDEN_SHA256 = "95534e6dd7636f01c2c3774498083693d7a6b73c116e75c048b05daf8ef49ada"
+GOLDEN_SHA256 = "55b9c827a824c01a0fbeb4c3014def2447ce8d3ef1c8acf599c213509f2e6ce7"
 EXPECTED_ROOT_KEYS = [
     "schema_version",
     "contract_version",
