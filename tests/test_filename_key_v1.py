@@ -19,6 +19,10 @@ CONTRACT_FILE = ROOT / "contracts" / "filename_key_v1_unicode_15_1.json"
 
 
 class FilenameKeyV1Vectors(unittest.TestCase):
+    def test_nfc_runtime_uses_the_contract_unicode_version(self):
+        self.assertEqual(CONTRACT["unicode_version"], "15.1.0")
+        self.assertEqual(unicodedata.unidata_version, CONTRACT["unicode_version"])
+
     def test_contract_version_and_frozen_mapping_checksum(self):
         self.assertEqual(CONTRACT["unicode_version"], "15.1.0")
         actual = hashlib.sha256(CONTRACT["lowercase_ranges"].encode("ascii")).hexdigest()
