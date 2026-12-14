@@ -95,6 +95,7 @@ function makeHandler(options: {
       required_headers: { "x-object-sha": shard.sha256 },
     }),
     allowedStorageHosts: ["storage.example"],
+    now: () => new Date(nowSeconds * 1000),
     requestId: () => "request-authenticated-0001",
   });
   return { handler, authenticateKeyCalls };
