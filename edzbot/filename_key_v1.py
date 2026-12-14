@@ -52,7 +52,7 @@ def _lower_scalar_table(value: str) -> str:
 def _basename(value: str) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError("Filename input must not be empty.")
-    basename = value[max(value.rfind("/"), value.rfind("\\\\")) + 1 :]
+    basename = value[max(value.rfind("/"), value.rfind("\\")) + 1 :]
     if not basename:
         raise ValueError("Filename input must end with a basename.")
     return basename
@@ -75,7 +75,7 @@ def wire_to_stored_key_v1(value: str) -> str:
     stored = value[len(PREFIX) :]
     if not stored or stored != _lower_scalar_table(unicodedata.normalize("NFC", stored)):
         raise ValueError("Wire filename_key_v1 is not canonical.")
-    if "/" in stored or "\\\\" in stored:
+    if "/" in stored or "\\" in stored:
         raise ValueError("Wire filename_key_v1 must contain a basename, not a path.")
     return stored
 
@@ -84,6 +84,6 @@ def search_prefix_to_stored_key_v1(value: str) -> str:
     if not isinstance(value, str):
         raise ValueError("Filename prefix must be a string.")
     without_prefix = value[len(PREFIX) :] if value.startswith(PREFIX) else value
-    if not without_prefix or "/" in without_prefix or "\\\\" in without_prefix:
+    if not without_prefix or "/" in without_prefix or "\\" in without_prefix:
         raise ValueError("Filename prefix must contain a basename prefix, not a path.")
     return _lower_scalar_table(unicodedata.normalize("NFC", without_prefix))
