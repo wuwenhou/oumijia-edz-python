@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import contract from "../../../contracts/filename_key_v1_unicode_15_1.json";
-import { lexicographicPrefixSuccessor } from "../src/catalog/normalization";
+import { lexicographicPrefixSuccessor, normalizeFilenamePrefix } from "../src/catalog/normalization";
 import {
   FILENAME_KEY_V1_PREFIX,
   filenameKeyV1D1IndexToWire,
@@ -39,6 +39,12 @@ describe("filename_key_v1 Unicode 15.1 candidate", () => {
     expect(() => filenameKeyV1WireToD1Index("part.edz")).toThrow(/start with @edz-file:/);
     expect(() => filenameKeyV1WireToD1Index("@edz-file:Dir/Part.edz")).toThrow(/not canonical/);
     expect(() => filenameKeyV1SearchPrefixToD1Index("dir/part")).toThrow(/not a path/);
+  });
+
+  it("routes API filename-prefix normalization through the pinned Unicode table", () => {
+    expect(normalizeFilenamePrefix("@edz-file:ĐỘNG")).toBe("động");
+    expect(normalizeFilenamePrefix("Ma\\u0301y")).toBe("máy");
+    expect(normalizeFilenamePrefix(" İstanbul")).toBe(" istanbul");
   });
 
   it("keeps the sentinel prefix boundary separate from the underlying D1 index range", () => {
