@@ -197,6 +197,20 @@ describe("Windows-proposed snapshot wire manifest candidate", () => {
     await expect(verifySnapshotWireManifest(bytes, await digest(bytes))).rejects.toThrow(/fixed canonical property order/);
   });
 
+  it("rejects data watermarks outside the w1 HMAC token format", async () => {
+    const wrongVersion = rawFrom((value) => {
+      value.data_watermark = "w2_" + "A".repeat(43);
+    });
+    await expect(verifySnapshotWireManifest(wrongVersion, await digest(wrongVersion)))
+      .rejects.toThrow(/w1_/);
+
+    const wrongLength = rawFrom((value) => {
+      value.data_watermark = "w1_short";
+    });
+    await expect(verifySnapshotWireManifest(wrongLength, await digest(wrongLength)))
+      .rejects.toThrow(/w1_/);
+  });
+
   it("rejects an invalid timestamp", async () => {
     const bytes = rawFrom((value) => { value.generated_at_utc = "2026-13-40T25:61:61Z"; });
     await expect(verifySnapshotWireManifest(bytes, await digest(bytes))).rejects.toThrow(/timestamp/);
