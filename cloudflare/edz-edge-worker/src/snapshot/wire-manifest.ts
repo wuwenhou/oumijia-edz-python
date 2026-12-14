@@ -38,7 +38,7 @@ const SHA256 = /^[0-9a-f]{64}$/;
 const SNAPSHOT_ID = /^[A-Za-z0-9_-]{8,80}$/;
 const CONTRACT_VERSION = /^[A-Za-z0-9._-]{1,48}$/;
 const WATERMARK = /^[A-Za-z0-9._~-]{16,2048}$/;
-const PAYLOAD_REF = /^[A-Za-z0-9._~:/-]{1,512}$/;
+const PAYLOAD_REF = /^pr1_[A-Za-z0-9_-]{22}$/;
 const encoder = new TextEncoder();
 const MAX_JSON_NESTING_DEPTH = 32;
 const SNAPSHOT_SCHEMA_VERSION = 3;
@@ -295,7 +295,7 @@ export function validateSnapshotWireManifest(value: unknown): SnapshotWireManife
       shard.payload_ref.includes("://") ||
       /[?#]/.test(shard.payload_ref)
     ) {
-      fail("payload_ref must be an opaque API reference, not a numeric sequence, URL, query or fragment.");
+      fail("payload_ref must use the versioned pr1_ 128-bit opaque reference format.");
     }
 
     totalRows += shard.row_count;
