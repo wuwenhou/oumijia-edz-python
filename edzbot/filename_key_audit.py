@@ -40,13 +40,22 @@ def _legacy_reason(filename: str, stored: str, expected: str) -> str:
     if stored == wire_key_v1(filename):
         return "STORED_WITH_WIRE_SENTINEL"
 
-    basename = filename[max(filename.rfind("/"), filename.rfind("\\\\")) + 1 :]
+    basename = filename[max(filename.rfind("/"), filename.rfind(chr(92))) + 1 :]
     nfc = unicodedata.normalize("NFC", basename)
     if stored == nfc.lower() and stored != expected:
         return "PYTHON_FULL_LOWER_LEGACY"
     if stored == nfc.translate(ASCII_LOWER) and stored != expected:
         return "SQLITE_ASCII_LOWER_LEGACY"
     return "KEY_MISMATCH"
+
+
+def _digest_value(value: Any) -> Any:
+    """Convert SQLite scalar values to a stable JSON-safe representation."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return {"sqlite_blob_hex": bytes(value).hex()}
+    return {"unsupported_python_type": type(value).__name__}
 
 
 def audit_database(database: str | Path, *, max_samples: int = 25) -> dict[str, Any]:
@@ -126,9 +135,9 @@ def audit_database(database: str | Path, *, max_samples: int = 25) -> dict[str, 
                     )
 
             digest_record = {
-                "catalog_artifact_id": artifact_id,
-                "filename_original": filename,
-                "stored_filename_key_v1": stored,
+                "catalog_artifact_id": _digest_value(artifact_id),
+                "filename_original": _digest_value(filename),
+                "stored_filename_key_v1": _digest_value(stored),
                 "expected_filename_key_v1": expected,
                 "reason": reason,
             }
