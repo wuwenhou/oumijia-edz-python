@@ -228,13 +228,16 @@ export async function resolveSnapshotShard(
   }
   if (!registry || !Array.isArray(registry.payloadRefMatches) ||
       !Array.isArray(registry.parentShards) || registry.payloadRefMatches.length > 2 ||
-      registry.parentShards.length > 2048) {
-    throw new SnapshotResolverError("SNAPSHOT_RESOLVER_INDEX_INVALID", 503, "Snapshot resolver index is incomplete or unbounded.", true);
+      registry.parentShards.length > 2048 ||
+      registry.payloadRefMatches.some((row) =>
+        !row || typeof row !== "object" || row.payload_ref !== payloadRef
+      )) {
+    throw new SnapshotResolverError("SNAPSHOT_RESOLVER_INDEX_INVALID", 503, "Snapshot resolver index is incomplete, inconsistent or unbounded.", true);
   }
 
   // The repository must perform an indexed global lookup (WHERE payload_ref = ? LIMIT 2).
   // It must not fetch every shard row in the catalogue into Worker memory.
-  const matchingShards = registry.payloadRefMatches.filter((row) => row.payload_ref === payloadRef);
+  const matchingShards = registry.payloadRefMatches;
   if (matchingShards.length === 0) {
     throw new SnapshotResolverError("SHARD_NOT_FOUND", 404, "Snapshot shard reference was not found.");
   }
