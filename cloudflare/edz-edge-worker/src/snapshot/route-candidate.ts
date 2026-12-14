@@ -4,6 +4,7 @@ import {
   SnapshotResolverError,
   type SnapshotObjectSigner,
   type SnapshotResolverAuthContext,
+  type SnapshotShardResolverReadContext,
 } from "./resolver";
 import type {
   SnapshotRegistryReadRow,
@@ -15,10 +16,12 @@ export interface SnapshotRegistrySourceCandidate {
     snapshot: SnapshotRegistryReadRow | null;
     shards: readonly SnapshotShardReadRow[];
   }>;
-  loadShardResolverIndex(): Promise<{
-    snapshots: readonly SnapshotRegistryReadRow[];
-    shards: readonly SnapshotShardReadRow[];
-  }>;
+  /**
+   * Must use an indexed global lookup on payload_ref with SQL LIMIT 2, then
+   * load only the single parent snapshot and its bounded shard set. Never
+   * materialize the complete catalogue shard index in Worker memory.
+   */
+  loadShardResolverContext(payloadRef: string): Promise<SnapshotShardResolverReadContext>;
 }
 
 export interface SnapshotRouteCandidateDependencies {
@@ -157,11 +160,10 @@ export function createSnapshotRouteCandidate(
         return apiError(requestId, 400, "PAYLOAD_REF_INVALID", "Opaque payload_ref path segment is invalid.");
       }
 
-      const source = await dependencies.registry.loadShardResolverIndex();
+      const source = await dependencies.registry.loadShardResolverContext(payloadRef);
       const data = await resolveSnapshotShard(
         authContext,
-        source.snapshots,
-        source.shards,
+        source,
         payloadRef,
         dependencies.signer,
         { allowedStorageHosts: dependencies.allowedStorageHosts, now: dependencies.now?.() },
