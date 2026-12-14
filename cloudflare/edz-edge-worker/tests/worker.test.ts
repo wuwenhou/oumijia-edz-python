@@ -62,6 +62,24 @@ describe("Worker foundation routes", () => {
     expect(body.error.code).toBe("SESSION_AUTH_NOT_CONFIGURED");
   });
 
+  it("keeps snapshot candidate paths fail-closed in the production entrypoint", async () => {
+    const latest = await worker.fetch(
+      request("/api/v1/catalog/snapshot/latest"),
+      {} as TestEnv as never,
+    );
+    const latestBody = await latest.json() as { error: { code: string } };
+    expect(latest.status).toBe(503);
+    expect(latestBody.error.code).toBe("SESSION_AUTH_NOT_CONFIGURED");
+
+    const shard = await worker.fetch(
+      request("/api/v1/catalog/snapshot/shards/pr1_AAAAAAAAAAAAAAAAAAAAAA"),
+      {} as TestEnv as never,
+    );
+    const shardBody = await shard.json() as { error: { code: string } };
+    expect(shard.status).toBe(503);
+    expect(shardBody.error.code).toBe("SESSION_AUTH_NOT_CONFIGURED");
+  });
+
   it("keeps customer activation and download routes disabled", async () => {
     const activation = await worker.fetch(
       request("/api/v1/session/activate", "POST", { "Content-Type": "application/json" }),
