@@ -11,9 +11,9 @@ The Windows `catalog_records` table is therefore an export representation, not a
 
 ## 2. Eligibility and relationship expansion
 
-Use `v_catalog_searchable` as the authoritative **artifact/version eligibility anchor**. It already requires an ACTIVE artifact, RECORDED publication, ACTIVE version, verified publication proof, visible validation, and no blocking quarantine on the artifact/publication/version/evidence/metadata or the PRIMARY product.
+Use `v_catalog_searchable` as the authoritative **artifact/version eligibility anchor**. The M1 view returns one row for the PRIMARY product only. It already requires an ACTIVE artifact, RECORDED publication, ACTIVE version, verified publication proof, visible validation, and no blocking quarantine on the artifact/publication/version/evidence/metadata or the PRIMARY product.
 
-Then expand each eligible artifact/version into its `artifact_product_links` rows:
+First reduce the view to the artifact/publication/version identity (do not carry the PRIMARY product as the sole relation), then expand each eligible artifact/version into all of its `artifact_product_links` rows:
 - Emit one customer record for each PRIMARY or RELATED product relation.
 - A PRIMARY product quarantine already removes the eligibility anchor.
 - A RELATED product with unresolved product quarantine remains representable only as a row marked `is_conflict_hidden=1`; the customer catalogue must not display it as a normal searchable association. This follows the D1 design rule that RELATED-product quarantine hides that relation, not the artifact's other valid relations.
@@ -44,7 +44,7 @@ Both components are opaque UUIDs. The version identifies the exact artifact vers
 | `validation_result` | Candidate constant `PASS` because only a visible level supported by PASS evidence can enter `v_catalog_searchable`; cross-review this derivation. |
 | `eplan_version_build` | Latest PASS EPLAN_IMPORT row joined to an ACTIVE `eplan_supported_targets` row; exact string rendering still needs agreement. NULL for other validation levels. |
 | `availability` | Apply the exact C8 mapping below; do not infer availability from existence of a blob row alone. |
-| `download_capable` | True only when the matching row exists in `v_catalog_downloadable` (AVAILABLE plus exact verified SHA/size). |
+| `download_capable` | For a non-hidden relation, true when `EXISTS (SELECT 1 FROM v_catalog_downloadable d WHERE d.version_id = row.version_id)`. Match by version only, **not** by `product_id`: `v_catalog_downloadable` is based on `v_catalog_searchable`, which emits PRIMARY rows only. Hidden RELATED rows are never downloadable. |
 | `is_current_selected` | True only when `v_product_current_selection.selected_version_id = version_id` for this product row. |
 | `selection_state` | Product-level state from `v_product_current_selection`; keep separate from the per-row `is_current_selected` flag. |
 | `relation_type` | `artifact_product_links.relation_type` (PRIMARY or RELATED). |
@@ -52,15 +52,19 @@ Both components are opaque UUIDs. The version identifies the exact artifact vers
 | `is_withdrawn`, `withdrawn_reason` | Candidate values false/NULL because the eligibility anchor requires ACTIVE artifact and ACTIVE version. Withdrawn rows are not exported. |
 | `updated_at` | Deterministic maximum of the relevant public-row update timestamps; exact timestamp source set must be frozen before export implementation. |
 
-### Availability mapping (D1 design §10)
+### Availability mapping (D1 design §10 / C8)
 
-1. `AVAILABLE`: only when `v_catalog_downloadable` contains the exact version/product.
+Derive blob state from the version's referenced `blob_objects` row. `v_catalog_downloadable` is the proof gate for externally saying AVAILABLE: it requires the version to be searchable, an exact `blob_id + sha256 + size_bytes` match, object state `AVAILABLE`, and verified SHA/size equality.
+
+1. `AVAILABLE`: only when `EXISTS (SELECT 1 FROM v_catalog_downloadable d WHERE d.version_id = row.version_id)`. Do not require a RELATED row's `product_id` to appear in that view; the view emits PRIMARY product rows only.
 2. `UPLOAD_PENDING`, `UPLOADING`, `VERIFYING`: `PENDING_CACHE`.
-3. `ABSENT`: `PENDING_CACHE` only when a source location is confirmed `AVAILABLE`; otherwise `UNAVAILABLE`.
-4. `DELETE_PENDING`: `PENDING_CACHE` only when a recoverable source is confirmed and a refill job is queued; otherwise `UNAVAILABLE`.
+3. `ABSENT`: `PENDING_CACHE` if at least one `source_locations` row for that version has `availability_state='AVAILABLE'`; otherwise `UNAVAILABLE`.
+4. `DELETE_PENDING`: `PENDING_CACHE` only if a recoverable `source_locations` row is confirmed AVAILABLE **and** a refill `r2_fill_jobs` row is QUEUED; otherwise `UNAVAILABLE`.
 5. `VERIFY_FAILED` and all other unmatched states: `UNAVAILABLE`.
 
-Source-location fields are used only as an internal boolean. No source chat/message/file reference is projected.
+Apply `download_capable = 0` to every `is_conflict_hidden=1` relation even when the underlying version is downloadable. The customer cannot download through a quarantined RELATED association.
+
+Source-location and R2 job fields are internal booleans only. Do not project `source_chat_ref`, `source_message_ref`, `source_file_ref`, `object_key`, `blob_id`, fill-job IDs, lease IDs, or signed URLs.
 
 **Historical-key compatibility gate — unresolved:** The shared algorithm does not prove that existing M1/D1 values were generated with this exact rule. Historical rows may have been populated by Python full `str.lower()` or SQLite ASCII-only `lower()`, both of which can differ (for example U+0130 and contextual sigma). Before enabling any reader or export, recompute the candidate key from every authoritative `filename_original` and compare byte-for-byte with the stored `filename_key_v1`. If any mismatch exists, keep customer routes disabled and submit a separately approved versioned reindex/backfill plan. Never silently overwrite existing keys; the no-rewrite compatibility proposal remains unproven.
 
@@ -101,7 +105,7 @@ candidate_rows AS (
 SELECT * FROM candidate_rows;
 ```
 
-This illustrates only the anchor + relation expansion. It is **not** the final projection query: joins for metadata, manufacturer/group, validation, selection, blob/source availability, deterministic basename extraction and search-normalized fields must be added with the rules above. Before writing any shard, the builder must verify unique `record_id`, valid lowercase SHA, positive safe-integer size, approved filename key, and absence of private columns.
+This illustrates only the anchor + relation expansion. The real query must derive `download_capable` and `availability` by `version_id` as specified in §3/C8, not by joining `v_catalog_downloadable.product_id` to a RELATED row. It is **not** the final projection query: joins for metadata, manufacturer/group, validation, selection, blob/source availability, deterministic basename extraction and search-normalized fields must be added with the rules above. Before writing any shard, the builder must verify unique `record_id`, valid lowercase SHA, positive safe-integer size, approved filename key, and absence of private columns.
 
 ## 5. Deterministic shard construction
 
