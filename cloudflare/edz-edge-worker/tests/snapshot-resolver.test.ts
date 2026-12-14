@@ -257,6 +257,14 @@ describe("candidate snapshot resolver", () => {
       signer,
     )).rejects.toMatchObject({ code: "SNAPSHOT_RESOLVER_INDEX_INVALID", status: 503 });
 
+    const wrongGlobalLookupRow = { ...shard, payload_ref: "pr1_BBBBBBBBBBBBBBBBBBBBBB" };
+    await expect(resolveSnapshotShard(
+      authenticated,
+      resolverContext(readySnapshot, [shard], [wrongGlobalLookupRow]),
+      payloadRef,
+      signer,
+    )).rejects.toMatchObject({ code: "SNAPSHOT_RESOLVER_INDEX_INVALID", status: 503 });
+
     const differentParentRow = { ...shard, object_key: "private/other-object.zip" };
     await expect(resolveSnapshotShard(
       authenticated,
