@@ -39,4 +39,5 @@ jobs:
             tests/test_filename_key_v1.py \
             tests/test_filename_key_audit.py \
             tests/test_catalog_projection.py \
+            tests/test_catalog_snapshot_builder.py \
             tests/test_m3_integration.py
