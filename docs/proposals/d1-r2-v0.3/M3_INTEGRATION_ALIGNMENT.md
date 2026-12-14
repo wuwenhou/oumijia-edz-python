@@ -154,6 +154,19 @@ Still not agreed across workstreams:
 - Snapshot export auth, bounded page DTO, opaque watermark and `payload_ref` resolution endpoint.
 - Exact Worker-scoped one-object cache-fill upload authorization DTO.
 
+## IA-11 snapshot registry ↔ wire-manifest reconciliation — new blocker
+
+A direct comparison of `migrations/d1/0001_catalog_m1.sql`, `snapshot/registry.ts`, `snapshot/manifest.ts`, `snapshot/wire-manifest.ts` and the Windows transport exposed a separate registry mapping gap. The detailed candidate is in `M3_SNAPSHOT_REGISTRY_WIRE_RECONCILIATION.md` (Cloudflare branch).
+
+- `catalog_snapshots` has no `generation` field; v3 wire manifest requires a positive generation. It must not be hardcoded to `1` for successive READY snapshots.
+- `catalog_snapshot_shards` has only internal `object_key`, `shard_number`, SHA/size/row_count. It has no opaque `payload_ref`; do not expose `object_key`.
+- `data_watermark_seq` is an internal D1 integer; the public wire manifest requires an opaque token. Never serialize the raw sequence.
+- Existing internal `manifest_sha256` is produced by `createSnapshotManifest()` over the internal canonical draft object. The Windows wire digest is calculated over exact serialized schema-v3 wire bytes. These are different hashes and must not be conflated.
+- Internal compression allows `zstd | zip | none`; first-integration wire parser accepts only `zip-deflate`. The mapping must reject unsupported formats.
+- `contract_version` can be a frozen constant only after approval; `generated_at_utc` needs exact canonical UTC-second conversion rules.
+
+Recommended design is recorded but not implemented: persist a monotonic generation and an opaque unique payload_ref under a separately approved migration; derive an authenticated opaque watermark token without exposing `data_watermark_seq`; serialize the canonical wire manifest and compute its external SHA over exact bytes. Resolver must authenticate session/client version, require a READY snapshot, bind the payload_ref to that exact snapshot/shard and issue only a short-lived object URL. No D1 migration, route, remote R2 or deployment was performed. This is now a hard prerequisite for implementing the customer snapshot route.
+
 ## IA-12 — Client version
 
 The supported-client policy remains DRAFT/default-deny with an empty active list. Tool 0.7.3 is a product version, not an assigned catalog client version. The current Tool is not yet a supported catalogue client.
