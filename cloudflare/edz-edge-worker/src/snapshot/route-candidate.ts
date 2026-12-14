@@ -6,6 +6,7 @@ import {
   type SnapshotResolverAuthContext,
   type SnapshotShardResolverReadContext,
 } from "./resolver";
+import { assertSnapshotPayloadRef } from "./payload-ref";
 import type {
   SnapshotRegistryReadRow,
   SnapshotShardReadRow,
@@ -158,6 +159,11 @@ export function createSnapshotRouteCandidate(
       }
       if (!payloadRef || payloadRef.includes("/")) {
         return apiError(requestId, 400, "PAYLOAD_REF_INVALID", "Opaque payload_ref path segment is invalid.");
+      }
+      try {
+        assertSnapshotPayloadRef(payloadRef);
+      } catch {
+        return apiError(requestId, 400, "PAYLOAD_REF_INVALID", "Opaque payload_ref does not match the versioned pr1_ contract.");
       }
 
       const source = await dependencies.registry.loadShardResolverContext(payloadRef);
