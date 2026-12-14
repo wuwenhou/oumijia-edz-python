@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import goldenManifest from "./fixtures/snapshot_wire_v3_golden.json";
 import {
   expectedSnapshotZipEntryName,
   serializeSnapshotWireManifest,
@@ -49,6 +50,17 @@ function rawFrom(change: (value: Record<string, unknown>) => void): Uint8Array {
 }
 
 describe("Windows-proposed snapshot wire manifest candidate", () => {
+  it("matches the shared cross-language schema-v3 golden byte vector", async () => {
+    const bytes = serializeSnapshotWireManifest(goldenManifest as SnapshotWireManifest);
+    expect(new TextDecoder().decode(bytes)).toBe(JSON.stringify(goldenManifest));
+    expect(await digest(bytes)).toBe("95534e6dd7636f01c2c3774498083693d7a6b73c116e75c048b05daf8ef49ada");
+    const verified = await verifySnapshotWireManifest(
+      bytes,
+      "95534e6dd7636f01c2c3774498083693d7a6b73c116e75c048b05daf8ef49ada",
+    );
+    expect(verified.manifest).toEqual(goldenManifest);
+  });
+
   it("serializes the fixed property template without an embedded self-hash", async () => {
     const bytes = serializeSnapshotWireManifest(base);
     const text = new TextDecoder().decode(bytes);
