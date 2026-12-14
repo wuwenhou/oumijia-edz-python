@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import tempfile
 import unittest
@@ -226,6 +227,7 @@ class CatalogSnapshotBuilderTests(unittest.TestCase):
             self.assertEqual(hashlib.sha256(payload).hexdigest(), shard["sha256"])
             self.assertEqual(len(payload), shard["size_bytes"])
             self.assertEqual(shard["codec"], "zip-deflate")
+            self.assertRegex(shard["payload_ref"], r"^pr1_[A-Za-z0-9_-]{22}$")
             self.assertNotIn("://", shard["payload_ref"])
             with zipfile.ZipFile(zip_path) as archive:
                 self.assertEqual(
@@ -269,6 +271,10 @@ class CatalogSnapshotBuilderTests(unittest.TestCase):
             data_watermark="local-projection-watermark-v1",
             max_rows=1,
             generated_at=generated_at,
+            payload_refs=[
+                "pr1_AAAAAAAAAAAAAAAAAAAAAA",
+                "pr1_BBBBBBBBBBBBBBBBBBBBBB",
+            ],
         )
 
         build_local_snapshot(self.database, first, **options)
@@ -282,6 +288,45 @@ class CatalogSnapshotBuilderTests(unittest.TestCase):
         for shard in manifest["shards"]:
             name = "shard-" + str(shard["number"]).zfill(5) + ".zip"
             self.assertEqual((first / name).read_bytes(), (second / name).read_bytes())
+
+    def test_default_payload_refs_are_random_unique_and_versioned(self):
+        output = self.root / "random-payload-refs"
+        report = build_local_snapshot(
+            self.database,
+            output,
+            snapshot_id="snapshot-random-refs-0001",
+            generation=1,
+            min_client_version="1.0.0.0",
+            data_watermark="local-projection-watermark-v1",
+            max_rows=1,
+        )
+        manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+        refs = [shard["payload_ref"] for shard in manifest["shards"]]
+        self.assertEqual(report["shard_count"], 2)
+        self.assertEqual(len(refs), len(set(refs)))
+        self.assertTrue(all(re.fullmatch(r"pr1_[A-Za-z0-9_-]{22}", value) for value in refs))
+
+    def test_invalid_duplicate_or_wrong_count_payload_refs_block_build(self):
+        invalid_cases = [
+            ["not-a-pr1-reference", "pr1_BBBBBBBBBBBBBBBBBBBBBB"],
+            ["pr1_AAAAAAAAAAAAAAAAAAAAAA", "pr1_AAAAAAAAAAAAAAAAAAAAAA"],
+            ["pr1_AAAAAAAAAAAAAAAAAAAAAA"],
+        ]
+        for index, payload_refs in enumerate(invalid_cases):
+            with self.subTest(payload_refs=payload_refs):
+                output = self.root / ("invalid-payload-refs-" + str(index))
+                with self.assertRaises(SnapshotBuildError):
+                    build_local_snapshot(
+                        self.database,
+                        output,
+                        snapshot_id="snapshot-invalid-refs-" + str(index),
+                        generation=1,
+                        min_client_version="1.0.0.0",
+                        data_watermark="local-projection-watermark-v1",
+                        max_rows=1,
+                        payload_refs=payload_refs,
+                    )
+                self.assertFalse(output.exists())
 
     def test_mismatched_historical_key_blocks_build_without_output(self):
         connection = sqlite3.connect(self.database)
