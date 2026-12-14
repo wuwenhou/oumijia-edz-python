@@ -239,6 +239,9 @@ export async function resolveSnapshotShard(
   if (typeof signer !== "function") {
     throw new SnapshotResolverError("STORAGE_SIGNER_UNAVAILABLE", 503, "Snapshot storage signer is unavailable.", true);
   }
+  if (!Array.isArray(options.allowedStorageHosts) || options.allowedStorageHosts.length === 0) {
+    throw new SnapshotResolverError("STORAGE_ALLOWLIST_MISSING", 503, "An exact storage hostname allow-list is required.", true);
+  }
 
   const signed = await signer(shard.object_key, expiresInSeconds);
   const expiresAt = new Date(signed.url_expires_at);
