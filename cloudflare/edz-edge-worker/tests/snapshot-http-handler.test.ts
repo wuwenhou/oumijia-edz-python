@@ -221,10 +221,10 @@ describe("candidate snapshot HTTP handler", () => {
     expect(dependencies.signer).not.toHaveBeenCalled();
   });
 
-  it("does not resolve malformed, encoded-path or unknown references", async () => {
+  it("rejects malformed and encoded-path references before repository lookup", async () => {
     const repository = makeRepository();
     const dependencies = makeDependencies(repository);
-    for (const ref of ["bad-ref", "pr1_AAAAAAAAAAAAAAAAAAAAAA%2Fextra", "pr1_BBBBBBBBBBBBBBBBBBBBBB"]) {
+    for (const ref of ["bad-ref", "pr1_AAAAAAAAAAAAAAAAAAAAAA%2Fextra"]) {
       const response = await handleSnapshotHttpRequest(
         makeRequest("/api/v1/catalog/snapshot/shards/" + ref, {
           token: "synthetic-session",
@@ -235,6 +235,22 @@ describe("candidate snapshot HTTP handler", () => {
       expect(response.status).toBe(404);
     }
     expect(repository.findShardsByPayloadRef).not.toHaveBeenCalled();
+  });
+
+  it("queries the bounded index for a well-formed but unknown payload_ref", async () => {
+    const repository = makeRepository();
+    const dependencies = makeDependencies(repository);
+    const unknownRef = "pr1_BBBBBBBBBBBBBBBBBBBBBB";
+    const response = await handleSnapshotHttpRequest(
+      makeRequest("/api/v1/catalog/snapshot/shards/" + unknownRef, {
+        token: "synthetic-session",
+        clientVersion: "1.0.0.0",
+      }),
+      dependencies,
+    );
+    expect(response.status).toBe(404);
+    expect(repository.findShardsByPayloadRef).toHaveBeenCalledWith(unknownRef, 2);
+    expect(repository.findSnapshotById).not.toHaveBeenCalled();
   });
 
   it("does not serve a below-minimum client version", async () => {
