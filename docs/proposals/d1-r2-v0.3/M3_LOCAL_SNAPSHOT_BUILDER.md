@@ -35,7 +35,7 @@ python -m edzbot.catalog_snapshot_builder \\
 - shard-NNNNN.zip: one ZIP-Deflate archive per shard, containing exactly shard-NNNNN.sqlite.
 - build-report.json: row/shard/byte totals, manifest SHA-256, historical-key audit digest and explicit empty arrays for remote operations, database mutations and production actions.
 
-The ZIP payload SHA-256 and byte length are calculated after final archive bytes are written. The manifest contains an opaque payload_ref, not an R2 key or URL. It does not contain an embedded self-hash; the report carries the SHA-256 over exact manifest.json bytes for local verification.
+The ZIP payload SHA-256 and byte length are calculated after final archive bytes are written. The manifest contains an opaque payload_ref, not an R2 key or URL. The builder now emits random `pr1_` references made from 128 cryptographically random bits (base64url, 22 characters after the prefix), matching the Cloudflare helper and strict wire adapter. The Python API accepts an optional caller-supplied `payload_refs` list for deterministic test/rebuild scenarios; normal builds generate fresh references and validate count, format and uniqueness. It does not contain an embedded self-hash; the report carries the SHA-256 over exact manifest.json bytes for local verification.
 
 ## Projection and fail-closed rules
 
@@ -68,4 +68,4 @@ tests/test_catalog_snapshot_builder.py uses only a synthetic SQLite fixture. It 
 - refusal to build when historical filename keys mismatch;
 - refusal to build duplicate record identities or overwrite an existing output directory.
 
-Backend Actions run [49213712612](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49213712612) passed **91 tests + 65 subtests** on CPython 3.13.18 / Unicode 15.1.0. The added deterministic rebuild test confirms that identical source bytes and explicit build parameters produce byte-identical manifest and ZIP shard payloads. No historical or production SQLite database has been scanned; no real snapshot has been produced.
+Backend Actions run [49216384782](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49216384782) passed **93 tests + 68 subtests** on CPython 3.13.18 / Unicode 15.1.0. Tests additionally confirm random `pr1_` references are correctly shaped/unique, supplied references must have the exact format/count and be unique, and explicitly supplied references preserve byte-identical manifest + ZIP shard rebuilds. No historical or production SQLite database has been scanned; no real snapshot has been produced.
