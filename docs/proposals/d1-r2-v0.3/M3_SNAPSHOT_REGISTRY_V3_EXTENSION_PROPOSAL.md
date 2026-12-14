@@ -73,6 +73,8 @@ Do not add or expose a raw `data_watermark_seq` field in the public contract. Ca
 
 Implementation candidate now exists in `snapshot/watermark-token.ts`: `createSnapshotWatermarkToken()` and `verifySnapshotWatermarkToken()` use Web Crypto HMAC-SHA-256 with domain separation, version prefix `w1_`, and URL-safe base64 output. `tests/snapshot-watermark-token.test.ts` verifies determinism, no clear sequence/snapshot ID in the output, cross-snapshot/sequence/key rejection, malformed token rejection and invalid sequence handling. Cloudflare run [49215575607](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49215575607) passed **17/17 Vitest files, 142/142 tests**, plus typecheck, local Miniflare migrations and snapshot write-barrier/nonce conformance. The payload_ref generator/validator adds 3 tests; adapter strict-format coverage is included.
 
+A shared cross-language known-answer fixture also exists in each repo at `snapshot_watermark_v1_golden.json`: snapshot `snapshot_golden_01`, sequence `123`, public test key, token `w1_iR2wGBGtOo3s6hbtSKsbT4V1I_MyHbVQZUxTFrGssc4`. Backend CI [49285833924](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49285833924) and Windows CI [49285417971](https://github.com/wuwenhou/Tool-Oumijia-EPLAN/actions/runs/49285417971) independently reproduce the same HMAC bytes. The fixture key is never for production.
+
 This is a helper/test only. The HMAC key is not configured in Worker secrets and the helper is not wired to an API route or D1 registry. Key provisioning, key rotation and route integration remain separate review/approval gates.
 
 ## 6. Wire checksum and internal checksum separation
