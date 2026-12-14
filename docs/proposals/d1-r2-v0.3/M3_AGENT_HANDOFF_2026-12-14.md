@@ -7,7 +7,7 @@
 | Workstream | Repository / branch | Latest verified status | Qualification |
 |---|---|---|---|
 | AGENT-02 Backend | wuwenhou/oumijia-edz-python / agent/m3-license-server-telegram-sync | HEAD 917d978b9b03d2b86ece045c9f9cb26635b4763e. Actions [49292641179](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49292641179): **98 passed + 71 subtests**, CPython 3.13.18 / Unicode 15.1.0. | Local Python/SQLite/mock only. Builder supports read-only local M1 projection, pr1_ references, w1_ watermark shape, deterministic manifest/ZIP output and shared golden vectors. No actual M1 file was supplied or audited; no customer snapshot generated. |
-| AGENT-03 Cloudflare | wuwenhou/oumijia-edz-python / agent/m3-cloudflare-d1-workers-r2 | Current HEAD 441142e692e7ca59c9703339ac430222435e9cca. Last green baseline [49303954040](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49303954040): **22/22 files, 186/186 tests**, typecheck, local Miniflare migrations, M1 schema-gate probe and snapshot write-barrier/nonce. Latest handler fix run [49312842769](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49312842769) is in progress. | Auth/route/repository components are isolated candidates using fake D1, test signing keys and mock signer. The new http-handler compile issue was corrected in HEAD 441142e; its CI is not yet green. Production Worker src/index.ts remains fail-closed (503 SESSION_AUTH_NOT_CONFIGURED). |
+| AGENT-03 Cloudflare | wuwenhou/oumijia-edz-python / agent/m3-cloudflare-d1-workers-r2 | Current HEAD 3967a70c8d736ffa25e0ace3c2af1185f0f3d04c. Actions [49313769425](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49313769425): **23/23 files, 196/196 tests**, TypeScript, local Miniflare migrations and snapshot write-barrier/nonce all PASS. | Injectable HTTP handler now compiles and passes tests. Auth/route/repository components remain candidates using fake D1, test keys and mock signer. Production Worker src/index.ts remains fail-closed (503 SESSION_AUTH_NOT_CONFIGURED). |
 | AGENT-01 Windows | wuwenhou/Tool-Oumijia-EPLAN / agent/m3-windows-catalog-client | HEAD e53573ecd345e57471146dd1c5dce30f8957236c. Actions [49285417971](https://github.com/wuwenhou/Tool-Oumijia-EPLAN/actions/runs/49285417971): **136/136 PASS**, .NET Framework 4.8 x64. | Isolated CatalogClient + loopback HTTP mocks. Strict manifest parser, pr1_ / w1_ validation, shared manifest SHA and HMAC vector, HTTP snapshot/search/mock activation/download chain and storage security tests pass. Main Tool runtime is not wired; EPLAN 2022.0.3 lifecycle/MSI/production E2E not run. |
 
 No branch was merged to main.
@@ -37,7 +37,7 @@ Cloudflare now has local candidates for:
 
 The local schema probe confirms current M1 D1 lacks generation and payload_ref. The fake-D1 candidate cannot run against the existing M1 schema. No migration has been applied.
 
-The latest http-handler.ts compile error was that it imported SnapshotRegistryReadRow and SnapshotShardReadRow from resolver.ts although those types are not exported there. Commit 441142e now imports both from registry-wire-adapter.ts. Run 49312842769 must pass before the new handler is called verified.
+The new http-handler.ts was added as an injectable handler candidate. The first compile issue (TS2459) came from importing SnapshotRegistryReadRow and SnapshotShardReadRow from resolver.ts; commit 441142e corrected the imports to registry-wire-adapter.ts. The first handler test run then identified two test/validation issues. Commit f6bb3c7 validates canonical client version before calling verifySession; commit 3967a70 separates malformed/path-traversal refs (no repository lookup) from well-formed but unknown refs (bounded LIMIT 2 lookup, then 404). Final CI [49313769425](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49313769425) passed **23/23 files, 196/196 tests**, typecheck, local Miniflare migrations and snapshot write-barrier/nonce. The handler is now verified as an isolated candidate, not a production route.
 
 ## 4. Open blockers — do not bypass
 
@@ -57,7 +57,7 @@ The latest http-handler.ts compile error was that it imported SnapshotRegistryRe
 4. Keep the snapshot builder read-only. Do not claim historical M1 compatibility until an actual local DB copy is supplied and the read-only audit returns MATCH.
 
 ### AGENT-03 — Cloudflare / Issue #5
-1. Verify CI [49312842769](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49312842769) on HEAD 441142e; fix any remaining compile/test failures on this branch.
+1. Latest handler fix is verified by CI [49313769425](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49313769425) on HEAD 3967a70: **23/23 files, 196/196 tests**. Preserve this green state; investigate any subsequent CI regression.
 2. Retain a production-entrypoint test proving both snapshot paths return 503 SESSION_AUTH_NOT_CONFIGURED. Do not import/register the candidate handler in src/index.ts.
 3. Keep D1 source bounded and fake-D1 tested. Add no migration until owner and Backend approve generation/payload_ref semantics.
 4. Prepare a concrete migration diff proposal and local Miniflare old-schema/new-schema tests for review; do not apply remote D1/R2, create secrets, enable routes or deploy.
