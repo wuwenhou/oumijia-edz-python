@@ -43,7 +43,7 @@ describe("filename_key_v1 Unicode 15.1 candidate", () => {
 
   it("routes API filename-prefix normalization through the pinned Unicode table", () => {
     expect(normalizeFilenamePrefix("@edz-file:ĐỘNG")).toBe("động");
-    expect(normalizeFilenamePrefix("Maáy")).toBe("máy");
+    expect(normalizeFilenamePrefix("Máy")).toBe("máy");
     expect(normalizeFilenamePrefix(" Istanbul")).toBe(" istanbul");
   });
 
