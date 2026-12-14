@@ -17,7 +17,7 @@ const base: SnapshotWireManifest = {
   total_bytes: 300,
   previous_snapshot_id: null,
   min_client_version: "0.8.0.8",
-  data_watermark: "opaque-watermark-token-20261213",
+  data_watermark: "w1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
   shards: [
     {
       number: 0,
