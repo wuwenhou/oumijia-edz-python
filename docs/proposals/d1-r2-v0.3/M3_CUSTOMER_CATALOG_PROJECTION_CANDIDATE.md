@@ -62,6 +62,8 @@ Both components are opaque UUIDs. The version identifies the exact artifact vers
 
 Source-location fields are used only as an internal boolean. No source chat/message/file reference is projected.
 
+**Historical-key compatibility gate — unresolved:** The shared algorithm does not prove that existing M1/D1 values were generated with this exact rule. Historical rows may have been populated by Python full `str.lower()` or SQLite ASCII-only `lower()`, both of which can differ (for example U+0130 and contextual sigma). Before enabling any reader or export, recompute the candidate key from every authoritative `filename_original` and compare byte-for-byte with the stored `filename_key_v1`. If any mismatch exists, keep customer routes disabled and submit a separately approved versioned reindex/backfill plan. Never silently overwrite existing keys; the no-rewrite compatibility proposal remains unproven.
+
 ## 4. Illustrative relational query shape (not executable migration SQL)
 
 ```sql
