@@ -87,7 +87,11 @@ function makeHandler(options: {
     nowSeconds: () => nowSeconds,
     registry: {
       loadLatestReadySnapshot: async () => ({ snapshot, shards: [shard] }),
-      loadShardResolverIndex: async () => ({ snapshots: [snapshot], shards: [shard] }),
+      loadShardResolverContext: async (payloadRef: string) => ({
+        snapshot,
+        parentShards: [shard],
+        payloadRefMatches: payloadRef === shard.payload_ref ? [shard] : [],
+      }),
     },
     signer: async (_objectKey, ttl) => ({
       url: "https://storage.example/short-lived",
@@ -197,7 +201,11 @@ describe("oumj1-authenticated HTTP snapshot route candidate", () => {
       resolveKey: undefined as never,
       registry: {
         loadLatestReadySnapshot: async () => ({ snapshot, shards: [shard] }),
-        loadShardResolverIndex: async () => ({ snapshots: [snapshot], shards: [shard] }),
+      loadShardResolverContext: async (payloadRef: string) => ({
+        snapshot,
+        parentShards: [shard],
+        payloadRefMatches: payloadRef === shard.payload_ref ? [shard] : [],
+      }),
       },
       signer: async () => ({
         url: "https://storage.example/object",
