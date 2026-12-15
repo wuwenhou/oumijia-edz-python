@@ -33,7 +33,7 @@ def main() -> None:
         )
         service.create_plan("FREE", quota_limit=2, quota_window_seconds=86400)
         license_ref = service.create_license(
-            "OUMJ-AAAA-BBBB-CCCC-DDDD",
+            "OUMIJ-AAAA-BBBB-CCCC-DDDD",
             plan="FREE",
             license_id="lic_worker_http_e2e",
         )
