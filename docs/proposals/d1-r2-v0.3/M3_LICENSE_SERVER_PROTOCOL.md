@@ -291,3 +291,18 @@ Labels used: **IMPLEMENTED** (code + tests on this branch), **MOCK ONLY**, **PRO
 | Cache-fill transfer | **MOCK ONLY** adapter |
 | Worker -> Ubuntu ingress | **PROPOSED**; **NOT APPROVED FOR PRODUCTION** |
 | Quota tier/window, device rebinding, key persistence, offline grace | **OWNER DECISION** (not supplied) |
+
+## 12. Offline License Lease and download credits (Issue #7 policy)
+
+Labels: **IMPLEMENTED** (`edzbot/license/lease.py` + `tests/test_offline_lease.py` on this branch, run with `requirements-license.txt`), **PROPOSED** (wire contract), **OWNER DECISION** (values beyond the FREE policy).
+
+- **Entitlement periods (IMPLEMENTED):** 30-day windows anchored at license creation, rolled lazily and recorded in `license_periods`.
+- **Plan policy (IMPLEMENTED):** `FREE` = 30 successfully completed downloads per 30-day period (fixed policy constant). `VIP` quota comes from the owner-authored `plan_config` table; an unconfigured VIP license is **denied** (`PLAN_NOT_CONFIGURED`). No VIP number is hard-coded.
+- **Lease (IMPLEMENTED, wire PROPOSED):** Ed25519-signed token `oumj-lease1.<payload>.<signature>` (Base64URL, no padding). Payload: `v, typ, iss, aud, kid, sub, dev, plan, period_start, period_end, period_index, grant_id, lease_id, credits_granted, credits_remaining, iat, exp`. `exp = min(iat + 72h, period_end)`; the 12-hour sync cadence is client behavior, not enforced server-side. The private key stays on the License Server; Worker and Windows receive public keys by `kid` only.
+- **Credit partition (IMPLEMENTED):** under `BEGIN IMMEDIATE`, `available = quota - used - outstanding_remaining(ACTIVE grants)`; a new grant can never overlap an outstanding one. Expired grants return their unused credits.
+- **Download accounting (IMPLEMENTED):** one credit per unique `download_id`; retry/resume of the same id is idempotent; only completed downloads with verified SHA-256 are reconciled; `download_credits.download_id` is the primary key and is bound to one `grant_id` (cross-grant reuse is a conflict).
+- **Reconciliation (IMPLEMENTED):** `reconcile(lease_id, downloads)` is idempotent. The Worker records usage while Ubuntu is unavailable and reconciles later without double charging.
+- **Key rotation (PROPOSED):** `kid` selects the verification key; multiple public keys can be accepted during overlap; the active signing key rotates on the License Server only.
+- **Authority boundary:** the Windows counter is UX only; the Worker + D1 enforce authorization atomically, and Ubuntu issues/reconciles grants.
+- **Golden vector:** `contracts/offline_lease_v1_golden.json` uses the RFC 8032 test key (PUBLIC TEST ONLY; never configure it in production).
+- **Security signals (PROPOSED):** invalid signature, grant/account/device mismatch or replayed identifiers block the request and create auditable evidence; `SUSPICIOUS`/temporary `SUSPENDED` for investigation; permanent `REVOKED` is a server-side policy decision.

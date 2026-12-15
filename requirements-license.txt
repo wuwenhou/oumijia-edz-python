@@ -1,0 +1,3 @@
+# License Server / offline-lease verification extra.
+# Not required by the Telegram runtime; install where the License Server or lease tests run.
+cryptography>=41
