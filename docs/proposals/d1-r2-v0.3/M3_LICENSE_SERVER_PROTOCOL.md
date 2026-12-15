@@ -306,3 +306,17 @@ Labels: **IMPLEMENTED** (`edzbot/license/lease.py` + `tests/test_offline_lease.p
 - **Authority boundary:** the Windows counter is UX only; the Worker + D1 enforce authorization atomically, and Ubuntu issues/reconciles grants.
 - **Golden vector:** `contracts/offline_lease_v1_golden.json` uses the RFC 8032 test key (PUBLIC TEST ONLY; never configure it in production).
 - **Security signals (PROPOSED):** invalid signature, grant/account/device mismatch or replayed identifiers block the request and create auditable evidence; `SUSPICIOUS`/temporary `SUSPENDED` for investigation; permanent `REVOKED` is a server-side policy decision.
+
+## 13. Lease corrections (Phase 2 Coordinator review)
+
+- **Grant states (IMPLEMENTED):** `ACTIVE -> AWAITING_RECONCILIATION` at wall-clock expiry only **reserves** credits; they are never returned by expiry alone. `CLOSED` happens only through `close_grant()` with an authenticated Worker summary: `grant_id` match, `outstanding_d1_reservations = 0`, and `usage_summary_sha256` bound to the canonical downloads list. `REVOKED` blocks the lease but keeps credits reserved until close; usage under a revoked grant is still charged.
+- **Period attribution (IMPLEMENTED):** every `download_credits` row stores the grant's original `period_index`; Backend arrival time is audit metadata only.
+- **Single quota source (IMPLEMENTED):** the shared `plans` table is the only configuration; `configure_plan()` updates it. A VIP plan with quota 0 or no row is DENY.
+- **Idempotency (IMPLEMENTED):** exact evidence replay is a no-op; any SHA-256, size, license, device or period difference raises `DOWNLOAD_ID_CONFLICT` and writes a `LEASE_USAGE_CONFLICT` audit row.
+- **Period anchor (IMPLEMENTED):** `licenses.activated_at` is set at the first successful activation.
+- **Device policy (IMPLEMENTED prototype):** one active device per license in v1. `rebind_device()` is online-only, at most once per period without `support_override`, revokes old sessions, and never returns credits held by old grants.
+- **Payload v2 (IMPLEMENTED):** `credits_remaining` is removed; `credits_granted` is an issuance-time allocation only. Consumption lives in Worker/D1.
+- **Device proof-of-possession (PROPOSED, needs AGENT-01/03 ACK):** a device keypair (Ed25519; Windows CNG/TPM where available, DPAPI-protected fallback); the public key is registered at activation and the Worker verifies a signature over `oumj-device-proof1\\ngrant_id\\ndownload_id\\nnonce\\ntimestamp` on each request. `dev` alone is not anti-clone proof.
+- **Two flows (PROPOSED):** online activation/renewal/rebind uses `session_token`; offline downloads use the dedicated `X-OUMIJIA-Offline-Lease` header plus device proof, with Worker/D1 authoritative and **no Ubuntu call per download**.
+- **Key rotation (PROPOSED):** 90-day target; old public keys stay on the Worker at least 7 days after the last lease under them; emergency retirement may interrupt still-valid leases and must be documented.
+- Evidence boundary: all lease tests are SQLite/Python prototype (Ed25519 via `requirements-license.txt`, installed in CI). No production deployment, real key or customer data.

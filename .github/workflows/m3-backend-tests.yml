@@ -25,6 +25,7 @@ jobs:
       - name: Install test dependencies
         run: |
           python -m pip install --disable-pip-version-check -r requirements.txt
+          python -m pip install --disable-pip-version-check -r requirements-license.txt
           python -m pip install --disable-pip-version-check pytest
 
       - name: Run M3 backend tests
@@ -43,4 +44,6 @@ jobs:
             tests/test_snapshot_wire_golden.py \
             tests/test_snapshot_watermark_golden.py \
             tests/test_session_token_golden.py \
+            tests/test_session_token_contract.py \
+            tests/test_offline_lease.py \
             tests/test_m3_integration.py

@@ -18,7 +18,7 @@ import time
 from contextlib import contextmanager
 
 from ..version_policy import ClientVersionError, parse_client_version
-from . import keys
+from . import keys, policy
 
 AUDIENCE = "edz-catalog"
 SESSION_TTL_SECONDS = 3600
@@ -37,7 +37,8 @@ SCHEMA = (
         plan TEXT NOT NULL REFERENCES plans(plan),
         state TEXT NOT NULL CHECK(state IN ('ACTIVE','EXPIRED','REVOKED')),
         expires_at TEXT,
-        created_at TEXT NOT NULL)""",
+        created_at TEXT NOT NULL,
+        activated_at TEXT)""",
     """CREATE TABLE IF NOT EXISTS devices(
         device_hash TEXT PRIMARY KEY,
         license_id TEXT NOT NULL UNIQUE REFERENCES licenses(license_id),
@@ -113,6 +114,9 @@ class LicenseService:
         with self.tx():
             for statement in SCHEMA:
                 self.db.execute(statement)
+            columns = {row[1] for row in self.db.execute("PRAGMA table_info(licenses)")}
+            if "activated_at" not in columns:
+                self.db.execute("ALTER TABLE licenses ADD COLUMN activated_at TEXT")
 
     @contextmanager
     def tx(self):
@@ -163,7 +167,7 @@ class LicenseService:
         key = keys.normalize_license_key(raw_key)
         license_id = license_id or keys.new_id("lic")
         with self.tx():
-            self.db.execute("INSERT INTO licenses VALUES(?,?,?,?,?,?)",
+            self.db.execute("INSERT INTO licenses(license_id,key_hash,plan,state,expires_at,created_at) VALUES(?,?,?,?,?,?)",
                             (license_id, keys.keyed_hash(self.pepper, key, "license"), plan, state,
                              expires_at, self._iso(self._now())))
             self._audit("LICENSE_CREATED", license_id=license_id, detail={"plan": plan, "state": state})
@@ -202,6 +206,9 @@ class LicenseService:
                 elif bound["device_hash"] != device_hash:
                     reason = "DEVICE_MISMATCH"
             if reason is None:
+                # The 30-day entitlement period is anchored at the FIRST successful activation.
+                self.db.execute("UPDATE licenses SET activated_at=COALESCE(activated_at, ?) WHERE license_id=?",
+                                (self._iso(now), row["license_id"]))
                 plan = self.db.execute("SELECT * FROM plans WHERE plan=?", (row["plan"],)).fetchone()
                 if plan is None:
                     reason = "UNKNOWN_PLAN"
@@ -285,8 +292,10 @@ class LicenseService:
                 return dict(existing)
             plan = self.db.execute("SELECT p.* FROM plans p JOIN licenses l USING(plan) WHERE l.license_id=?",
                                    (license_id,)).fetchone()
-            committed = self.db.execute("SELECT count(*) FROM quota_events WHERE license_id=? AND charged_at>=?",
-                                        (license_id, self._iso(now - plan["quota_window_seconds"]))).fetchone()[0]
+            anchor = self.db.execute("SELECT activated_at FROM licenses WHERE license_id=?", (license_id,)).fetchone()[0]
+            _, period_start, period_end = policy.period_bounds(anchor or self._iso(now), now, plan["quota_window_seconds"])
+            committed = self.db.execute("SELECT count(*) FROM quota_events WHERE license_id=? AND charged_at>=? AND charged_at<?",
+                                        (license_id, self._iso(period_start), self._iso(period_end))).fetchone()[0]
             live = self.db.execute("SELECT count(*) FROM reservations WHERE license_id=? AND state='RESERVED' AND expires_at>?",
                                    (license_id, self._iso(now))).fetchone()[0]
             quota_detail = None
@@ -381,8 +390,12 @@ class LicenseService:
     def quota_usage(self, license_id):
         plan = self.db.execute("SELECT p.* FROM plans p JOIN licenses l USING(plan) WHERE l.license_id=?", (license_id,)).fetchone()
         now = self._now()
-        committed = self.db.execute("SELECT count(*) FROM quota_events WHERE license_id=? AND charged_at>=?",
-                                    (license_id, self._iso(now - plan["quota_window_seconds"]))).fetchone()[0]
+        anchor = self.db.execute("SELECT activated_at FROM licenses WHERE license_id=?", (license_id,)).fetchone()[0]
+        _, period_start, period_end = policy.period_bounds(anchor or self._iso(now), now, plan["quota_window_seconds"])
+        committed = self.db.execute("SELECT count(*) FROM quota_events WHERE license_id=? AND charged_at>=? AND charged_at<?",
+                                    (license_id, self._iso(period_start), self._iso(period_end))).fetchone()[0]
         live = self.db.execute("SELECT count(*) FROM reservations WHERE license_id=? AND state='RESERVED' AND expires_at>?",
                                (license_id, self._iso(now))).fetchone()[0]
-        return {"committed": committed, "live": live, "limit": plan["quota_limit"], "window_seconds": plan["quota_window_seconds"]}
+        return {"committed": committed, "live": live, "limit": plan["quota_limit"],
+                "window_seconds": plan["quota_window_seconds"],
+                "period_start": self._iso(period_start), "period_end": self._iso(period_end)}
