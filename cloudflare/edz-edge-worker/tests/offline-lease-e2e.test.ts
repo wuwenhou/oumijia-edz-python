@@ -136,7 +136,8 @@ describe("Offline Lease real local D1 + R2 route", () => {
     leaseToken = signedLease.token;
     devicePair = await makeKeyPair();
     env = {
-      APP_ENV: "test",
+      APP_ENV: "local",
+      OFFLINE_LEASE_LOCAL_ENABLED: "true",
       DB: db,
       EDZ_BUCKET: bucket,
       OFFLINE_LEASE_PUBLIC_KEYS_JSON: JSON.stringify({ "local-e2e-kid": signedLease.publicKeyHex }),
