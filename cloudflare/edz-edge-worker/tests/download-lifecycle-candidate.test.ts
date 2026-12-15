@@ -111,6 +111,44 @@ describe("Direct R2 customer download lifecycle candidate — Miniflare D1 + moc
     Authorization: "Bearer " + token, "X-OUMIJIA-Catalog-Client-Version": "1.2.3.4",
     "Idempotency-Key": idem, "Content-Type": "application/json",
   });
+  it("rejects oversized or malformed create Content-Length before reserving", async () => {
+    const before = ls.reserveCalls;
+    const oversized = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method:"POST",
+      headers:{...headers("idem_download_oversized_length"), "Content-Length":"2049"},
+      body:JSON.stringify({version_id:versionId}),
+    }),deps);
+    expect(oversized.status).toBe(413);
+    expect((await oversized.json() as {error:{code:string}}).error.code).toBe("INVALID_REQUEST");
+
+    const malformed = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method:"POST",
+      headers:{...headers("idem_download_malformed_length"), "Content-Length":"2e3"},
+      body:JSON.stringify({version_id:versionId}),
+    }),deps);
+    expect(malformed.status).toBe(413);
+    expect((await malformed.json() as {error:{code:string}}).error.code).toBe("INVALID_REQUEST");
+    expect(ls.reserveCalls).toBe(before);
+  });
+
+  it("rejects oversized commit Content-Length before committing quota", async () => {
+    const before = ls.commitCalls;
+    const response = await handleDownloadLifecycleCandidate(new Request(
+      "https://edge.test/api/v1/downloads/res_download_e2e_0001/commit", {
+        method:"POST",
+        headers:{
+          Authorization:"Bearer "+token,
+          "X-OUMIJIA-Catalog-Client-Version":"1.2.3.4",
+          "Content-Type":"application/json",
+          "Content-Length":"1025",
+        },
+        body:JSON.stringify({sha256:sha,size_bytes:1234}),
+      }),deps);
+    expect(response.status).toBe(413);
+    expect((await response.json() as {error:{code:string}}).error.code).toBe("INVALID_REQUEST");
+    expect(ls.commitCalls).toBe(before);
+  });
+
   it("creates one reservation and signs a direct R2 URL only after the reservation succeeds", async () => {
     const response = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
       method:"POST",headers:headers("idem_download_0001"),body:JSON.stringify({version_id:versionId}),

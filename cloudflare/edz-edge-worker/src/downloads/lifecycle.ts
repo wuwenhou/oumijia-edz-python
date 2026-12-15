@@ -246,6 +246,45 @@ async function resolveVersion(db: CatalogD1Database, versionId: string): Promise
   catch { throw new LicenseServerError("CATALOG_OBJECT_INVALID", 503); }
   return row;
 }
+async function readBoundedRequestText(request: Request, maxBytes: number): Promise<string> {
+  const contentLength = request.headers.get("content-length");
+  if (contentLength !== null) {
+    if (!/^\d+$/.test(contentLength)) throw new LicenseServerError("INVALID_REQUEST", 413);
+    const declaredBytes = Number(contentLength);
+    if (!Number.isSafeInteger(declaredBytes) || declaredBytes > maxBytes) {
+      throw new LicenseServerError("INVALID_REQUEST", 413);
+    }
+  }
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const next = await reader.read();
+      if (next.done) break;
+      total += next.value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch { /* Preserve the bounded-size failure. */ }
+        throw new LicenseServerError("INVALID_REQUEST", 413);
+      }
+      chunks.push(next.value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new LicenseServerError("INVALID_REQUEST", 400);
+  }
+}
 function parseCreateBody(raw: string): { version_id: string } {
   if (raw.length > 2048) throw new LicenseServerError("INVALID_REQUEST", 413);
   let value: unknown;
@@ -431,7 +470,7 @@ export async function handleDownloadLifecycleCandidate(
     if (create) {
       const idem = request.headers.get("Idempotency-Key") ?? "";
       if (!/^[A-Za-z0-9_-]{8,128}$/.test(idem)) return json(400, null, "IDEMPOTENCY_KEY_REQUIRED");
-      const body = parseCreateBody(await request.text());
+      const body = parseCreateBody(await readBoundedRequestText(request, 2048));
       const version = await resolveVersion(deps.db, body.version_id);
       const existingRows = await all<DownloadLifecycleRow>(deps.db,
         "SELECT * FROM customer_download_reservations WHERE license_ref=? AND idempotency_key=?",
@@ -460,7 +499,7 @@ export async function handleDownloadLifecycleCandidate(
     if (!row) return json(404, null, "NOT_FOUND");
     if (row.license_ref !== claims.sub || row.device_hash !== claims.dev) return json(403, null, "FORBIDDEN");
     if (commitMatch) {
-      const body = parseCommitBody(await request.text());
+      const body = parseCommitBody(await readBoundedRequestText(request, 1024));
       const dto = await deps.licenseServer.commit(downloadId, {
         session_token: request.headers.get("authorization")!.slice(7),
         sha256: body.sha256, size_bytes: body.size_bytes,
