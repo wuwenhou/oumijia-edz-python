@@ -12,8 +12,8 @@ import sys
 import tempfile
 import threading
 
-ROOT = pathlib.Path(__file__).resolve().parents[4]
-sys.path.insert(0, str(ROOT))
+BACKEND_ROOT = pathlib.Path(__import__("os").environ["OUMIJIA_BACKEND_REF_ROOT"]).resolve()
+sys.path.insert(0, str(BACKEND_ROOT))
 
 from edzbot.license.http_api import start_server
 from edzbot.license.service import LicenseService

@@ -30,6 +30,16 @@ jobs:
           python-version: "3.13"
       - name: Check Python runtime for local License Server HTTP integration
         run: python3 --version
+      - name: Fetch pinned Backend License Server source for real HTTP integration
+        env:
+          BACKEND_REF_SHA: e40f80dbac484553abf7dc6265176df1c50998b2
+        run: |
+          git fetch --no-tags origin "$BACKEND_REF_SHA"
+          mkdir -p "$RUNNER_TEMP/oumijia-backend-ref"
+          git archive "$BACKEND_REF_SHA" | tar -x -C "$RUNNER_TEMP/oumijia-backend-ref"
+          echo "OUMIJIA_BACKEND_REF_ROOT=$RUNNER_TEMP/oumijia-backend-ref" >> "$GITHUB_ENV"
+          echo "OUMIJIA_BACKEND_REF_SHA=$BACKEND_REF_SHA" >> "$GITHUB_ENV"
+          echo "Pinned Backend reference: $BACKEND_REF_SHA"
       - uses: actions/setup-node@v4
         with:
           node-version: 22

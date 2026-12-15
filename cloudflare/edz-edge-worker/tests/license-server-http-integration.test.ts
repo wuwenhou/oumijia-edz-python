@@ -24,12 +24,18 @@ type BackendProcess = {
 };
 
 async function startPythonLicenseServer(): Promise<BackendProcess> {
-  const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
+  const backendRoot = process.env.OUMIJIA_BACKEND_REF_ROOT;
+  if (!backendRoot) throw new Error("OUMIJIA_BACKEND_REF_ROOT is required for the real HTTP integration test.");
+  const repoRoot = backendRoot;
   const fixturePath = fileURLToPath(new URL("./fixtures/license_server_http_fixture.py", import.meta.url));
   const child = spawn("python3", [fixturePath], {
     cwd: repoRoot,
     stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, PYTHONUNBUFFERED: "1" },
+    env: {
+      ...process.env,
+      PYTHONUNBUFFERED: "1",
+      PYTHONPATH: [backendRoot, process.env.PYTHONPATH].filter(Boolean).join(process.platform === "win32" ? ";" : ":"),
+    },
   });
 
   let stderr = "";
@@ -95,7 +101,8 @@ async function applySql(db: { prepare(sql: string): { run(): Promise<unknown> } 
   for (const statement of statements) await db.prepare(statement).run();
 }
 
-describe("Worker ↔ Python License Server real HTTP integration — local only", () => {
+describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
+  "Worker ↔ Python License Server real HTTP integration — local only", () => {
   let mf: Miniflare;
   let db: Awaited<ReturnType<Miniflare["getD1Database"]>>;
   let backend: BackendProcess;
