@@ -292,3 +292,13 @@ Expiry and recovery: a cursor is invalid when it is expired, unknown, bound to a
 
 - The v1 API (`library_api.py`, branch `feature/edz-library-api-v1`) returns a different shape (`brand`, `part_number`, `validation` text) and reads the v1 `artifacts` schema; it is not compatible with this contract or with the v2 database.
 - Windows local catalog: `catalog_record_id = version_id + ':' + product_id`; both opaque.
+
+## 14. M3 reconciliation note (AGENT-02 Phase 1)
+
+- The internal License Server reserve request uses the customer **session token**; the
+  Worker derives nothing itself and forwards the token for server-authoritative session
+  and revocation checks (decision PROPOSED, see `M3_LICENSE_SERVER_PROTOCOL.md` §11.1).
+- Customer download states (§6/§7) are a **Worker-owned** layer mapped onto the License
+  Server reservation states; they are not the same state machine (see §11.2).
+- `HASH_MISMATCH` keeps the reservation `RESERVED` (no charge) so the client can retry;
+  a terminal release is an explicit Worker action.

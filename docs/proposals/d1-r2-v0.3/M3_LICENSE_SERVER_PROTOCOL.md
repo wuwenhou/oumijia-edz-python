@@ -229,3 +229,65 @@ The shared cross-language vectors are consumed directly from `contracts/m3/m3_cr
 - Whether the Sync Agent event payload contains private provenance directly or only opaque references; customer DTOs never include private Telegram provenance.
 
 The obsolete question “local token verification vs server call on every request” is resolved by §2.2: server-authoritative operations always call the License Server; read-only catalogue reads may use an unexpired token locally.
+
+## 11. M3 Phase 1 contract reconciliation (AGENT-02)
+
+Labels used: **IMPLEMENTED** (code + tests on this branch), **MOCK ONLY**, **PROPOSED**,
+**OWNER DECISION**, **NOT APPROVED FOR PRODUCTION**.
+
+### 11.1 Reservation DTO (Task B)
+
+- **Decision (PROPOSED for coordinator acceptance):** the canonical internal
+  Worker -> License Server reserve DTO is
+  `{session_token, version_id, idempotency_key, expected_sha256, expected_size_bytes}`.
+  The License Server verifies the session token and derives the license/device claims.
+- **Superseded:** the edge draft's `license_ref + device_id`. It cannot prove a live,
+  unrevoked session at the server-authoritative operation.
+- **Affected parties:** Cloudflare Worker (must forward the session token), Backend
+  (**IMPLEMENTED** with `session_token`), Windows (unchanged; it holds the session token).
+- No protocol change is made in this phase; the edge draft must confirm before any freeze.
+
+### 11.2 Two-layer state machine (Task C)
+
+- **License Server reservation (IMPLEMENTED):** `RESERVED -> COMMITTED | RELEASED | EXPIRED`;
+  terminal afterwards. The server drives this layer.
+- **Customer download (Worker-owned, PROPOSED):** `RESERVED -> DOWNLOADING -> VERIFIED ->
+  COMMITTED | FAILED`. The Worker drives this layer.
+- **Mapping:** the Worker stores `download_id` together with the License `reservation_id`
+  in its own D1 table. `download_id` never leaves the Worker; the License Server only knows
+  `reservation_id`.
+- **HASH_MISMATCH:** the reservation stays `RESERVED` and no quota is charged, so the client
+  may retry with the same reservation. The Worker may release it on user cancel or let it expire.
+- **Retry commit:** the same `reservation_id` with identical SHA/size is idempotent; different
+  values return `COMMIT_CONFLICT`.
+- **Expired reservation:** commit returns `RESERVATION_EXPIRED`; the Worker must create a new
+  reservation. Expired reservations are never charged.
+- **No double charge:** `quota_events.reservation_id` is UNIQUE, so one reservation can be
+  charged at most once (regression-tested).
+
+### 11.3 Worker -> Ubuntu ingress (Task D, design only)
+
+**PROPOSED, NOT APPROVED FOR PRODUCTION.** The prototype listens on loopback only.
+
+- TLS 1.3 terminated at a reverse proxy on Ubuntu, forwarding only to `127.0.0.1:19476`.
+- Firewall allow-list limited to Cloudflare egress ranges; no public port without that policy.
+- HMAC request signing (uppercase method, raw path + query, decimal timestamp, nonce,
+  lowercase SHA-256 of the body, LF separators), +/-300 s window, single-use nonce table.
+- Rate limiting, 5 s upstream timeout, retries only for idempotent calls with the same
+  idempotency key and bounded backoff.
+- Dual-secret rotation with a bounded overlap window; no secrets in logs or metrics.
+- Alternatives considered: Cloudflare Tunnel (no inbound port, adds a third party) and a
+  private mesh (not reachable from Workers). The reverse-proxy option is the working proposal.
+- No port is opened and no service is deployed in this phase.
+
+### 11.4 Status of each protocol
+
+| Protocol | Status |
+|---|---|
+| Session token (issue/verify) | **IMPLEMENTED** (Python) + shared golden vector; Cloudflare parity **PROPOSED** |
+| Reserve/commit/release DTO | **IMPLEMENTED** with `session_token`; edge-draft reconciliation **PROPOSED** |
+| Customer download state machine | **PROPOSED** (Worker-owned; not implemented here) |
+| Sync Agent event outbox | **IMPLEMENTED** with **MOCK ONLY** ingestion client |
+| Cache-fill transfer | **MOCK ONLY** adapter |
+| Worker -> Ubuntu ingress | **PROPOSED**; **NOT APPROVED FOR PRODUCTION** |
+| Quota tier/window, device rebinding, key persistence, offline grace | **OWNER DECISION** (not supplied) |

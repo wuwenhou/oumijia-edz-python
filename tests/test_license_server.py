@@ -245,3 +245,34 @@ class Reservations(LicenseBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ChargeIntegrity(LicenseBase):
+    """The two-layer state machine must charge quota at most once."""
+
+    def reserve(self, key="charge-0001", *, version="charge-v1"):
+        return self.svc.reserve(self.claims, version, key, "a" * 64, 1000)
+
+    def test_commit_is_charged_once(self):
+        row = self.reserve()
+        self.svc.commit(row["reservation_id"], self.claims["dev"], "a" * 64, 1000)
+        self.svc.commit(row["reservation_id"], self.claims["dev"], "a" * 64, 1000)
+        self.assertEqual(self.svc.db.execute("SELECT count(*) FROM quota_events").fetchone()[0], 1)
+
+    def test_expired_reservation_never_charges(self):
+        row = self.reserve()
+        self.now[0] += 901
+        with self.assertRaises(LicenseError) as ctx:
+            self.svc.commit(row["reservation_id"], self.claims["dev"], "a" * 64, 1000)
+        self.assertEqual(ctx.exception.code, "RESERVATION_EXPIRED")
+        self.assertEqual(self.svc.db.execute("SELECT count(*) FROM quota_events").fetchone()[0], 0)
+
+    def test_hash_mismatch_keeps_reservation_for_retry(self):
+        row = self.reserve()
+        with self.assertRaises(LicenseError):
+            self.svc.commit(row["reservation_id"], self.claims["dev"], "b" * 64, 1000)
+        state = self.svc.db.execute("SELECT state FROM reservations WHERE reservation_id=?", (row["reservation_id"],)).fetchone()[0]
+        self.assertEqual(state, "RESERVED")
+        # same reservation, correct values, retried later
+        self.svc.commit(row["reservation_id"], self.claims["dev"], "a" * 64, 1000)
+        self.assertEqual(self.svc.db.execute("SELECT count(*) FROM quota_events").fetchone()[0], 1)
