@@ -32,23 +32,19 @@ def main() -> None:
             kid="k1",
         )
         service.create_plan("FREE", quota_limit=2, quota_window_seconds=86400)
-        service.create_license(
+        license_ref = service.create_license(
             "OUMJ-AAAA-BBBB-CCCC-DDDD",
             plan="FREE",
             license_id="lic_worker_http_e2e",
-        )
-        activation = service.activate(
-            "OUMJ-AAAA-BBBB-CCCC-DDDD",
-            "worker-http-integration-device-0001",
-            "1.2.3.4",
         )
         httpd, port = start_server(service, b"h" * 32, host="127.0.0.1", port=0)
         try:
             # Only test bootstrap metadata goes to stdout. The child process is local.
             print(json.dumps({
                 "port": port,
-                "session_token": activation["session_token"],
-                "license_ref": activation["license_ref"],
+                "license_ref": license_ref,
+                "license_key": "OUMIJ-AAAA-BBBB-CCCC-DDDD",
+                "device_id": "worker-http-integration-device-0001",
             }), flush=True)
             stop.wait()
         finally:

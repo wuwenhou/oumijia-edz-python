@@ -12,7 +12,7 @@ const accountId = "0123456789abcdef0123456789abcdef";
 const bucketName = "oumijia-http-test";
 const clientVersion = "1.2.3.4";
 
-type BackendBootstrap = { port: number; session_token: string; license_ref: string };
+type BackendBootstrap = { port: number; license_ref: string; license_key: string; device_id: string };
 type BackendProcess = {
   child: ChildProcessWithoutNullStreams;
   bootstrap: BackendBootstrap;
@@ -68,7 +68,8 @@ async function startPythonLicenseServer(): Promise<BackendProcess> {
       if (newline < 0) return;
       try {
         const value = JSON.parse(stdout.slice(0, newline)) as BackendBootstrap;
-        if (!Number.isInteger(value.port) || value.port <= 0 || !value.session_token || !value.license_ref) {
+        if (!Number.isInteger(value.port) || value.port <= 0 || !value.license_ref ||
+            !value.license_key || !value.device_id) {
           throw new Error("Invalid local License Server bootstrap response.");
         }
         settled = true;
@@ -103,6 +104,7 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
   let db: Awaited<ReturnType<Miniflare["getD1Database"]>>;
   let backend: BackendProcess;
   let workerEnv: Record<string, unknown>;
+  let customerSessionToken = "";
 
   beforeAll(async () => {
     backend = await startPythonLicenseServer();
@@ -134,6 +136,7 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
     workerEnv = {
       APP_ENV: "local",
       CUSTOMER_DOWNLOADS_LOCAL_ENABLED: "true",
+      CUSTOMER_SESSION_LOCAL_ENABLED: "true",
       ALLOWED_ORIGIN: "https://tool.test",
       DB: db,
       SESSION_SIGNING_KEYS_JSON: JSON.stringify({ k1: "s".repeat(32) }),
@@ -154,7 +157,7 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
 
   function headers(idempotencyKey: string) {
     return {
-      Authorization: "Bearer " + backend.bootstrap.session_token,
+      Authorization: "Bearer " + customerSessionToken,
       "X-OUMIJIA-Catalog-Client-Version": clientVersion,
       "Idempotency-Key": idempotencyKey,
       "Content-Type": "application/json",
@@ -162,12 +165,109 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
   }
   function getHeaders() {
     return {
-      Authorization: "Bearer " + backend.bootstrap.session_token,
+      Authorization: "Bearer " + customerSessionToken,
       "X-OUMIJIA-Catalog-Client-Version": clientVersion,
     };
   }
 
-  it("runs reserve → idempotent replay → direct-R2 URL → commit/replay → release → quota over real HTTP", async () => {
+  it("runs License Key activation → reserve → commit/release over real HTTP", async () => {
+    const productionActivationDenied = await worker.fetch(new Request("https://edge.test/api/v1/session/activate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-OUMIJIA-Catalog-Client-Version": clientVersion },
+      body: JSON.stringify({
+        license_key: backend.bootstrap.license_key,
+        device_id: backend.bootstrap.device_id,
+        client_version: clientVersion,
+      }),
+    }), { ...workerEnv, APP_ENV: "production", CUSTOMER_SESSION_LOCAL_ENABLED: "true" } as never);
+    expect(productionActivationDenied.status).toBe(503);
+    expect((await productionActivationDenied.json() as { error: { code: string } }).error.code)
+      .toBe("CANDIDATE_ROUTE_DISABLED");
+
+    const missingVersionPolicy = await worker.fetch(new Request("https://edge.test/api/v1/session/activate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-OUMIJIA-Catalog-Client-Version": clientVersion },
+      body: JSON.stringify({
+        license_key: backend.bootstrap.license_key,
+        device_id: backend.bootstrap.device_id,
+        client_version: clientVersion,
+      }),
+    }), { ...workerEnv, SUPPORTED_CATALOG_CLIENT_VERSIONS_JSON: undefined } as never);
+    expect(missingVersionPolicy.status).toBe(503);
+    expect((await missingVersionPolicy.json() as { error: { code: string } }).error.code)
+      .toBe("CLIENT_VERSION_POLICY_NOT_CONFIGURED");
+
+    const missingVersionHeader = await worker.fetch(new Request("https://edge.test/api/v1/session/activate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        license_key: backend.bootstrap.license_key,
+        device_id: backend.bootstrap.device_id,
+        client_version: clientVersion,
+      }),
+    }), workerEnv as never);
+    expect(missingVersionHeader.status).toBe(400);
+    expect((await missingVersionHeader.json() as { error: { code: string } }).error.code)
+      .toBe("CLIENT_VERSION_REQUIRED");
+
+    const activation = await worker.fetch(new Request("https://edge.test/api/v1/session/activate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-OUMIJIA-Catalog-Client-Version": clientVersion },
+      body: JSON.stringify({
+        license_key: backend.bootstrap.license_key,
+        device_id: backend.bootstrap.device_id,
+        client_version: clientVersion,
+      }),
+    }), workerEnv as never);
+    expect(activation.status).toBe(200);
+    const activationBody = await activation.json() as {
+      data: { license_ref: string; session_token: string; expires_at: string; plan: string };
+      error: unknown;
+    };
+    expect(activationBody.error).toBeNull();
+    expect(activationBody.data.license_ref).toBe(backend.bootstrap.license_ref);
+    expect(activationBody.data.session_token.length).toBeGreaterThan(20);
+    expect(Date.parse(activationBody.data.expires_at)).toBeGreaterThan(Date.now());
+    expect(activationBody.data.plan).toBe("FREE");
+    expect((activationBody.data as unknown as Record<string, unknown>).quota_limit).toBeUndefined();
+    customerSessionToken = activationBody.data.session_token;
+
+    const invalidLicense = await worker.fetch(new Request("https://edge.test/api/v1/session/activate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-OUMIJIA-Catalog-Client-Version": clientVersion },
+      body: JSON.stringify({
+        license_key: "OUMIJ-INVALID-KEY-0000",
+        device_id: backend.bootstrap.device_id,
+        client_version: clientVersion,
+      }),
+    }), workerEnv as never);
+    expect(invalidLicense.status).toBe(403);
+    expect((await invalidLicense.json() as { error: { code: string } }).error.code).toBe("LICENSE_REQUIRED");
+
+    const mismatchedDevice = await worker.fetch(new Request("https://edge.test/api/v1/session/activate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-OUMIJIA-Catalog-Client-Version": clientVersion },
+      body: JSON.stringify({
+        license_key: backend.bootstrap.license_key,
+        device_id: backend.bootstrap.device_id + "-other",
+        client_version: clientVersion,
+      }),
+    }), workerEnv as never);
+    expect(mismatchedDevice.status).toBe(403);
+    expect((await mismatchedDevice.json() as { error: { code: string } }).error.code).toBe("FORBIDDEN");
+
+    const unsupportedClient = await worker.fetch(new Request("https://edge.test/api/v1/session/activate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-OUMIJIA-Catalog-Client-Version": "1.2.3.5" },
+      body: JSON.stringify({
+        license_key: backend.bootstrap.license_key,
+        device_id: backend.bootstrap.device_id,
+        client_version: "1.2.3.5",
+      }),
+    }), workerEnv as never);
+    expect(unsupportedClient.status).toBe(400);
+    expect((await unsupportedClient.json() as { error: { code: string } }).error.code).toBe("CLIENT_VERSION_UNSUPPORTED");
+
     const productionDenied = await worker.fetch(new Request("https://edge.test/api/v1/downloads", {
       method: "POST",
       headers: headers("http-e2e-production-deny"),

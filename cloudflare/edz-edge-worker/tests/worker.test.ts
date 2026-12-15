@@ -5,6 +5,8 @@ type TestEnv = {
   APP_ENV?: string;
   ALLOWED_ORIGIN?: string;
   OFFLINE_LEASE_LOCAL_ENABLED?: string;
+  CUSTOMER_SESSION_LOCAL_ENABLED?: string;
+  CUSTOMER_DOWNLOADS_LOCAL_ENABLED?: string;
   DB?: { prepare: (sql: string) => { first: <T>() => Promise<T | null> } };
 };
 
@@ -87,8 +89,16 @@ describe("Worker foundation routes", () => {
       {} as TestEnv as never,
     );
     const activationBody = await activation.json() as { error: { code: string } };
-    expect(activation.status).toBe(405);
-    expect(activationBody.error.code).toBe("METHOD_NOT_ALLOWED");
+    expect(activation.status).toBe(503);
+    expect(activationBody.error.code).toBe("CANDIDATE_ROUTE_DISABLED");
+
+    const productionActivationWithLocalFlag = await worker.fetch(
+      request("/api/v1/session/activate", "POST", { "Content-Type": "application/json" }),
+      { APP_ENV: "production", CUSTOMER_SESSION_LOCAL_ENABLED: "true" } as TestEnv as never,
+    );
+    const productionActivationBody = await productionActivationWithLocalFlag.json() as { error: { code: string } };
+    expect(productionActivationWithLocalFlag.status).toBe(503);
+    expect(productionActivationBody.error.code).toBe("CANDIDATE_ROUTE_DISABLED");
 
     const post = await worker.fetch(
       request("/api/v1/downloads", "POST", {
