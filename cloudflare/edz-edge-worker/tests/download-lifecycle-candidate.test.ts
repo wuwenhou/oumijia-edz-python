@@ -132,9 +132,14 @@ describe("Direct R2 customer download lifecycle candidate — Miniflare D1 + moc
   });
 
   it("rejects oversized commit Content-Length before committing quota", async () => {
+    const idem = "idem_download_oversized_commit";
+    const create = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method:"POST",headers:headers(idem),body:JSON.stringify({version_id:versionId}),
+    }),deps);
+    expect(create.status).toBe(201);
     const before = ls.commitCalls;
     const response = await handleDownloadLifecycleCandidate(new Request(
-      "https://edge.test/api/v1/downloads/res_download_e2e_0001/commit", {
+      "https://edge.test/api/v1/downloads/res_${idem}/commit", {
         method:"POST",
         headers:{
           Authorization:"Bearer "+token,
