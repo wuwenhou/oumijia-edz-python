@@ -1,6 +1,7 @@
 import type { CatalogD1Database,D1Statement } from "./catalog/repository";
 import { handleDeviceKeySyncRequest,handleOfflineDownloadRequest,type OfflineLeaseHttpEnv } from "./offline-lease/http";
 import { handleDeviceKeyEventsRequest } from "./device-keys/http";
+import { handleCustomerActivationRequest, type CustomerActivationEnv } from "./auth/activation";
 import {
  createDownloadLifecycleDependencies,
  handleDownloadLifecycleCandidate,
@@ -8,10 +9,11 @@ import {
 } from "./downloads/lifecycle";
 interface D1PreparedStatement extends D1Statement {first<T=Record<string,unknown>>():Promise<T|null>;}
 interface D1Database extends CatalogD1Database {prepare(query:string):D1PreparedStatement;}
-interface Env extends OfflineLeaseHttpEnv, DownloadLifecycleEnv {
+interface Env extends OfflineLeaseHttpEnv, DownloadLifecycleEnv, CustomerActivationEnv {
  APP_ENV?:string; ALLOWED_ORIGIN?:string; DB?:D1Database;
  EDZ_BUCKET?:OfflineLeaseHttpEnv["EDZ_BUCKET"]; INTERNAL_HMAC_KEYS_JSON?:string;
  OFFLINE_LEASE_LOCAL_ENABLED?:string; CUSTOMER_DOWNLOADS_LOCAL_ENABLED?:string;
+ CUSTOMER_SESSION_LOCAL_ENABLED?:string;
 }
 type ApiError={code:string;message:string;retryable:boolean;details:Record<string,unknown>|null};
 function responseHeaders(requestId:string,origin:string|null,env:Env):Headers {
@@ -53,6 +55,17 @@ async function handleRequest(request:Request,env:Env):Promise<Response> {
  if(path==="/readyz"&&(request.method==="GET"||request.method==="HEAD")) return handleReady(request,env);
  if(path==="/internal/v1/device-keys/events") return handleDeviceKeyEventsRequest(request,env);
  if(path==="/internal/v1/offline-lease/device-keys") return handleDeviceKeySyncRequest(request,env);
+ if(path==="/api/v1/session/activate") {
+  if(env.APP_ENV!=="local"||env.CUSTOMER_SESSION_LOCAL_ENABLED!=="true")
+   return errorResponse(request,env,503,"CANDIDATE_ROUTE_DISABLED","Customer session activation is a local-only candidate and is disabled by default.",false);
+  const candidate=await handleCustomerActivationRequest(request,env);
+  const headers=new Headers(candidate.headers);
+  const cors=responseHeaders(candidate.headers.get("x-request-id")??crypto.randomUUID(),request.headers.get("origin"),env);
+  cors.forEach((value,key) => {
+   if(key.startsWith("access-control-")) headers.set(key,value);
+  });
+  return new Response(candidate.body,{status:candidate.status,statusText:candidate.statusText,headers});
+ }
  if(path==="/api/v1/offline/download") {
   if(env.APP_ENV!=="local"||env.OFFLINE_LEASE_LOCAL_ENABLED!=="true")
    return errorResponse(request,env,503,"CANDIDATE_ROUTE_DISABLED","The Offline Lease stream-proxy experiment is local-only and disabled by default.",false);
