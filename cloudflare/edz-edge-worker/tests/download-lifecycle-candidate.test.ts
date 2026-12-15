@@ -131,6 +131,20 @@ describe("Direct R2 customer download lifecycle candidate — Miniflare D1 + moc
     expect(ls.reserveCalls).toBe(before);
   });
 
+  it("enforces the actual create body byte limit when Content-Length is absent", async () => {
+    const request = new Request("https://edge.test/api/v1/downloads", {
+      method:"POST",
+      headers:headers("idem_download_stream_oversized"),
+      body:" ".repeat(2049),
+    });
+    expect(request.headers.get("content-length")).toBeNull();
+    const before = ls.reserveCalls;
+    const response = await handleDownloadLifecycleCandidate(request,deps);
+    expect(response.status).toBe(413);
+    expect((await response.json() as {error:{code:string}}).error.code).toBe("INVALID_REQUEST");
+    expect(ls.reserveCalls).toBe(before);
+  });
+
   it("creates one reservation and signs a direct R2 URL only after the reservation succeeds", async () => {
     const response = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
       method:"POST",headers:headers("idem_download_0001"),body:JSON.stringify({version_id:versionId}),
@@ -146,6 +160,24 @@ describe("Direct R2 customer download lifecycle candidate — Miniflare D1 + moc
     expect(ls.reserveCalls).toBe(1);
     expect(signCalls).toBe(1);
   });
+  it("enforces the actual commit body byte limit when Content-Length is absent", async () => {
+    const request = new Request("https://edge.test/api/v1/downloads/res_download_e2e_0001/commit", {
+      method:"POST",
+      headers:{
+        Authorization:"Bearer "+token,
+        "X-OUMIJIA-Catalog-Client-Version":"1.2.3.4",
+        "Content-Type":"application/json",
+      },
+      body:" ".repeat(1025),
+    });
+    expect(request.headers.get("content-length")).toBeNull();
+    const before = ls.commitCalls;
+    const response = await handleDownloadLifecycleCandidate(request,deps);
+    expect(response.status).toBe(413);
+    expect((await response.json() as {error:{code:string}}).error.code).toBe("INVALID_REQUEST");
+    expect(ls.commitCalls).toBe(before);
+  });
+
   it("rejects oversized commit Content-Length before committing quota", async () => {
     const before = ls.commitCalls;
     const response = await handleDownloadLifecycleCandidate(new Request(
