@@ -415,13 +415,21 @@ class Hardening(LeaseBase):
             self._check(key, issued["payload"]["grant_id"], "nonce-state-03")
         self.assertEqual(ctx.exception.code, "LEASE_EXPIRED")
 
-    def test_device_proof_rejects_inactive_license(self):
+    def test_device_proof_rejects_revoked_license(self):
         key, _ = self._device_key()
         issued = self.issue()
         self.svc.db.execute("UPDATE licenses SET state='REVOKED'")
         with self.assertRaises(lease_mod.LeaseError) as ctx:
             self._check(key, issued["payload"]["grant_id"], "nonce-state-04")
         self.assertEqual(ctx.exception.code, "LICENSE_REVOKED")
+
+    def test_device_proof_rejects_expired_license(self):
+        key, _ = self._device_key()
+        issued = self.issue()
+        self.svc.db.execute("UPDATE licenses SET expires_at='2026-01-01T00:00:00Z'")
+        with self.assertRaises(lease_mod.LeaseError) as ctx:
+            self._check(key, issued["payload"]["grant_id"], "nonce-state-06")
+        self.assertEqual(ctx.exception.code, "LICENSE_EXPIRED")
 
     def test_device_proof_rejects_revoked_device_key(self):
         key, _ = self._device_key()
@@ -489,8 +497,9 @@ class Hardening(LeaseBase):
         public = Ed25519PublicKey.from_public_bytes(bytes.fromhex(self.authority.public_key_hex()))
         blocked, last_sequence = {}, 0
         for event in events:
-            signature = lease_mod._unb64url(event["signature"])
-            public.verify(signature, lease_mod.LeaseAuthority.revocation_message(event))
+            # Worker reference verification: signature over canonical fields,
+            # then event_id recomputed from those signed fields before dedupe.
+            lease_mod.LeaseAuthority.verify_revocation_event(self.authority.public_key_hex(), event)
             if event["event_id"] in blocked:
                 continue
             self.assertGreater(event["sequence"], last_sequence)
@@ -504,6 +513,31 @@ class Hardening(LeaseBase):
         for event in events:
             blocked.setdefault(event["event_id"], event["grant_id"])
         self.assertEqual(len(blocked), before)
+
+
+@unittest.skipUnless(HAVE_CRYPTO, "cryptography is not installed (requirements-license.txt)")
+class RevocationGolden(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = json.loads((ROOT / "contracts" / "revocation_event_v1_golden.json").read_text(encoding="utf-8"))
+        cls.event = cls.doc["event"]
+        cls.public = cls.doc["public_key_hex"]
+
+    def test_golden_event_verifies(self):
+        event = lease_mod.LeaseAuthority.verify_revocation_event(self.public, self.event)
+        self.assertEqual(event["event_id"], lease_mod.LeaseAuthority.revocation_event_id(event))
+
+    def test_tampered_event_id_cannot_be_a_new_event(self):
+        tampered = dict(self.event, event_id="rev_" + "0" * 64)
+        with self.assertRaises(lease_mod.LeaseError) as ctx:
+            lease_mod.LeaseAuthority.verify_revocation_event(self.public, tampered)
+        self.assertEqual(ctx.exception.code, "REVOCATION_EVENT_ID_MISMATCH")
+
+    def test_tampered_signed_field_rejected(self):
+        tampered = dict(self.event, reason="forged reason")
+        with self.assertRaises(lease_mod.LeaseError) as ctx:
+            lease_mod.LeaseAuthority.verify_revocation_event(self.public, tampered)
+        self.assertEqual(ctx.exception.code, "REVOCATION_EVENT_ID_MISMATCH")
 
 
 @unittest.skipUnless(HAVE_CRYPTO, "cryptography is not installed (requirements-license.txt)")

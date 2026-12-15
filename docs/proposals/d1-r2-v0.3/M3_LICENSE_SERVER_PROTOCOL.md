@@ -342,3 +342,12 @@ This is the single canonical description of the offline lease. It supersedes the
 - **Revocation contract (PROPOSED):** on revoke/rebind, Ubuntu appends a signed, ordered `revocation_events` row (`event_id` deterministic, monotonic `sequence`). The Worker verifies the signature, deduplicates by `event_id`, rejects out-of-order sequences, blocks the grant, and ACKs `{event_id, sequence, applied|duplicate}`. If the Worker has not received the event, the old device can keep using a still-valid lease until expiry (bounded by 72 h); instant revocation is **not** claimed.
 - **Nonce retention:** nonces only need to outlive the timestamp window (300 s Worker, 120 s device) plus request lifetime; cleanup defaults to 24 h and a replay after cleanup is still rejected by the timestamp check.
 - **Evidence boundary:** SQLite/Python prototype, Ed25519 via `requirements-license.txt`, run in CI. D1/Worker/Windows behavior remains PROPOSED or BLOCKED.
+
+### 14.1 Revocation event canonical form
+
+- **Identity fields** (signed and used for `event_id`): `grant_id, lease_id, license_id, device_hash, revoked_at, reason`. `sequence` is signed but excluded from the id.
+- **event_id rule:** \`rev_ + hex(SHA-256(UTF-8 of canonical JSON of those six fields, sorted keys, no whitespace))\`.
+- **Signature message:** LF-joined \`oumj-revocation1, grant_id, lease_id, license_id, device_hash, revoked_at, reason, sequence\` (UTF-8, no trailing LF), Ed25519.
+- **Worker obligation:** verify the signature AND recompute \`event_id\` with the same function before dedupe or ACK. A received \`event_id\` is never trusted. A tampered \`event_id\` or any tampered signed field fails with \`REVOCATION_EVENT_ID_MISMATCH\` (tested).
+- **Golden fixture:** \`contracts/revocation_event_v1_golden.json\` (RFC 8032 public test key; PUBLIC TEST VECTOR ONLY).
+- **Ordering:** strictly increasing \`sequence\`; duplicates are ACKed as \`duplicate\`; gaps are held until filled.

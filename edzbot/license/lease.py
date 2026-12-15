@@ -531,11 +531,45 @@ class LeaseAuthority:
 
     # ------------------------------------------------------------- revocation
     REVOCATION_DOMAIN = "oumj-revocation1"
+    REVOCATION_ID_FIELDS = ("grant_id", "lease_id", "license_id", "device_hash", "revoked_at", "reason")
+
+    @classmethod
+    def revocation_event_id(cls, event: dict) -> str:
+        """Deterministic id over the signed identity fields (sequence excluded).
+
+        Both the producer and the Worker MUST use this exact function: canonical
+        JSON (sorted keys, no whitespace, UTF-8) of REVOCATION_ID_FIELDS, then
+        SHA-256, prefixed with ``rev_``.
+        """
+        canonical = _canonical({name: event[name] for name in cls.REVOCATION_ID_FIELDS})
+        return "rev_" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     @classmethod
     def revocation_message(cls, event: dict) -> bytes:
         return "\n".join((cls.REVOCATION_DOMAIN, event["grant_id"], event["lease_id"], event["license_id"],
                           event["device_hash"], event["revoked_at"], event["reason"], str(event["sequence"]))).encode("utf-8")
+
+    @staticmethod
+    def verify_revocation_event(public_key_hex, event):
+        """Worker-side reference: verify the signature, then recompute event_id.
+
+        The received event_id is never trusted for dedupe before this check.
+        """
+        _, Ed25519PublicKey = _ed25519()
+        required = ("sequence", "event_id", *LeaseAuthority.REVOCATION_ID_FIELDS, "signature")
+        if not isinstance(event, dict) or any(name not in event for name in required):
+            raise LeaseError("REVOCATION_CLAIMS")
+        if type(event["sequence"]) is not int or event["sequence"] <= 0:
+            raise LeaseError("REVOCATION_CLAIMS")
+        expected_id = LeaseAuthority.revocation_event_id(event)
+        if not hmac.compare_digest(expected_id, event["event_id"]):
+            raise LeaseError("REVOCATION_EVENT_ID_MISMATCH")
+        try:
+            key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key_hex))
+            key.verify(_unb64url(event["signature"]), LeaseAuthority.revocation_message(event))
+        except Exception:
+            raise LeaseError("REVOCATION_SIGNATURE_INVALID") from None
+        return event
 
     def _append_revocation(self, grant_row, reason, now):
         """Inside a transaction: append one signed, ordered revocation event."""
@@ -543,7 +577,7 @@ class LeaseAuthority:
         event = {"sequence": sequence, "grant_id": grant_row["grant_id"], "lease_id": grant_row["lease_id"],
                  "license_id": grant_row["license_id"], "device_hash": grant_row["device_hash"],
                  "revoked_at": policy.iso(now), "reason": reason[:200]}
-        event_id = "rev_" + hashlib.sha256(_canonical({k: event[k] for k in ("grant_id", "lease_id", "license_id", "device_hash", "revoked_at", "reason")}).encode()).hexdigest()
+        event_id = self.revocation_event_id(event)
         signature = _b64url(self._private.sign(self.revocation_message(event)))
         self.db.execute("INSERT INTO revocation_events VALUES(?,?,?,?,?,?,?,?,?)",
                         (sequence, event_id, event["grant_id"], event["lease_id"], event["license_id"],
