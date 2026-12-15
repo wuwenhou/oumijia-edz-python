@@ -25,6 +25,11 @@ jobs:
         working-directory: cloudflare/edz-edge-worker
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Check Python runtime for local License Server HTTP integration
+        run: python3 --version
       - uses: actions/setup-node@v4
         with:
           node-version: 22

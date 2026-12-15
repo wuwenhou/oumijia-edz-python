@@ -1,0 +1,265 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import {
+  createDownloadLifecycleDependencies,
+  handleDownloadLifecycleCandidate,
+  type DownloadLifecycleDeps,
+} from "../src/downloads/lifecycle";
+
+const sha = "a".repeat(64);
+const sizeBytes = 1234;
+const versionId = "version_http_e2e_0001";
+const objectKey = "edz/sha256/aa/" + sha + ".edz";
+const accountId = "0123456789abcdef0123456789abcdef";
+const bucketName = "oumijia-http-test";
+const clientVersion = "1.2.3.4";
+
+type BackendBootstrap = { port: number; session_token: string; license_ref: string };
+type BackendProcess = {
+  child: ChildProcessWithoutNullStreams;
+  bootstrap: BackendBootstrap;
+  stop: () => Promise<void>;
+};
+
+async function startPythonLicenseServer(): Promise<BackendProcess> {
+  const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
+  const fixturePath = fileURLToPath(new URL("./fixtures/license_server_http_fixture.py", import.meta.url));
+  const child = spawn("python3", [fixturePath], {
+    cwd: repoRoot,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, PYTHONUNBUFFERED: "1" },
+  });
+
+  let stderr = "";
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderr = (stderr + chunk.toString("utf8")).slice(-4000);
+  });
+
+  const bootstrap = await new Promise<BackendBootstrap>((resolve, reject) => {
+    let settled = false;
+    let stdout = "";
+    const timeout = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill("SIGTERM");
+      reject(new Error("Local Python License Server did not become ready within 15 seconds. " + stderr));
+    }, 15000);
+
+    child.once("error", (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      reject(new Error("Unable to start python3 License Server fixture: " + error.message));
+    });
+    child.once("exit", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      reject(new Error("Python License Server exited before readiness (code " + code + "). " + stderr));
+    });
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      stdout += chunk.toString("utf8");
+      const newline = stdout.indexOf("\n");
+      if (newline < 0) return;
+      try {
+        const value = JSON.parse(stdout.slice(0, newline)) as BackendBootstrap;
+        if (!Number.isInteger(value.port) || value.port <= 0 || !value.session_token || !value.license_ref) {
+          throw new Error("Invalid local License Server bootstrap response.");
+        }
+        settled = true;
+        clearTimeout(timeout);
+        resolve(value);
+      } catch (error) {
+        settled = true;
+        clearTimeout(timeout);
+        reject(error);
+      }
+    });
+  });
+
+  return {
+    child,
+    bootstrap,
+    stop: async () => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      child.kill("SIGTERM");
+      await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    },
+  };
+}
+
+async function applySql(db: { prepare(sql: string): { run(): Promise<unknown> } }, statements: string[]) {
+  for (const statement of statements) await db.prepare(statement).run();
+}
+
+describe("Worker ↔ Python License Server real HTTP integration — local only", () => {
+  let mf: Miniflare;
+  let db: Awaited<ReturnType<Miniflare["getD1Database"]>>;
+  let backend: BackendProcess;
+  let deps: DownloadLifecycleDeps;
+
+  beforeAll(async () => {
+    backend = await startPythonLicenseServer();
+    mf = new Miniflare(convertV4MiniflareOptions({
+      script: 'export default { async fetch() { return new Response("ready"); } };',
+      modules: true,
+      compatibilityDate: "2026-12-15",
+      d1Databases: { DB: "worker-license-http-integration" },
+    }));
+    db = await mf.getD1Database("DB");
+
+    await applySql(db, [
+      "CREATE TABLE catalog_artifacts(catalog_artifact_id TEXT PRIMARY KEY,filename_original TEXT NOT NULL,lifecycle_state TEXT NOT NULL)",
+      "CREATE TABLE artifact_versions(version_id TEXT PRIMARY KEY,catalog_artifact_id TEXT NOT NULL,blob_id TEXT NOT NULL,sha256 TEXT NOT NULL,size_bytes INTEGER NOT NULL,version_state TEXT NOT NULL)",
+      "CREATE TABLE blob_objects(blob_id TEXT PRIMARY KEY,sha256 TEXT NOT NULL,size_bytes INTEGER NOT NULL,object_key TEXT NOT NULL,object_state TEXT NOT NULL,verified_sha256 TEXT,verified_size_bytes INTEGER)",
+      "CREATE TABLE source_locations(version_id TEXT NOT NULL,availability_state TEXT NOT NULL)",
+      "CREATE VIEW v_catalog_searchable AS SELECT ca.catalog_artifact_id,av.version_id,'product_download_01' AS product_id FROM catalog_artifacts ca JOIN artifact_versions av ON av.catalog_artifact_id=ca.catalog_artifact_id WHERE ca.lifecycle_state='ACTIVE' AND av.version_state='ACTIVE'",
+      "CREATE VIEW v_catalog_downloadable AS SELECT ca.catalog_artifact_id,av.version_id,'product_download_01' AS product_id FROM catalog_artifacts ca JOIN artifact_versions av ON av.catalog_artifact_id=ca.catalog_artifact_id JOIN blob_objects b ON b.blob_id=av.blob_id WHERE ca.lifecycle_state='ACTIVE' AND av.version_state='ACTIVE' AND b.object_state='AVAILABLE' AND b.verified_sha256=av.sha256 AND b.verified_size_bytes=av.size_bytes",
+      "CREATE TABLE customer_download_reservations(download_id TEXT PRIMARY KEY,reservation_id TEXT NOT NULL UNIQUE,license_ref TEXT NOT NULL,device_hash TEXT NOT NULL,version_id TEXT NOT NULL,idempotency_key TEXT NOT NULL,expected_sha256 TEXT NOT NULL,expected_size_bytes INTEGER NOT NULL,filename TEXT NOT NULL,state TEXT NOT NULL,expires_at TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,committed_sha256 TEXT,committed_size_bytes INTEGER,UNIQUE(license_ref,idempotency_key))",
+    ]);
+
+    await db.prepare("INSERT INTO catalog_artifacts VALUES(?,?,?)")
+      .bind("artifact_http_e2e_01", "integration-sample.edz", "ACTIVE").run();
+    await db.prepare("INSERT INTO blob_objects VALUES(?,?,?,?,?,?,?)")
+      .bind("blob_http_e2e_01", sha, sizeBytes, objectKey, "AVAILABLE", sha, sizeBytes).run();
+    await db.prepare("INSERT INTO artifact_versions VALUES(?,?,?,?,?,?)")
+      .bind(versionId, "artifact_http_e2e_01", "blob_http_e2e_01", sha, sizeBytes, "ACTIVE").run();
+
+    deps = createDownloadLifecycleDependencies({
+      DB: db as never,
+      SESSION_SIGNING_KEYS_JSON: JSON.stringify({ k1: "s".repeat(32) }),
+      LICENSE_SERVER_BASE_URL: "http://127.0.0.1:" + backend.bootstrap.port,
+      LICENSE_SERVER_HMAC_SECRET: "h".repeat(32),
+      R2_ACCOUNT_ID: accountId,
+      R2_BUCKET_NAME: bucketName,
+      R2_ACCESS_KEY_ID: "integration-test-access-key",
+      R2_SECRET_ACCESS_KEY: "integration-test-secret-key-not-real",
+    });
+  });
+
+  afterAll(async () => {
+    await mf?.dispose();
+    await backend?.stop();
+  });
+
+  function headers(idempotencyKey: string) {
+    return {
+      Authorization: "Bearer " + backend.bootstrap.session_token,
+      "X-OUMIJIA-Catalog-Client-Version": clientVersion,
+      "Idempotency-Key": idempotencyKey,
+      "Content-Type": "application/json",
+    };
+  }
+  function getHeaders() {
+    return {
+      Authorization: "Bearer " + backend.bootstrap.session_token,
+      "X-OUMIJIA-Catalog-Client-Version": clientVersion,
+    };
+  }
+
+  it("runs reserve → idempotent replay → direct-R2 URL → commit/replay → release → quota over real HTTP", async () => {
+    const created = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method: "POST",
+      headers: headers("http-e2e-reserve-0001"),
+      body: JSON.stringify({ version_id: versionId }),
+    }), deps);
+    expect(created.status).toBe(201);
+    const createdPayload = await created.json() as { data: Record<string, unknown>; error: unknown };
+    expect(createdPayload.error).toBeNull();
+    const firstId = String(createdPayload.data.download_id);
+    expect(firstId).toMatch(/^res_[A-Za-z0-9_-]{8,128}$/);
+    expect(createdPayload.data.state).toBe("DOWNLOADING");
+    const signedUrl = new URL(String(createdPayload.data.url));
+    expect(signedUrl.protocol).toBe("https:");
+    expect(signedUrl.hostname).toBe(accountId + ".r2.cloudflarestorage.com");
+    expect(createdPayload.data.expected_sha256).toBe(sha);
+    expect(createdPayload.data.expected_size_bytes).toBe(sizeBytes);
+
+    const replay = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method: "POST",
+      headers: headers("http-e2e-reserve-0001"),
+      body: JSON.stringify({ version_id: versionId }),
+    }), deps);
+    expect(replay.status).toBe(200);
+    expect((await replay.json() as { data: { download_id: string } }).data.download_id).toBe(firstId);
+
+    const refresh = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + firstId, {
+      method: "GET", headers: getHeaders(),
+    }), deps);
+    expect(refresh.status).toBe(200);
+    expect((await refresh.json() as { data: { download_id: string } }).data.download_id).toBe(firstId);
+
+    const commitBody = JSON.stringify({ sha256: sha, size_bytes: sizeBytes });
+    const commit = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + firstId + "/commit", {
+      method: "POST", headers: getHeaders(), body: commitBody,
+    }), deps);
+    expect(commit.status).toBe(200);
+    expect((await commit.json() as { data: { state: string } }).data.state).toBe("COMMITTED");
+
+    const commitReplay = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + firstId + "/commit", {
+      method: "POST", headers: getHeaders(), body: commitBody,
+    }), deps);
+    expect(commitReplay.status).toBe(200);
+    expect((await commitReplay.json() as { data: { state: string } }).data.state).toBe("COMMITTED");
+
+    const releaseCommitted = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + firstId, {
+      method: "DELETE", headers: getHeaders(),
+    }), deps);
+    expect(releaseCommitted.status).toBe(409);
+    expect((await releaseCommitted.json() as { error: { code: string } }).error.code).toBe("CANNOT_RELEASE_COMMITTED");
+
+    const second = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method: "POST",
+      headers: headers("http-e2e-reserve-0002"),
+      body: JSON.stringify({ version_id: versionId }),
+    }), deps);
+    expect(second.status).toBe(201);
+    const secondId = String((await second.json() as { data: { download_id: string } }).data.download_id);
+
+    const release = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + secondId, {
+      method: "DELETE", headers: getHeaders(),
+    }), deps);
+    expect(release.status).toBe(200);
+    expect((await release.json() as { data: { state: string } }).data.state).toBe("RELEASED");
+
+    const releaseReplay = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + secondId, {
+      method: "DELETE", headers: getHeaders(),
+    }), deps);
+    expect(releaseReplay.status).toBe(200);
+    expect((await releaseReplay.json() as { data: { state: string } }).data.state).toBe("RELEASED");
+
+    const commitReleased = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + secondId + "/commit", {
+      method: "POST", headers: getHeaders(), body: commitBody,
+    }), deps);
+    expect(commitReleased.status).toBe(409);
+    expect((await commitReleased.json() as { error: { code: string } }).error.code).toBe("RESERVATION_NOT_ACTIVE");
+
+    const third = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method: "POST",
+      headers: headers("http-e2e-reserve-0003"),
+      body: JSON.stringify({ version_id: versionId }),
+    }), deps);
+    expect(third.status).toBe(201);
+    const thirdId = String((await third.json() as { data: { download_id: string } }).data.download_id);
+    const thirdCommit = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + thirdId + "/commit", {
+      method: "POST", headers: getHeaders(), body: commitBody,
+    }), deps);
+    expect(thirdCommit.status).toBe(200);
+
+    const overQuota = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method: "POST",
+      headers: headers("http-e2e-reserve-0004"),
+      body: JSON.stringify({ version_id: versionId }),
+    }), deps);
+    expect(overQuota.status).toBe(429);
+    expect((await overQuota.json() as { error: { code: string } }).error.code).toBe("LIMIT_REACHED");
+
+    const mirror = await db.prepare(
+      "SELECT state,committed_sha256,committed_size_bytes FROM customer_download_reservations WHERE download_id=?",
+    ).bind(firstId).first<{ state: string; committed_sha256: string | null; committed_size_bytes: number | null }>();
+    expect(mirror).toEqual({ state: "COMMITTED", committed_sha256: sha, committed_size_bytes: sizeBytes });
+  });
+});
