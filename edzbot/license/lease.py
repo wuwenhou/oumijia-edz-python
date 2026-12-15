@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import sqlite3
 import time
@@ -89,6 +90,13 @@ SCHEMA = (
         revoked_at TEXT)""",
     "CREATE INDEX IF NOT EXISTS idx_grants_license ON license_grants(license_id, period_index, state)",
     "CREATE INDEX IF NOT EXISTS idx_credits_license ON download_credits(license_id, period_index)",
+    """CREATE TABLE IF NOT EXISTS worker_nonces(
+        nonce TEXT PRIMARY KEY,
+        seen_at TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS device_proof_nonces(
+        nonce TEXT PRIMARY KEY,
+        device_hash TEXT NOT NULL,
+        seen_at TEXT NOT NULL)""",
 )
 
 
@@ -125,7 +133,7 @@ def _canonical(value) -> str:
 
 
 class LeaseAuthority:
-    def __init__(self, path, *, kid, private_seed_hex=None, clock=time.time):
+    def __init__(self, path, *, kid, private_seed_hex=None, worker_secrets=None, clock=time.time):
         self.db = sqlite3.connect(path, isolation_level=None, timeout=30, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
@@ -133,6 +141,8 @@ class LeaseAuthority:
         self.db.execute("PRAGMA busy_timeout=30000")
         self.kid = kid
         self.clock = clock
+        # Worker-only shared secrets for authenticated close events (rotation: active + previous).
+        self.worker_secrets = dict(worker_secrets or {})
         Ed25519PrivateKey, _ = _ed25519()
         if private_seed_hex is None:
             raise LeaseError("MISSING_SIGNING_KEY", "private seed required on the License Server only")
@@ -179,14 +189,18 @@ class LeaseAuthority:
 
     # ------------------------------------------------------------- policy
     def plan_policy(self, plan):
-        """Single quota source: the shared plans table."""
+        """Single quota source: the shared plans table. Periods must be 30 days."""
         row = self.db.execute("SELECT * FROM plans WHERE plan=?", (plan,)).fetchone()
         if row is None:
             raise LeaseError("PLAN_NOT_CONFIGURED", plan)
+        if row["quota_window_seconds"] != policy.DEFAULT_PERIOD_SECONDS:
+            raise LeaseError("INVALID_PERIOD", {"plan": plan, "period_seconds": row["quota_window_seconds"]})
         return row["quota_limit"], row["quota_window_seconds"]
 
-    def configure_plan(self, plan, quota_limit, period_seconds):
+    def configure_plan(self, plan, quota_limit, period_seconds=policy.DEFAULT_PERIOD_SECONDS, *, allow_non_default_period=False):
         """Owner operation on the single plans table (VIP included); no second source."""
+        if period_seconds != policy.DEFAULT_PERIOD_SECONDS and not allow_non_default_period:
+            raise LeaseError("INVALID_PERIOD", {"period_seconds": period_seconds})
         with self.tx() as db:
             updated = db.execute("UPDATE plans SET quota_limit=?, quota_window_seconds=? WHERE plan=?",
                                  (quota_limit, period_seconds, plan)).rowcount
@@ -382,14 +396,47 @@ class LeaseAuthority:
         return {"charged": charged, "charged_count": len(charged), "credits_used": used,
                 "period_index": grant["period_index"]}
 
-    def close_grant(self, lease_id, summary):
-        """Authenticated Worker final summary. Only this releases unused credits.
+    @staticmethod
+    def worker_close_signature(secret: bytes, lease_id: str, timestamp: int, nonce: str, summary: dict) -> str:
+        """Canonical Worker close-event signature (HMAC-SHA256 hex).
+
+        Message = POST\\n/internal/v1/grants/{lease_id}/close\\n{timestamp}\\n{nonce}\\n{sha256(canonical summary)}
+        """
+        canonical = _canonical(summary)
+        body_sha = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        message = "\n".join(("POST", f"/internal/v1/grants/{lease_id}/close", str(int(timestamp)), nonce, body_sha))
+        return hmac.new(secret, message.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    def close_grant(self, lease_id, summary, *, timestamp, nonce, signature):
+        """Worker-authenticated final summary. Only this releases unused credits.
 
         ``summary`` = {grant_id, worker_ref, outstanding_d1_reservations,
                        downloads: [...], usage_summary_sha256}
+        The HMAC, timestamp window and one-time nonce are verified before any
+        evidence is trusted or any credit is released.
         """
+        if not self.worker_secrets:
+            raise LeaseError("WORKER_AUTH_NOT_CONFIGURED")
+        try:
+            timestamp = int(timestamp)
+        except (TypeError, ValueError):
+            raise LeaseError("INVALID_WORKER_AUTH") from None
+        if not isinstance(nonce, str) or not 8 <= len(nonce) <= 64:
+            raise LeaseError("INVALID_WORKER_AUTH")
+        if abs(self.clock() - timestamp) > 300:
+            raise LeaseError("WORKER_AUTH_STALE")
         if not isinstance(summary, dict):
             raise LeaseError("INVALID_CLOSE_EVIDENCE")
+        candidates = [self.worker_close_signature(
+            s if isinstance(s, bytes) else str(s).encode(), lease_id, timestamp, nonce, summary)
+            for s in self.worker_secrets.values()]
+        if not any(hmac.compare_digest(candidate, signature or "") for candidate in candidates):
+            raise LeaseError("WORKER_AUTH_INVALID")
+        with self.tx() as db:
+            try:
+                db.execute("INSERT INTO worker_nonces VALUES(?,?)", (nonce, policy.iso(self.clock())))
+            except sqlite3.IntegrityError:
+                raise LeaseError("WORKER_AUTH_REPLAY") from None
         downloads = summary.get("downloads") or []
         canonical = _canonical([{"download_id": d.get("download_id"), "sha256": d.get("sha256"),
                                  "size_bytes": d.get("size_bytes")} for d in downloads])
@@ -453,20 +500,39 @@ class LeaseAuthority:
             db.execute("INSERT INTO devices VALUES(?,?,?)", (new_device_hash, license_id, policy.iso(now)))
             db.execute("UPDATE sessions SET revoked_at=? WHERE license_id=? AND revoked_at IS NULL",
                        (policy.iso(now), license_id))
+            # Old device key and old grants are revoked; credits stay reserved until reconciliation.
+            db.execute("UPDATE device_keys SET revoked_at=? WHERE device_hash=? AND revoked_at IS NULL",
+                       (policy.iso(now), old_hash))
+            revoked_grants = db.execute("""UPDATE license_grants SET state='REVOKED'
+                WHERE license_id=? AND state IN ('ACTIVE','AWAITING_RECONCILIATION')""", (license_id,)).rowcount
             db.execute("INSERT INTO license_rebinds VALUES(?,?,?,?,?,?,?)",
                        ("rb_" + uuid.uuid4().hex, license_id, index, old_hash, new_device_hash, int(support_override), policy.iso(now)))
             self._audit("DEVICE_REBOUND", license_id=license_id, device_hash=new_device_hash,
-                        detail={"old_device_hash": old_hash, "period_index": index, "support_override": bool(support_override)})
-        return {"rebound": True, "device_hash": new_device_hash, "old_device_hash": old_hash, "period_index": index}
+                        detail={"old_device_hash": old_hash, "period_index": index, "support_override": bool(support_override),
+                                "revoked_grants": revoked_grants})
+        return {"rebound": True, "device_hash": new_device_hash, "old_device_hash": old_hash,
+                "period_index": index, "revoked_grants": revoked_grants}
 
     # ------------------------------------------------------------- device proof
-    def register_device_key(self, device_hash, public_key_hex):
+    def enroll_device_key(self, license_id, device_hash, public_key_hex, *, session_id):
+        """Bind a device public key only through an authenticated online session."""
         if not isinstance(public_key_hex, str) or len(public_key_hex) != 64 or any(c not in "0123456789abcdef" for c in public_key_hex):
             raise LeaseError("INVALID_DEVICE_KEY")
+        session = self.db.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+        if (session is None or session["revoked_at"] is not None
+                or session["license_id"] != license_id or session["device_hash"] != device_hash
+                or session["expires_at"] <= policy.iso(self.clock())):
+            raise LeaseError("UNAUTHORIZED_ENROLLMENT")
         with self.tx() as db:
+            existing = db.execute("SELECT * FROM device_keys WHERE device_hash=?", (device_hash,)).fetchone()
+            replaced = bool(existing and existing["public_key_hex"] != public_key_hex)
             db.execute("""INSERT INTO device_keys VALUES(?,?,?,NULL)
-                ON CONFLICT(device_hash) DO UPDATE SET public_key_hex=excluded.public_key_hex, created_at=excluded.created_at""",
+                ON CONFLICT(device_hash) DO UPDATE SET public_key_hex=excluded.public_key_hex,
+                created_at=excluded.created_at, revoked_at=NULL""",
                 (device_hash, public_key_hex, policy.iso(self.clock())))
+            self._audit("DEVICE_KEY_ENROLLED", device_hash=device_hash,
+                        detail={"license_id": license_id, "replaced": replaced, "session": session_id})
+        return {"enrolled": True, "replaced": replaced}
 
     @staticmethod
     def device_proof_message(grant_id, download_id, nonce, timestamp):
@@ -482,3 +548,34 @@ class LeaseAuthority:
             return True
         except Exception:
             return False
+
+    def check_device_proof(self, license_id, device_hash, grant_id, download_id, nonce, timestamp,
+                           signature_b64, *, now=None, max_skew=120):
+        """End-to-end device proof check: freshness, key, binding, signature, nonce replay."""
+        now = self.clock() if now is None else now
+        try:
+            timestamp = int(timestamp)
+        except (TypeError, ValueError):
+            raise LeaseError("INVALID_DEVICE_PROOF") from None
+        if abs(now - timestamp) > max_skew:
+            raise LeaseError("DEVICE_PROOF_STALE")
+        if not isinstance(nonce, str) or not 8 <= len(nonce) <= 64:
+            raise LeaseError("INVALID_DEVICE_PROOF")
+        row = self.db.execute("SELECT public_key_hex FROM device_keys WHERE device_hash=? AND revoked_at IS NULL",
+                              (device_hash,)).fetchone()
+        if row is None:
+            raise LeaseError("DEVICE_KEY_UNKNOWN")
+        grant = self.db.execute("SELECT * FROM license_grants WHERE grant_id=?", (grant_id,)).fetchone()
+        if grant is None or grant["license_id"] != license_id or grant["device_hash"] != device_hash:
+            raise LeaseError("GRANT_DEVICE_MISMATCH")
+        message = self.device_proof_message(grant_id, download_id, nonce, timestamp)
+        if not self.verify_device_proof(row["public_key_hex"], message, signature_b64):
+            raise LeaseError("DEVICE_PROOF_INVALID")
+        with self.tx() as db:
+            try:
+                db.execute("INSERT INTO device_proof_nonces VALUES(?,?,?)",
+                           (nonce, device_hash, policy.iso(now)))
+            except sqlite3.IntegrityError:
+                raise LeaseError("DEVICE_PROOF_REPLAY") from None
+        return True
+

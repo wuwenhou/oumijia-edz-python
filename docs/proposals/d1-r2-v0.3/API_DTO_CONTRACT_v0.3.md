@@ -309,3 +309,21 @@ Expiry and recovery: a cursor is invalid when it is expired, unknown, bound to a
 - Lease payload fields are opaque identifiers (`sub`, `dev`, `grant_id`, `lease_id`) plus plan/period/credit numbers; no Telegram chat/message IDs appear in it.
 - The Worker validates the lease signature (public key by `kid`), device binding, expiry, grant credits and replay before authorizing a download; the Windows counter is UX only.
 - Exact wire placement of the lease (request header vs body) is **PROPOSED** and must be frozen with AGENT-01 and AGENT-03 before integration.
+
+## 16. Offline lease v2 (M3, Issues #6/#7)
+
+- **Wire placement:** offline Worker download operations send the lease in the dedicated header
+  `X-OUMIJIA-Offline-Lease: oumj-lease1.<payload-b64url>.<signature-b64url>`.
+  The online `Authorization: Bearer <session_token>` stays for activation, renewal, rebind and other
+  server-authoritative account operations. Do not overload one header for both.
+- **Payload v2:** `v, typ, iss, aud, kid, sub, dev, plan, period_start, period_end, period_index,
+  grant_id, lease_id, credits_granted, iat, exp`. There is no `credits_remaining`: consumption is
+  recorded in Worker/D1 and reconciled to Ubuntu.
+- **Device proof:** `X-OUMIJIA-Device-Proof: <ed25519-signature-b64url>`,
+  `X-OUMIJIA-Device-Nonce`, `X-OUMIJIA-Device-Timestamp`; the signature covers
+  `oumj-device-proof1\n<grant_id>\n<download_id>\n<nonce>\n<timestamp>`. The Worker verifies the
+  registered device public key, a +/-120 s window and one-time nonce use in D1.
+  `dev` alone is not anti-clone proof.
+- **Golden vector:** `contracts/offline_lease_v2_golden.json` (schema_version 2; the earlier
+  `offline_lease_v1_golden.json` name was a versioning mistake and is renamed). It remains
+  **CANDIDATE / NOT FROZEN** until AGENT-01 and AGENT-03 ACK the exact claim bytes and proof rules.
