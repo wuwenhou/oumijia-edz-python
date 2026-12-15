@@ -148,7 +148,7 @@ export async function handleCustomerActivationRequest(
   if (request.method !== "POST") return jsonResponse(405, null, "METHOD_NOT_ALLOWED");
   try {
     const contentLength = request.headers.get("Content-Length");
-    if (contentLength && (!/^\\d+$/.test(contentLength) || Number(contentLength) > 4096)) {
+    if (contentLength && (!/^\d+$/.test(contentLength) || Number(contentLength) > 4096)) {
       return jsonResponse(413, null, "INVALID_REQUEST");
     }
     const input = parseRequest(await readBoundedText(request.body, 4096));
