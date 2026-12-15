@@ -349,3 +349,38 @@ CI Worker dùng pinned Backend commit `e40f80dbac484553abf7dc6265176df1c50998b2`
 - Chưa tích hợp CatalogClient vào Tool runtime, chưa tạo MSI tích hợp M3, chưa EPLAN acceptance test.
 
 **Việc tiếp theo:** (1) nhận Owner + Agent01/02 ACK cho item 4; (2) hoàn tất Windows 202 poller; (3) chạy controlled real R2 object/Range test trong non-production; (4) sau phê duyệt mới xem xét bật customer route và nối Tool runtime; (5) build/test MSI. Không bỏ qua bất kỳ bước change-control nào.
+
+
+---
+
+## 12. Kiểm thử R2 thật trong non-production — đã chuẩn bị workflow, chưa chạy
+
+Workflow riêng chỉ chạy thủ công:
+[.github/workflows/m3-r2-nonprod-e2e.yml](https://github.com/wuwenhou/oumijia-edz-python/blob/agent/m3-cloudflare-d1-workers-r2/.github/workflows/m3-r2-nonprod-e2e.yml)
+
+- Chỉ chạy bằng GitHub Actions workflow_dispatch.
+- Người vận hành phải xác nhận input confirm_nonproduction_bucket=true.
+- Bucket bắt buộc có tên bắt đầu bằng oumijia-m3-nonprod-.
+- Test tạo object giả, presign PUT, tải bằng GET, thử Range partial/resume, kiểm tra byte + SHA-256 rồi ký DELETE và xóa object.
+- Không deploy Worker, không chạy migration D1, không dùng production D1/R2.
+
+GitHub Actions Secrets cần Owner cấu hình (không gửi secret trong chat, không ghi secret vào repo):
+
+| Secret | Nội dung |
+|---|---|
+| OUMIJIA_M3_R2_NONPROD_ACCOUNT_ID | R2 account ID |
+| OUMIJIA_M3_R2_NONPROD_BUCKET_NAME | Bucket dedicated có prefix oumijia-m3-nonprod- |
+| OUMIJIA_M3_R2_NONPROD_ACCESS_KEY_ID | S3 access key chỉ dành cho bucket non-production |
+| OUMIJIA_M3_R2_NONPROD_SECRET_ACCESS_KEY | S3 secret tương ứng |
+
+**Chưa có secret/bucket được cấu hình và workflow thủ công chưa chạy.** CI thường chỉ xác minh TypeScript và ghi nhận 1 test R2 skipped.
+
+### Cập nhật Worker mới nhất sau khi chuẩn bị R2 E2E
+
+- Worker HEAD: d891b6c9c99e4cb3d15569f4315ed30ad3a59098.
+- Exact-head CI: [49566357147 PASS](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49566357147).
+- 29/30 test files PASS; 238/239 tests PASS; 1 R2 non-production test skipped do thiếu credentials.
+- TypeScript, migration-copy, Miniflare D1 migrations 0001–0006, M1 schema gate, snapshot write-barrier PASS.
+- Backend↔Worker local HTTP integration vẫn PASS.
+
+Việc tiếp theo để đóng cổng R2: Owner tạo dedicated non-production bucket + 4 GitHub secrets nêu trên, sau đó chạy manual workflow và gửi lại link run. Không chạy workflow với bucket production.
