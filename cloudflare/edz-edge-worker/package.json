@@ -4,9 +4,7 @@
   "version": "0.1.0",
   "description": "Local-first Cloudflare Worker for OUMIJIA EDZ Library v2",
   "type": "module",
-  "engines": {
-    "node": ">=20"
-  },
+  "engines": { "node": ">=22.19.0" },
   "scripts": {
     "dev": "wrangler dev --local",
     "db:migrate:local": "wrangler d1 migrations apply oumijia-edz-local --local",
@@ -17,12 +15,11 @@
     "check:local": "npm run check && npm run db:migrate:local && npm run test:snapshot-lock:local",
     "test:snapshot-lock:local": "node scripts/check-snapshot-lock-local.mjs"
   },
-  "dependencies": {
-    "aws4fetch": "1.0.20"
-  },
+  "dependencies": { "aws4fetch": "1.0.20" },
   "devDependencies": {
     "typescript": "5.7.3",
     "vitest": "2.1.8",
-    "wrangler": "4.173.1"
+    "wrangler": "4.173.1",
+    "miniflare": "5.20261208.1"
   }
 }
