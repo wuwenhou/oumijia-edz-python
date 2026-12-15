@@ -303,12 +303,9 @@ Expiry and recovery: a cursor is invalid when it is expired, unknown, bound to a
 - `HASH_MISMATCH` keeps the reservation `RESERVED` (no charge) so the client can retry;
   a terminal release is an explicit Worker action.
 
-## 15. Offline lease note (M3, Issue #7)
+## 15. Offline lease note
 
-- The offline lease is issued by the Ubuntu License Server and consumed through the Worker; it is not a customer-entered credential.
-- Lease payload fields are opaque identifiers (`sub`, `dev`, `grant_id`, `lease_id`) plus plan/period/credit numbers; no Telegram chat/message IDs appear in it.
-- The Worker validates the lease signature (public key by `kid`), device binding, expiry, grant credits and replay before authorizing a download; the Windows counter is UX only.
-- Exact wire placement of the lease (request header vs body) is **PROPOSED** and must be frozen with AGENT-01 and AGENT-03 before integration.
+Superseded by §16, the single canonical Lease v2 contract.
 
 ## 16. Offline lease v2 (M3, Issues #6/#7)
 
@@ -325,5 +322,5 @@ Expiry and recovery: a cursor is invalid when it is expired, unknown, bound to a
   registered device public key, a +/-120 s window and one-time nonce use in D1.
   `dev` alone is not anti-clone proof.
 - **Golden vector:** `contracts/offline_lease_v2_golden.json` (schema_version 2; the earlier
-  `offline_lease_v1_golden.json` name was a versioning mistake and is renamed). It remains
+  `offline_lease_v2_golden.json` name was a versioning mistake and is renamed). It remains
   **CANDIDATE / NOT FROZEN** until AGENT-01 and AGENT-03 ACK the exact claim bytes and proof rules.

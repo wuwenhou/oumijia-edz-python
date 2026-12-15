@@ -97,6 +97,16 @@ SCHEMA = (
         nonce TEXT PRIMARY KEY,
         device_hash TEXT NOT NULL,
         seen_at TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS revocation_events(
+        sequence INTEGER PRIMARY KEY,
+        event_id TEXT NOT NULL UNIQUE,
+        grant_id TEXT NOT NULL,
+        lease_id TEXT NOT NULL,
+        license_id TEXT NOT NULL,
+        device_hash TEXT NOT NULL,
+        revoked_at TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        signature TEXT NOT NULL)""",
 )
 
 
@@ -459,8 +469,11 @@ class LeaseAuthority:
         evidence = {"worker_ref": summary["worker_ref"], "outstanding_d1_reservations": 0,
                     "usage_summary_sha256": expected, "closed_by": "worker"}
         with self.tx() as db:
-            db.execute("""UPDATE license_grants SET state='CLOSED', closed_at=?, close_evidence=?
-                WHERE grant_id=?""", (policy.iso(self.clock()), _canonical(evidence), grant["grant_id"]))
+            changed = db.execute("""UPDATE license_grants SET state='CLOSED', closed_at=?, close_evidence=?
+                WHERE grant_id=? AND state<>'CLOSED'""",
+                (policy.iso(self.clock()), _canonical(evidence), grant["grant_id"])).rowcount
+            if changed != 1:
+                return {"state": "CLOSED", "replayed": True}
             self._audit("LEASE_CLOSED", license_id=grant["license_id"], device_hash=grant["device_hash"],
                         detail={"grant_id": grant["grant_id"], "worker_ref": summary["worker_ref"]})
         return {"state": "CLOSED", "replayed": False, "close_evidence": evidence}
@@ -476,7 +489,7 @@ class LeaseAuthority:
             db.execute("UPDATE license_grants SET state='REVOKED' WHERE grant_id=?", (grant["grant_id"],))
             self._audit("LEASE_REVOKED", license_id=grant["license_id"], device_hash=grant["device_hash"],
                         detail={"grant_id": grant["grant_id"], "reason": reason[:200]})
-        return True
+            return self._append_revocation(grant, reason, self.clock())
 
     # ------------------------------------------------------------- rebind
     def rebind_device(self, license_id, new_device_hash, *, support_override=False):
@@ -505,6 +518,9 @@ class LeaseAuthority:
                        (policy.iso(now), old_hash))
             revoked_grants = db.execute("""UPDATE license_grants SET state='REVOKED'
                 WHERE license_id=? AND state IN ('ACTIVE','AWAITING_RECONCILIATION')""", (license_id,)).rowcount
+            for grant in db.execute("""SELECT * FROM license_grants WHERE license_id=? AND state='REVOKED'
+                    AND lease_id NOT IN (SELECT lease_id FROM revocation_events)""", (license_id,)).fetchall():
+                self._append_revocation(grant, "device_rebind", now)
             db.execute("INSERT INTO license_rebinds VALUES(?,?,?,?,?,?,?)",
                        ("rb_" + uuid.uuid4().hex, license_id, index, old_hash, new_device_hash, int(support_override), policy.iso(now)))
             self._audit("DEVICE_REBOUND", license_id=license_id, device_hash=new_device_hash,
@@ -512,6 +528,42 @@ class LeaseAuthority:
                                 "revoked_grants": revoked_grants})
         return {"rebound": True, "device_hash": new_device_hash, "old_device_hash": old_hash,
                 "period_index": index, "revoked_grants": revoked_grants}
+
+    # ------------------------------------------------------------- revocation
+    REVOCATION_DOMAIN = "oumj-revocation1"
+
+    @classmethod
+    def revocation_message(cls, event: dict) -> bytes:
+        return "\n".join((cls.REVOCATION_DOMAIN, event["grant_id"], event["lease_id"], event["license_id"],
+                          event["device_hash"], event["revoked_at"], event["reason"], str(event["sequence"]))).encode("utf-8")
+
+    def _append_revocation(self, grant_row, reason, now):
+        """Inside a transaction: append one signed, ordered revocation event."""
+        sequence = self.db.execute("SELECT COALESCE(MAX(sequence),0)+1 FROM revocation_events").fetchone()[0]
+        event = {"sequence": sequence, "grant_id": grant_row["grant_id"], "lease_id": grant_row["lease_id"],
+                 "license_id": grant_row["license_id"], "device_hash": grant_row["device_hash"],
+                 "revoked_at": policy.iso(now), "reason": reason[:200]}
+        event_id = "rev_" + hashlib.sha256(_canonical({k: event[k] for k in ("grant_id", "lease_id", "license_id", "device_hash", "revoked_at", "reason")}).encode()).hexdigest()
+        signature = _b64url(self._private.sign(self.revocation_message(event)))
+        self.db.execute("INSERT INTO revocation_events VALUES(?,?,?,?,?,?,?,?,?)",
+                        (sequence, event_id, event["grant_id"], event["lease_id"], event["license_id"],
+                         event["device_hash"], event["revoked_at"], event["reason"], signature))
+        return dict(event, event_id=event_id, signature=signature)
+
+    def revocation_events(self, after_sequence=0):
+        """Signed Ubuntu -> Worker revocation events, ordered by sequence."""
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM revocation_events WHERE sequence>? ORDER BY sequence", (after_sequence,))]
+
+    def cleanup_nonces(self, max_age_seconds=86400):
+        """Retention: nonces only need to outlive the timestamp window (+/-300 s worker,
+        +/-120 s device proof) plus request lifetime. 24 h is a safe default; replaying
+        an older request is rejected by the timestamp check, not by the nonce table."""
+        cutoff = policy.iso(self.clock() - max_age_seconds)
+        with self.tx() as db:
+            worker_removed = db.execute("DELETE FROM worker_nonces WHERE seen_at<?", (cutoff,)).rowcount
+            device_removed = db.execute("DELETE FROM device_proof_nonces WHERE seen_at<?", (cutoff,)).rowcount
+        return {"worker_nonces_removed": worker_removed, "device_proof_nonces_removed": device_removed}
 
     # ------------------------------------------------------------- device proof
     def enroll_device_key(self, license_id, device_hash, public_key_hex, *, session_id):
@@ -568,6 +620,17 @@ class LeaseAuthority:
         grant = self.db.execute("SELECT * FROM license_grants WHERE grant_id=?", (grant_id,)).fetchone()
         if grant is None or grant["license_id"] != license_id or grant["device_hash"] != device_hash:
             raise LeaseError("GRANT_DEVICE_MISMATCH")
+        license_row = self._license(license_id)
+        if license_row["state"] == "REVOKED":
+            raise LeaseError("LICENSE_REVOKED")
+        if license_row["state"] == "EXPIRED" or (license_row["expires_at"] and license_row["expires_at"] <= policy.iso(now)):
+            raise LeaseError("LICENSE_EXPIRED")
+        if grant["state"] == "REVOKED":
+            raise LeaseError("LEASE_REVOKED")
+        if grant["state"] == "CLOSED":
+            raise LeaseError("LEASE_CLOSED")
+        if grant["expires_at"] <= policy.iso(now):
+            raise LeaseError("LEASE_EXPIRED")
         message = self.device_proof_message(grant_id, download_id, nonce, timestamp)
         if not self.verify_device_proof(row["public_key_hex"], message, signature_b64):
             raise LeaseError("DEVICE_PROOF_INVALID")

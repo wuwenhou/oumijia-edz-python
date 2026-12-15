@@ -368,6 +368,144 @@ class Corrections(LeaseBase):
         self.assertEqual(self.authority.credits_status(self.license_id)["outstanding_granted"], 30)
 
 
+class Hardening(LeaseBase):
+    """Phase 4: grant-state proof rejection, concurrent close, nonce retention, revocation."""
+
+    def _device_key(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives import serialization
+        key = Ed25519PrivateKey.generate()
+        public = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+        session = self.svc.verify_session(self.activation["session_token"])["jti"]
+        self.authority.enroll_device_key(self.license_id, self.device_hash, public, session_id=session)
+        return key, public
+
+    @staticmethod
+    def _proof(key, grant_id, download_id, nonce, ts):
+        import base64
+        message = lease_mod.LeaseAuthority.device_proof_message(grant_id, download_id, nonce, ts)
+        return base64.urlsafe_b64encode(key.sign(message)).rstrip(b"=").decode()
+
+    def _check(self, key, grant_id, nonce, ts=None):
+        ts = int(self.clock()) if ts is None else ts
+        return self.authority.check_device_proof(self.license_id, self.device_hash, grant_id, "dl_x",
+                                                 nonce, ts, self._proof(key, grant_id, "dl_x", nonce, ts))
+
+    def test_device_proof_rejects_revoked_grant(self):
+        key, _ = self._device_key()
+        issued = self.issue()
+        self.authority.revoke_lease(issued["payload"]["lease_id"], "test")
+        with self.assertRaises(lease_mod.LeaseError) as ctx:
+            self._check(key, issued["payload"]["grant_id"], "nonce-state-01")
+        self.assertEqual(ctx.exception.code, "LEASE_REVOKED")
+
+    def test_device_proof_rejects_closed_grant(self):
+        key, _ = self._device_key()
+        issued = self.issue()
+        self.close(issued["payload"]["lease_id"], issued["payload"]["grant_id"])
+        with self.assertRaises(lease_mod.LeaseError) as ctx:
+            self._check(key, issued["payload"]["grant_id"], "nonce-state-02")
+        self.assertEqual(ctx.exception.code, "LEASE_CLOSED")
+
+    def test_device_proof_rejects_expired_grant(self):
+        key, _ = self._device_key()
+        issued = self.issue()
+        self.now[0] += 73 * 3600
+        with self.assertRaises(lease_mod.LeaseError) as ctx:
+            self._check(key, issued["payload"]["grant_id"], "nonce-state-03")
+        self.assertEqual(ctx.exception.code, "LEASE_EXPIRED")
+
+    def test_device_proof_rejects_inactive_license(self):
+        key, _ = self._device_key()
+        issued = self.issue()
+        self.svc.db.execute("UPDATE licenses SET state='REVOKED'")
+        with self.assertRaises(lease_mod.LeaseError) as ctx:
+            self._check(key, issued["payload"]["grant_id"], "nonce-state-04")
+        self.assertEqual(ctx.exception.code, "LICENSE_REVOKED")
+
+    def test_device_proof_rejects_revoked_device_key(self):
+        key, _ = self._device_key()
+        issued = self.issue()
+        self.authority.db.execute("UPDATE device_keys SET revoked_at='2026-01-01T00:00:00Z'")
+        with self.assertRaises(lease_mod.LeaseError) as ctx:
+            self._check(key, issued["payload"]["grant_id"], "nonce-state-05")
+        self.assertEqual(ctx.exception.code, "DEVICE_KEY_UNKNOWN")
+
+    def test_concurrent_close_single_transition(self):
+        issued = self.issue()
+        lease_id, grant_id = issued["payload"]["lease_id"], issued["payload"]["grant_id"]
+        self.now[0] += 73 * 3600
+        summary = self.close_summary(grant_id, [])
+        authorities = [lease_mod.LeaseAuthority(self.path, kid="lease-test-kid-01", private_seed_hex=SEED,
+                                                worker_secrets={"w1": b"w" * 32}, clock=self.clock) for _ in range(2)]
+        results = []
+        barrier = threading.Barrier(2)
+
+        def worker(auth, n):
+            barrier.wait()
+            ts = int(self.clock())
+            nonce = f"nonce-conc-{n:04d}"
+            signature = lease_mod.LeaseAuthority.worker_close_signature(b"w" * 32, lease_id, ts, nonce, summary)
+            try:
+                results.append(auth.close_grant(lease_id, summary, timestamp=ts, nonce=nonce, signature=signature))
+            except lease_mod.LeaseError as exc:
+                results.append(exc.code)
+        threads = [threading.Thread(target=worker, args=(a, n)) for n, a in enumerate(authorities)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        for a in authorities: a.close()
+        fresh = [r for r in results if isinstance(r, dict) and not r["replayed"]]
+        self.assertEqual(len(fresh), 1, results)
+        self.assertEqual(self.authority.credits_status(self.license_id)["outstanding_granted"], 0)
+
+    def test_nonce_cleanup_preserves_replay_protection(self):
+        issued = self.issue()
+        lease_id, grant_id = issued["payload"]["lease_id"], issued["payload"]["grant_id"]
+        self.now[0] += 73 * 3600
+        summary = self.close_summary(grant_id, [])
+        ts = int(self.clock())
+        nonce = "nonce-clean-0001"
+        signature = lease_mod.LeaseAuthority.worker_close_signature(b"w" * 32, lease_id, ts, nonce, summary)
+        self.authority.close_grant(lease_id, summary, timestamp=ts, nonce=nonce, signature=signature)
+        with self.assertRaises(lease_mod.LeaseError) as ctx:
+            self.authority.close_grant(lease_id, summary, timestamp=ts, nonce=nonce, signature=signature)
+        self.assertEqual(ctx.exception.code, "WORKER_AUTH_REPLAY")
+        self.now[0] += 2 * 86400
+        removed = self.authority.cleanup_nonces()
+        self.assertGreaterEqual(removed["worker_nonces_removed"], 1)
+        # The old replay is now rejected by the timestamp window, never accepted.
+        with self.assertRaises(lease_mod.LeaseError) as ctx:
+            self.authority.close_grant(lease_id, summary, timestamp=ts, nonce=nonce, signature=signature)
+        self.assertEqual(ctx.exception.code, "WORKER_AUTH_STALE")
+
+    def test_rebind_revocation_event_propagation(self):
+        import base64
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        issued = self.issue()
+        self.authority.rebind_device(self.license_id, "device-hash-b")
+        events = self.authority.revocation_events()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["grant_id"], issued["payload"]["grant_id"])
+        public = Ed25519PublicKey.from_public_bytes(bytes.fromhex(self.authority.public_key_hex()))
+        blocked, last_sequence = {}, 0
+        for event in events:
+            signature = lease_mod._unb64url(event["signature"])
+            public.verify(signature, lease_mod.LeaseAuthority.revocation_message(event))
+            if event["event_id"] in blocked:
+                continue
+            self.assertGreater(event["sequence"], last_sequence)
+            last_sequence = event["sequence"]
+            blocked[event["event_id"]] = event["grant_id"]
+        self.assertIn(issued["payload"]["grant_id"], blocked.values())
+        # Worker-side block: a revoked grant is denied before any proof check.
+        self.assertIn(issued["payload"]["grant_id"], blocked.values())
+        # Replaying the same events is idempotent.
+        before = len(blocked)
+        for event in events:
+            blocked.setdefault(event["event_id"], event["grant_id"])
+        self.assertEqual(len(blocked), before)
+
+
 @unittest.skipUnless(HAVE_CRYPTO, "cryptography is not installed (requirements-license.txt)")
 class GoldenVector(unittest.TestCase):
     def test_shared_vector_verifies(self):

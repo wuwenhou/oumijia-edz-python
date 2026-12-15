@@ -294,9 +294,9 @@ Labels used: **IMPLEMENTED** (code + tests on this branch), **MOCK ONLY**, **PRO
 | Sync Agent event outbox | **IMPLEMENTED** with **MOCK ONLY** ingestion client |
 | Cache-fill transfer | **MOCK ONLY** adapter |
 | Worker -> Ubuntu ingress | **PROPOSED**; **NOT APPROVED FOR PRODUCTION** |
-| Quota tier/window, device rebinding, key persistence, offline grace | **OWNER DECISION** (not supplied) |
+| Quota tier/window, device rebinding, key persistence, offline grace | **OWNER DECISIONS v1 recorded in Issue #7** (30-day periods, FREE 30, VIP configured, one device, no raw key persistence, 72 h offline grace). Lease/quota status is canonical in §14. |
 
-## 12. Offline License Lease and download credits (Issue #7 policy)
+## 12. HISTORICAL: Offline License Lease notes (superseded by §14)
 
 Labels: **IMPLEMENTED** (`edzbot/license/lease.py` + `tests/test_offline_lease.py` on this branch, run with `requirements-license.txt`), **PROPOSED** (wire contract), **OWNER DECISION** (values beyond the FREE policy).
 
@@ -308,7 +308,7 @@ Labels: **IMPLEMENTED** (`edzbot/license/lease.py` + `tests/test_offline_lease.p
 - **Reconciliation (IMPLEMENTED):** `reconcile(lease_id, downloads)` is idempotent. The Worker records usage while Ubuntu is unavailable and reconciles later without double charging.
 - **Key rotation (PROPOSED):** `kid` selects the verification key; multiple public keys can be accepted during overlap; the active signing key rotates on the License Server only.
 - **Authority boundary:** the Windows counter is UX only; the Worker + D1 enforce authorization atomically, and Ubuntu issues/reconciles grants.
-- **Golden vector:** `contracts/offline_lease_v1_golden.json` uses the RFC 8032 test key (PUBLIC TEST ONLY; never configure it in production).
+- **Golden vector:** `contracts/offline_lease_v2_golden.json` uses the RFC 8032 test key (PUBLIC TEST ONLY; never configure it in production).
 - **Security signals (PROPOSED):** invalid signature, grant/account/device mismatch or replayed identifiers block the request and create auditable evidence; `SUSPICIOUS`/temporary `SUSPENDED` for investigation; permanent `REVOKED` is a server-side policy decision.
 
 ## 13. Lease corrections (Phase 2 Coordinator review)
@@ -324,3 +324,21 @@ Labels: **IMPLEMENTED** (`edzbot/license/lease.py` + `tests/test_offline_lease.p
 - **Two flows (PROPOSED):** online activation/renewal/rebind uses `session_token`; offline downloads use the dedicated `X-OUMIJIA-Offline-Lease` header plus device proof, with Worker/D1 authoritative and **no Ubuntu call per download**.
 - **Key rotation (PROPOSED):** 90-day target; old public keys stay on the Worker at least 7 days after the last lease under them; emergency retirement may interrupt still-valid leases and must be documented.
 - Evidence boundary: all lease tests are SQLite/Python prototype (Ed25519 via `requirements-license.txt`, installed in CI). No production deployment, real key or customer data.
+
+## 14. CANONICAL Lease v2 contract
+
+This is the single canonical description of the offline lease. It supersedes the details in §12 and the lease/quota status rows of §11.4.
+
+- **Token:** `oumj-lease1.<base64url(payload)>.<base64url(Ed25519-signature)>`; signature over the ASCII bytes `oumj-lease1.<payload>`, canonical unpadded Base64URL. Private key only on the License Server; verifiers hold public keys by `kid`.
+- **Payload v2:** `v, typ, iss, aud, kid, sub, dev, plan, period_start, period_end, period_index, grant_id, lease_id, credits_granted, iat, exp`. There is no mutable remaining counter. `exp = min(iat + 72h, period_end)`.
+- **Periods:** plan-configured 30-day windows anchored at the first successful activation (`licenses.activated_at`). FREE = 30 downloads; VIP = configured quota (0 or absent = DENY). One quota source: the `plans` table.
+- **Credit accounting (canonical):**
+  - `outstanding = SUM(credits_granted - credits_used)` over grants with `state IN ('ACTIVE','AWAITING_RECONCILIATION','REVOKED')` and the current `period_index`;
+  - `available = plan_quota - committed_usage(period) - outstanding`.
+  - Wall-clock expiry moves a grant to `AWAITING_RECONCILIATION`; it returns **no** credit. Only an authenticated Worker close (`CLOSED`) does.
+- **Usage rows:** `download_id` is unique; `period_index` is the grant's original period; replay is accepted only for identical evidence (SHA-256, size, license, device, period), otherwise `DOWNLOAD_ID_CONFLICT` plus audit.
+- **Worker close authentication:** HMAC-SHA256 over `POST\n/internal/v1/grants/{lease_id}/close\n{timestamp}\n{nonce}\n{sha256(canonical summary)}` with Worker-only secrets, +/-300 s window, one-time nonce, grant_id and canonical download-list binding, conditional single transition. No credit release on any failure.
+- **Device proof:** `oumj-device-proof1\ngrant_id\ndownload_id\nnonce\ntimestamp`, signed by a device-held Ed25519 key enrolled through an authenticated online session; Worker checks +/-120 s freshness, grant/device binding, non-revoked key and nonce replay. `dev` alone is not proof.
+- **Revocation contract (PROPOSED):** on revoke/rebind, Ubuntu appends a signed, ordered `revocation_events` row (`event_id` deterministic, monotonic `sequence`). The Worker verifies the signature, deduplicates by `event_id`, rejects out-of-order sequences, blocks the grant, and ACKs `{event_id, sequence, applied|duplicate}`. If the Worker has not received the event, the old device can keep using a still-valid lease until expiry (bounded by 72 h); instant revocation is **not** claimed.
+- **Nonce retention:** nonces only need to outlive the timestamp window (300 s Worker, 120 s device) plus request lifetime; cleanup defaults to 24 h and a replay after cleanup is still rejected by the timestamp check.
+- **Evidence boundary:** SQLite/Python prototype, Ed25519 via `requirements-license.txt`, run in CI. D1/Worker/Windows behavior remains PROPOSED or BLOCKED.
