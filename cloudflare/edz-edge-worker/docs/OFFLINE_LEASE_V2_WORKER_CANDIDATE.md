@@ -47,3 +47,25 @@ npm run db:migrate:local
 ```
 
 No account ID, production binding, secret, live D1/R2, route or deployment is configured.
+
+
+## Local route integration — 2026-12-15
+
+**Candidate route wiring is now present on the branch** (not deployed):
+- `POST /internal/v1/offline-lease/device-keys`: Backend-to-Worker device-key registration, guarded by the internal HMAC verifier and D1 one-time nonce.
+- `POST /api/v1/offline/download`: client submits only `version_id` and stable `download_id`; Worker resolves the active/recorded/available version and canonical SHA-addressed object key from D1. Client-supplied R2 keys are rejected. Worker verifies Lease + Device Proof, reserves credit in D1 and proxies the private R2 stream.
+- Catalog search/snapshot routes remain fail-closed. No customer session route was enabled by this change.
+
+**Miniflare integration evidence** — GitHub Actions run [49531070314](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49531070314), exact branch head `b379585962943ac3b25684a4564d934c67ba77c5`:
+- TypeScript, migration check and Vitest: 26 files / 211 tests passed.
+- The new E2E test used local Miniflare D1 and R2, applied migrations 0003 and 0004, seeded a private R2 object, sent a valid signed Lease and Device Proof, registered the device key over HMAC, completed 30 distinct downloads and verified returned bytes, denied same-`download_id` replay, then raced two operations for the last credit and asserted exactly one winner.
+- Full local migration application and the existing local D1 snapshot-barrier/internal-nonce conformance check passed.
+- The E2E fixture creates the minimal catalogue table shape needed for server-side version-to-object resolution; it is not a full production dataset or deployed catalogue.
+
+### Explicit remaining gates
+
+1. Backend outbound HMAC sender/outbox is not implemented; the Worker accepts authenticated key sync, but Backend enrollment does not yet push to it automatically.
+2. Revocation ingress/ACK remains disabled pending owner approval of the signed revocation `kid` rule and coordinated new golden vector.
+3. Range/resume is not implemented; Range requests return 416. Interrupted STREAMING reservations fail closed and require a future audited recovery action.
+4. Windows AGENT-01 commit `aa59cf6` is still local/unpushed and therefore not independently inspectable; no cross-language Windows E2E can be claimed.
+5. No Cloudflare production account resources, D1/R2 bindings, production secrets or customer route deployment were touched. No merge or release is authorized.

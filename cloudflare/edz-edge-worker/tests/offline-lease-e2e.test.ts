@@ -227,5 +227,8 @@ describe("Offline Lease real local D1 + R2 route", () => {
     const grant = await db.prepare("SELECT credits_granted FROM offline_lease_grants WHERE grant_id=?")
       .bind("grant_e2e_0001").first<{ credits_granted: number }>();
     expect(grant?.credits_granted).toBe(30);
+    console.log(
+      "OFFLINE_LEASE_E2E_PASS: device-key HMAC sync + replay denial; 30 unique D1-committed downloads streamed from private local R2; duplicate download_id denied; final-credit race winners=1 denied=1; returned bytes SHA-256/size verified.",
+    );
   });
 });
