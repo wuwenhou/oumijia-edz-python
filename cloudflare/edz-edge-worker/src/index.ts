@@ -1,8 +1,9 @@
 import type { CatalogD1Database,D1Statement } from "./catalog/repository";
 import { handleDeviceKeySyncRequest,handleOfflineDownloadRequest,type OfflineLeaseHttpEnv } from "./offline-lease/http";
+import { handleDeviceKeyEventsRequest } from "./device-keys/http";
 interface D1PreparedStatement extends D1Statement {first<T=Record<string,unknown>>():Promise<T|null>;}
 interface D1Database extends CatalogD1Database {prepare(query:string):D1PreparedStatement;}
-interface Env extends OfflineLeaseHttpEnv {APP_ENV?:string;ALLOWED_ORIGIN?:string;DB?:D1Database;EDZ_BUCKET?:OfflineLeaseHttpEnv["EDZ_BUCKET"];}
+interface Env extends OfflineLeaseHttpEnv {APP_ENV?:string;ALLOWED_ORIGIN?:string;DB?:D1Database;EDZ_BUCKET?:OfflineLeaseHttpEnv["EDZ_BUCKET"];INTERNAL_HMAC_KEYS_JSON?:string;}
 type ApiError={code:string;message:string;retryable:boolean;details:Record<string,unknown>|null};
 function responseHeaders(requestId:string,origin:string|null,env:Env):Headers {
  const headers=new Headers({"content-type":"application/json; charset=utf-8","cache-control":"no-store",
@@ -10,7 +11,7 @@ function responseHeaders(requestId:string,origin:string|null,env:Env):Headers {
  if(origin&&env.ALLOWED_ORIGIN&&origin===env.ALLOWED_ORIGIN) {
   headers.set("access-control-allow-origin",origin);
   headers.set("access-control-allow-methods","GET, HEAD, POST, OPTIONS");
-  headers.set("access-control-allow-headers","Content-Type, X-OUMIJIA-Catalog-Client-Version, Idempotency-Key, Authorization, X-OUMIJIA-Offline-Lease, X-OUMIJIA-Device-Proof, X-OUMIJIA-Device-Nonce, X-OUMIJIA-Device-Timestamp, X-OUMIJIA-Timestamp, X-OUMIJIA-Nonce, X-OUMIJIA-Signature");
+  headers.set("access-control-allow-headers","Content-Type, X-OUMIJIA-Catalog-Client-Version, Idempotency-Key, Authorization, X-OUMIJIA-Offline-Lease, X-OUMIJIA-Device-Proof, X-OUMIJIA-Device-Nonce, X-OUMIJIA-Device-Timestamp, X-OUMIJIA-Timestamp, X-OUMIJIA-Nonce, X-OUMIJIA-Signature, X-OUMIJIA-Kid");
   headers.set("access-control-max-age","600");
  }
  return headers;
@@ -41,6 +42,7 @@ async function handleRequest(request:Request,env:Env):Promise<Response> {
  if(path==="/healthz"&&(request.method==="GET"||request.method==="HEAD"))
   return jsonResponse(request,env,200,{status:"ok",service:"oumijia-edz-edge-api",environment:env.APP_ENV??"unknown"});
  if(path==="/readyz"&&(request.method==="GET"||request.method==="HEAD")) return handleReady(request,env);
+ if(path==="/internal/v1/device-keys/events") return handleDeviceKeyEventsRequest(request,env);
  if(path==="/internal/v1/offline-lease/device-keys") return handleDeviceKeySyncRequest(request,env);
  if(path==="/api/v1/offline/download") return handleOfflineDownloadRequest(request,env);
  if(request.method!=="GET"&&request.method!=="HEAD")
