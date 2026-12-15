@@ -9,7 +9,9 @@ const encoder = new TextEncoder();
 
 async function applySqlStatements(db: { prepare(sql: string): { run(): Promise<unknown> } }, source: string): Promise<void> {
   const statements = source
-    .replace(/--[^\\n]*/g, "")
+    .split("\n")
+    .filter((line) => !line.trimStart().startsWith("--"))
+    .join("\n")
     .split(";")
     .map((statement) => statement.trim())
     .filter(Boolean);
