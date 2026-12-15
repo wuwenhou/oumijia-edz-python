@@ -77,7 +77,7 @@ describe("Backend device-key batch inbox — Miniflare D1", () => {
   afterAll(async () => { await mf?.dispose(); });
 
   it("verifies the shared Backend HMAC known-answer vector exactly", async () => {
-    const vector = JSON.parse(readFileSync(new URL("../../../contracts/m3/device_key_outbox_hmac_v1.json", import.meta.url), "utf8"));
+    const vector = JSON.parse(readFileSync(new URL("./fixtures/device_key_outbox_hmac_v1.json", import.meta.url), "utf8"));
     const body = encoder.encode(vector.body_utf8);
     const digest = await hex(await crypto.subtle.digest("SHA-256", body));
     expect(digest).toBe(vector.body_sha256_hex);
