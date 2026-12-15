@@ -49,6 +49,7 @@ async function sha256Hex(bytes: Uint8Array): Promise<string> {
 }
 async function eventIdMatches(event: DeviceKeyEvent): Promise<boolean> {
   const identity = {
+    license_id: event.license_id,
     device_hash: event.device_hash,
     action: event.action,
     public_key_hex: event.public_key_hex,

@@ -30,8 +30,8 @@ Status: implemented on the Cloudflare branch for local Miniflare/D1 only. The en
 An ENROLL or REVOKE event must include `license_id`, copied from Backend's authenticated online-session binding `(license_id, device_hash) → public_key`; Worker never accepts the mapping from customer routes. REVOKE has `public_key_hex: null`. Batch size is 1–50.
 
 The Worker recomputes the deterministic ID:
-`dk_ + first 32 lowercase hex of SHA-256(canonical UTF-8 JSON({device_hash, action, public_key_hex, revision}))`.
-This matches Backend `DeviceKeyEvent`; `license_id` is trusted binding metadata and deliberately not part of the event identity.
+`dk_ + first 32 lowercase hex of SHA-256(canonical UTF-8 JSON({license_id, device_hash, action, public_key_hex, revision}))`.
+The object is canonical-sorted JSON (Python `json.dumps(sort_keys=True, separators=(",", ":"))` semantics, UTF-8). `license_id` is part of event identity so IDs are scoped to the authenticated license/device binding; this matches Backend `DeviceKeyEvent` on commit `b5e13883505b5a3dd1fe6c129658f0f67480ce0d`.
 
 ## Response
 
@@ -50,6 +50,6 @@ Only exact event replay returns DUPLICATE. A different event for the same `(lice
 ## Gating
 
 - This endpoint is internal-only and is not a customer route. `src/index.ts` registers only this internal endpoint; existing catalogue/session routes remain fail-closed.
-- Backend currently needs to include trusted `license_id` in each batch event and unwrap `data.acks`; the currently reported AGENT-02 commit `d4f048b` does not yet include that field or parse the Worker envelope. Until Backend updates and its golden vector/transport test is updated, the service-to-service channel is **not yet cross-agent accepted**.
+- AGENT-02 Backend commit `b5e13883505b5a3dd1fe6c129658f0f67480ce0d` now includes trusted `license_id`, unwraps `data.acks`, sends `X-OUMIJIA-Kid`, uses `public_key_hex: null` for REVOKE, and carries the refreshed HMAC body vector. Worker validation and tests must use the same `event_id` identity formula including `license_id`; this exact point is covered by the cross-agent identity regression test. Backend's 13/13 tests are mock-Worker tests, not a live request to Cloudflare.
 - This event inbox handles device-key ENROLL/REVOKE. It does not enable the separate signed revocation-event v2 stream. Revocation `kid` v2 remains gated on owner + Backend + Windows ACK of one versioned golden vector.
 - HMAC secrets, real customer keys and production D1/R2 are not configured. No deploy or customer route activation.

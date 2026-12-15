@@ -19,7 +19,7 @@ async function hex(bytes: ArrayBuffer | Uint8Array): Promise<string> {
   return [...value].map((v) => v.toString(16).padStart(2, "0")).join("");
 }
 async function eventId(action: "ENROLL" | "REVOKE", publicKey: string | null, revision: number): Promise<string> {
-  const identity = { device_hash: deviceHash, action, public_key_hex: publicKey, revision };
+  const identity = { license_id: licenseId, device_hash: deviceHash, action, public_key_hex: publicKey, revision };
   return "dk_" + (await hex(await crypto.subtle.digest("SHA-256", encoder.encode(canonicalJson(identity))))).slice(0, 32);
 }
 async function signRequest(body: string, nonce: string, timestamp = Math.floor(Date.now() / 1000), useBadSignature = false) {
@@ -89,6 +89,10 @@ describe("Backend device-key batch inbox — Miniflare D1", () => {
     expect(await hex(await crypto.subtle.sign("HMAC", key, canonicalInternalHmacInput(
       vector.method, vector.path, String(vector.timestamp), vector.nonce, digest,
     )))).toBe(vector.signature_hex);
+  });
+
+  it("matches Backend event identity with the authenticated license binding", async () => {
+    expect(await eventId("ENROLL", publicKey1, 1)).toBe("dk_8eff7592ae98c742b9d05af8d2048f48");
   });
 
   it("applies ENROLL once and returns stable APPLIED/DUPLICATE ACKs", async () => {
