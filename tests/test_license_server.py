@@ -276,3 +276,66 @@ class ChargeIntegrity(LicenseBase):
         # same reservation, correct values, retried later
         self.svc.commit(row["reservation_id"], self.claims["dev"], "a" * 64, 1000)
         self.assertEqual(self.svc.db.execute("SELECT count(*) FROM quota_events").fetchone()[0], 1)
+
+class ReservationTerminalRace(LicenseBase):
+    """Concurrent commit/release requests must resolve to one terminal state."""
+
+    def test_commit_release_race_has_exactly_one_terminal_winner(self):
+        row = self.svc.reserve(self.claims, "race-version", "race-idem-0001", "a" * 64, 1000)
+        peers = [
+            LicenseService(self.path, pepper=self.pepper, token_secrets={"k1": self.secret}, clock=self.clock)
+            for _ in range(2)
+        ]
+        barrier = threading.Barrier(2)
+        results = []
+        results_lock = threading.Lock()
+
+        def attempt(name, operation, service):
+            barrier.wait()
+            try:
+                value = operation(service)
+                result = (name, "WIN", value["state"], None)
+            except LicenseError as exc:
+                result = (name, "LOSE", None, exc.code)
+            with results_lock:
+                results.append(result)
+
+        threads = [
+            threading.Thread(
+                target=attempt,
+                args=("commit", lambda svc: svc.commit(row["reservation_id"], self.claims["dev"], "a" * 64, 1000), peers[0]),
+            ),
+            threading.Thread(
+                target=attempt,
+                args=("release", lambda svc: svc.release(row["reservation_id"], self.claims["dev"], "race_cancel"), peers[1]),
+            ),
+        ]
+        try:
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        finally:
+            for service in peers:
+                service.close()
+
+        self.assertEqual(len(results), 2)
+        winners = [result for result in results if result[1] == "WIN"]
+        losers = [result for result in results if result[1] == "LOSE"]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(len(losers), 1)
+
+        final = self.svc.db.execute(
+            "SELECT state FROM reservations WHERE reservation_id=?", (row["reservation_id"],)
+        ).fetchone()["state"]
+        self.assertEqual(final, winners[0][2])
+        charges = self.svc.db.execute(
+            "SELECT count(*) FROM quota_events WHERE reservation_id=?", (row["reservation_id"],)
+        ).fetchone()[0]
+        if final == "COMMITTED":
+            self.assertEqual(losers[0][3], "CANNOT_RELEASE_COMMITTED")
+            self.assertEqual(charges, 1)
+        else:
+            self.assertEqual(final, "RELEASED")
+            self.assertEqual(losers[0][3], "RESERVATION_NOT_ACTIVE")
+            self.assertEqual(charges, 0)
