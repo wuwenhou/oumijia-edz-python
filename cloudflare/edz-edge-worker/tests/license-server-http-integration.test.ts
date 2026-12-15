@@ -232,6 +232,22 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
     expect((activationBody.data as unknown as Record<string, unknown>).quota_limit).toBeUndefined();
     customerSessionToken = activationBody.data.session_token;
 
+    const oversizedActivation = await worker.fetch(new Request("https://edge.test/api/v1/session/activate", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": "4097",
+        "X-OUMIJIA-Catalog-Client-Version": clientVersion,
+      },
+      body: JSON.stringify({
+        license_key: backend.bootstrap.license_key,
+        device_id: backend.bootstrap.device_id,
+        client_version: clientVersion,
+      }),
+    }), workerEnv as never);
+    expect(oversizedActivation.status).toBe(413);
+    expect((await oversizedActivation.json() as { error: { code: string } }).error.code).toBe("INVALID_REQUEST");
+
     const invalidLicense = await worker.fetch(new Request("https://edge.test/api/v1/session/activate", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-OUMIJIA-Catalog-Client-Version": clientVersion },

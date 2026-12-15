@@ -18,6 +18,41 @@ type ActivationDto = {
 
 const encoder = new TextEncoder();
 
+async function readBoundedText(
+  stream: ReadableStream<Uint8Array> | null,
+  maxBytes: number,
+): Promise<string> {
+  if (!stream) return "";
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const next = await reader.read();
+      if (next.done) break;
+      total += next.value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw Object.assign(new Error("INVALID_REQUEST"), { code: "INVALID_REQUEST", status: 413 });
+      }
+      chunks.push(next.value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw Object.assign(new Error("INVALID_REQUEST"), { code: "INVALID_REQUEST", status: 400 });
+  }
+}
+
 function jsonResponse(status: number, data: unknown, code: string | null = null, retryable = false): Response {
   const id = crypto.randomUUID();
   const ok = status >= 200 && status < 300;
@@ -112,7 +147,11 @@ export async function handleCustomerActivationRequest(
 ): Promise<Response> {
   if (request.method !== "POST") return jsonResponse(405, null, "METHOD_NOT_ALLOWED");
   try {
-    const input = parseRequest(await request.text());
+    const contentLength = request.headers.get("Content-Length");
+    if (contentLength && (!/^\\d+$/.test(contentLength) || Number(contentLength) > 4096)) {
+      return jsonResponse(413, null, "INVALID_REQUEST");
+    }
+    const input = parseRequest(await readBoundedText(request.body, 4096));
     const headerVersion = request.headers.get("X-OUMIJIA-Catalog-Client-Version") ?? "";
     try { compareCanonicalClientVersions(input.client_version, input.client_version); }
     catch (error) {
@@ -174,8 +213,14 @@ export async function handleCustomerActivationRequest(
     }
 
     let payload: unknown;
-    try { payload = await upstream.json(); }
-    catch { return jsonResponse(503, null, "TEMPORARILY_UNAVAILABLE", true); }
+    try {
+      const rawPayload = await readBoundedText(upstream.body, 16384);
+      payload = JSON.parse(rawPayload);
+    } catch (error) {
+      const failure = error as { status?: number };
+      if (failure?.status === 413) return jsonResponse(503, null, "TEMPORARILY_UNAVAILABLE", true);
+      return jsonResponse(503, null, "TEMPORARILY_UNAVAILABLE", true);
+    }
     if (!upstream.ok) {
       const code = (payload as { error?: { code?: string } })?.error?.code ?? "UPSTREAM_ERROR";
       const mapped = mapActivationError(code);
