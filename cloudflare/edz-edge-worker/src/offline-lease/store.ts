@@ -145,7 +145,7 @@ export async function reserveOfflineDownload(
   const statements = [
     db.prepare(
       "UPDATE offline_downloads SET state='RELEASED',failure_code='RESERVATION_EXPIRED' " +
-      "WHERE grant_id=? AND state IN ('RESERVED','STREAMING') AND reservation_expires_at<=?",
+      "WHERE grant_id=? AND state='RESERVED' AND reservation_expires_at<=?",
     ).bind(grant.grant_id, now),
     db.prepare("DELETE FROM offline_device_proof_nonces WHERE expires_at<=?").bind(now),
     db.prepare(
@@ -358,7 +358,7 @@ export async function buildGrantCloseSummary(
   const now = input.nowSeconds ?? Math.floor(Date.now() / 1000);
   const result = await db.batch([
     db.prepare(
-      "UPDATE offline_downloads SET state='RELEASED',failure_code='RESERVATION_EXPIRED' WHERE grant_id=? AND state IN ('RESERVED','STREAMING') AND reservation_expires_at<=?",
+      "UPDATE offline_downloads SET state='RELEASED',failure_code='RESERVATION_EXPIRED' WHERE grant_id=? AND state='RESERVED' AND reservation_expires_at<=?",
     ).bind(input.grantId,now),
     db.prepare("SELECT grant_id FROM offline_lease_grants WHERE grant_id=?").bind(input.grantId),
     db.prepare(

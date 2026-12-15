@@ -106,6 +106,8 @@ describe("Offline Lease D1 reservation candidate",()=>{
     expect(db.batches).toHaveLength(2);
     const reserveBatch=db.batches[1];
     expect(reserveBatch).toHaveLength(5);
+    expect(reserveBatch[0].sql).toContain("state='RESERVED'");
+    expect(reserveBatch[0].sql).not.toContain("state IN");
     expect(reserveBatch[0].sql).toContain("reservation_expires_at<=?");
     expect(reserveBatch[2].sql).toContain("ON CONFLICT(nonce) DO NOTHING");
     expect(reserveBatch[3].sql).toContain("COUNT(*)");

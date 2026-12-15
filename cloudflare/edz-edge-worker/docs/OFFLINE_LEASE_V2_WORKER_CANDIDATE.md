@@ -30,7 +30,7 @@ Against Backend commit `32ac1b3797c16f874da6254e72e31979aced68a7`:
 2. Revocation ingress/ACK and outbound grant-close scheduler/routes are not registered.
 3. Catalogue resolution of asset metadata/object key must happen server-side; never accept an R2 key directly from the client.
 4. Fake-D1 tests verify SQL/batch construction; concurrent real Miniflare D1 quota-race E2E and local R2 binding E2E remain outstanding. D1 batches are ordered atomic SQLite transactions, but this candidate has not yet tested race behavior against local D1.
-5. Range/resume behavior and R2 stream integration need real local binding tests before route registration.
+5. Range/resume behavior and R2 stream integration need real local binding tests before route registration. `STREAMING` rows are deliberately not auto-expired: a Worker process crash may leave a grant blocked until an audited recovery path is added; this is fail-closed and can temporarily strand credits.
 
 ## R2 choice
 
