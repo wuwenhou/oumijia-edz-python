@@ -33,7 +33,7 @@ def main() -> None:
         )
         service.create_plan("FREE", quota_limit=2, quota_window_seconds=86400)
         license_ref = service.create_license(
-            "OUMIJ-AAAA-BBBB-CCCC-DDDD",
+            "OUMJ-AAAA-BBBB-CCCC-DDDD",
             plan="FREE",
             license_id="lic_worker_http_e2e",
         )
@@ -43,7 +43,7 @@ def main() -> None:
             print(json.dumps({
                 "port": port,
                 "license_ref": license_ref,
-                "license_key": "OUMIJ-AAAA-BBBB-CCCC-DDDD",
+                "license_key": "OUMJ-AAAA-BBBB-CCCC-DDDD",
                 "device_id": "worker-http-integration-device-0001",
             }), flush=True)
             stop.wait()
