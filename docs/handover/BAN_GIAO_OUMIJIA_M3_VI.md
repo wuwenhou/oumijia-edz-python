@@ -384,3 +384,60 @@ GitHub Actions Secrets cần Owner cấu hình (không gửi secret trong chat, 
 - Backend↔Worker local HTTP integration vẫn PASS.
 
 Việc tiếp theo để đóng cổng R2: Owner tạo dedicated non-production bucket + 4 GitHub secrets nêu trên, sau đó chạy manual workflow và gửi lại link run. Không chạy workflow với bucket production.
+
+
+---
+
+## 13. Cập nhật mới — Windows poller PASS, Worker body-limit PASS, catalog snapshot vẫn bị chặn
+
+**Dữ liệu xác minh mới nhất: 15/12/2026.** Phần này supersede các snapshot cũ khi có khác biệt.
+
+### Remote HEAD và CI
+
+| Workstream | Branch HEAD | Exact-head CI | Kết quả |
+|---|---|---|---|
+| AGENT-01 Windows | `d3875efc60a3c944f071a4b396721225d34e3565` | [49575962127 PASS](https://github.com/wuwenhou/Tool-Oumijia-EPLAN/actions/runs/49575962127) | **155/155 PASS**, net48 x64 |
+| AGENT-02 Backend | `e40f80dbac484553abf7dc6265176df1c50998b2` | [49560305846 PASS](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49560305846) | 150 tests + 90 subtests |
+| AGENT-03 Worker | `9f175b3ac217c492c9748d3118feedf8309fe427` | [49575861365 PASS](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49575861365) | **29/30 files; 242 PASS, 1 skipped** |
+
+Windows poller:
+- D-34 repeated GET after 202 RESERVED; same download_id/idempotency/hash/size; exactly one create POST.
+- D-35 timeout; D-36 cancellation; D-37 reservation expiry.
+- D-38 COMMITTED terminal; D-39 RELEASED terminal.
+- D-40 missing URL; D-41 missing URL expiry.
+- D-42 maximum GET attempts; D-43 Worker HTTP 410 RESERVATION_EXPIRED.
+- D-32 verifies client-version header on activation when configured.
+- Total harness: 155 PASS, 0 FAIL, 0 SKIP.
+
+Worker:
+- Create body >2 KiB and commit body >1 KiB are rejected with 413 based on actual streamed bytes even without Content-Length; no reserve/commit call is invoked.
+- Local Backend HTTP activation/reservation/commit/release/race integration remains green.
+- One skipped test is the manual real R2 non-production object/Range transfer test because dedicated R2 credentials are not configured.
+
+### Blocker xác nhận: Worker chưa thể phục vụ initial catalogue snapshot
+
+Windows `HttpSnapshotTransport` cần:
+- `GET /api/v1/catalog/snapshot/latest`: exact schema-v3 manifest bytes (base64) + out-of-band SHA-256.
+- `GET /api/v1/catalog/snapshot/shards/{payload_ref}`: signed storage URL + expiry + digest/size + required headers.
+
+Worker has candidate snapshot handlers/resolver, but `src/index.ts` still returns 503 `SESSION_AUTH_NOT_CONFIGURED` for all `/api/v1/catalog/*` paths. The candidates are not registered.
+
+Accepted M1 migration `0001_catalog_m1.sql` does not contain:
+- `catalog_snapshots.generation` (positive monotonic generation).
+- `catalog_snapshot_shards.payload_ref` (opaque `pr1_` reference).
+
+The D1 resolver candidate explicitly queries both missing fields. Do not synthesize generation or derive public payload_ref from private R2 object keys. A proper additive schema-v3 migration must also extend snapshot immutability/build-lock/state-machine guards and define treatment of any legacy READY rows.
+
+Owner decision requested at [Issue #5 comment 7740304487](https://github.com/wuwenhou/oumijia-edz-python/issues/5#issuecomment-7740304487):
+1. APPROVE V3 ADDITIVE MIGRATION (local Miniflare tests only, no deployment).
+2. CHANGE REQUIRED (Owner specifies backfill/retirement/identity rules).
+3. KEEP SNAPSHOT ROUTES DISABLED and choose an alternate approved bootstrap.
+
+### Remaining gates
+1. Owner freezes public reservation item 4 (quota/commit/release): [Issue #5 proposal 7738412280](https://github.com/wuwenhou/oumijia-edz-python/issues/5#issuecomment-7738412280).
+2. Owner decides additive schema v3 (generation + payload_ref): [Issue #5 comment 7740304487](https://github.com/wuwenhou/oumijia-edz-python/issues/5#issuecomment-7740304487).
+3. Owner provisions a dedicated `oumijia-m3-nonprod-` R2 bucket and four Actions secrets; then manually runs the real R2 PUT/GET/Range/SHA/cleanup workflow. No credentials currently configured.
+4. After schema/API decisions: wire snapshot routes local-only and verify Windows HttpSnapshotTransport against Worker HTTP and non-production R2.
+5. Only after those gates and separate approval: integrate CatalogClient into Tool runtime, build MSI and perform clean Windows/EPLAN acceptance.
+
+Until then, M3 is an integration candidate, not a usable installed Tool service.
