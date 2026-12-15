@@ -5,7 +5,7 @@ import {
 import { canonicalJson } from "../offline-lease/protocol";
 import { OfflineStoreError } from "../offline-lease/store";
 
-export interface DeviceKeyEventsEnv extends InternalHmacEnv {}
+export type DeviceKeyEventsEnv = Omit<InternalHmacEnv, "DB"> & { DB?: InternalAuthDatabase };
 type DeviceKeyEvent = {
   event_id: string; license_id: string; device_hash: string;
   action: "ENROLL" | "REVOKE"; public_key_hex: string | null; revision: number;
@@ -223,7 +223,7 @@ export async function handleDeviceKeyEventsRequest(
   if (request.method !== "POST") return json(405, "METHOD_NOT_ALLOWED");
   if (!env.DB) return json(503, "OFFLINE_D1_UNAVAILABLE", true);
   try {
-    const identity = await verifyInternalHmacRequest(request, env, { requireKid: true });
+    const identity = await verifyInternalHmacRequest(request, { ...env, DB: env.DB }, { requireKid: true });
     const events = parseEvents(identity.body);
     const acks = [];
     const now = Math.floor(Date.now() / 1000);
