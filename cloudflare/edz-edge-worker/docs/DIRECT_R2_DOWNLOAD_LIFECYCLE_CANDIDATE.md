@@ -18,14 +18,14 @@ The customer ID is the opaque server-issued License Server reservation ID; Worke
 - The session token is locally verified cryptographically (HMAC-SHA256, aud=edz-catalog, exp <= 1 hour) to bind the D1 mapping to license_ref/device_hash. Every reserve/commit/release still calls the License Server; local verification is never enough to authorize a quota change.
 - Before reservation, Worker resolves version_id through v_catalog_downloadable and verifies that the D1 blob state is AVAILABLE with exact expected SHA/size and a canonical SHA-addressed key.
 - License Server is the only quota authority. POST /internal/v1/reservations uses the exact Backend HTTP API path and request fields. The same idempotency key is reused for GET refresh; Backend reserve replay returns the current state and cannot double-charge.
-- A URL is signed only after a successful live RESERVED state and only if URL TTL (300 s) is strictly shorter than remaining reservation time. URL host must be HTTPS and the exact R2 S3-compatible host.
+- A URL is signed only after a successful live RESERVED state. TTL is `min(300 s, floor(remaining reservation seconds) - 1 s)` and is never issued when fewer than 30 seconds remain. The URL must be HTTPS and match the exact configured R2 account host, bucket, and SHA-addressed object path. Only an explicit `null` from the URL signer means `202 RESERVED`; signer/configuration, URL-policy, and D1-write errors remain errors.
 - Client commit is an assertion; License Server checks exact SHA/size. Worker maps quota exhaustion to HTTP 429 LIMIT_REACHED and reservation expiry to HTTP 410 RESERVATION_EXPIRED.
 - Range/resume occurs in the Windows → R2 direct transfer. URL refresh uses GET under the same download_id/reservation; signed URLs are re-minted, never stored.
 - The active supported-client matrix remains default-deny; the handler requires canonical X-OUMIJIA-Catalog-Client-Version and accepts an injected compatibility policy. It is not reachable through src/index.ts.
 
 ## Local evidence
 
-The candidate test uses Miniflare D1 for the download mapping and mocks only the License Server authority and R2 URL signer. It verifies create → idempotent replay → GET refresh same reservation → commit after expected SHA/size, and rejects reusing an idempotency key for another version. It does NOT prove a real Ubuntu server, actual SigV4 URL retrieval, Cloudflare production, a populated catalogue, or EPLAN host operation.
+The candidate test uses Miniflare D1 for the download mapping and mocks only the License Server authority and R2 URL signer. It verifies create → idempotent replay → GET refresh → commit, shortens URL TTL to remain strictly inside reservation expiry, rejects short-lived reservations and foreign R2 account hosts, distinguishes explicit deferred URL issuance (202) from signer errors (503), and rejects reusing an idempotency key for another version. It does NOT prove a real Ubuntu server, actual SigV4 URL retrieval, Cloudflare production, a populated catalogue, or EPLAN host operation.
 
 ## Remaining gates
 

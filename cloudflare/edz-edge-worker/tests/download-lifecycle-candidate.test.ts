@@ -10,6 +10,8 @@ const deviceHash = "device_download_e2e";
 const versionId = "version_download_0001";
 const sha = "a".repeat(64);
 const objectKey = "edz/sha256/aa/" + sha + ".edz";
+const r2Host = "0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com";
+const r2Bucket = "oumijia-edz-test";
 
 function b64url(bytes: Uint8Array): string {
   let s = ""; for (const b of bytes) s += String.fromCharCode(b);
@@ -26,13 +28,16 @@ async function sessionToken(now: number): Promise<string> {
 class FakeLicenseServer {
   rows = new Map<string, ReservationDto>();
   reserveCalls = 0; commitCalls = 0; releaseCalls = 0;
+  reservationLifetimeSeconds = 900;
   async reserve(input: ReservationRequest): Promise<ReservationDto> {
     this.reserveCalls++;
     const key = input.session_token + "|" + input.idempotency_key;
     let row = this.rows.get(key);
     if (!row) {
-      row = { reservation_id: "res_download_e2e_0001", state: "RESERVED",
-        expires_at: new Date(Date.now() + 15 * 60_000).toISOString(),
+      const reservationId = input.idempotency_key === "idem_download_0001"
+        ? "res_download_e2e_0001" : "res_" + input.idempotency_key;
+      row = { reservation_id: reservationId, state: "RESERVED",
+        expires_at: new Date(Date.now() + this.reservationLifetimeSeconds * 1000).toISOString(),
         expected_sha256: input.expected_sha256, expected_size_bytes: input.expected_size_bytes };
       this.rows.set(key, row);
     }
@@ -40,13 +45,13 @@ class FakeLicenseServer {
   }
   async commit(id: string, input: { session_token:string;sha256:string;size_bytes:number }): Promise<ReservationDto> {
     this.commitCalls++;
-    const row = [...this.rows.values()][0]!;
+    const row = [...this.rows.values()].find(value => value.reservation_id === id)!;
     if (input.sha256 !== row.expected_sha256 || input.size_bytes !== row.expected_size_bytes) throw new Error("HASH_MISMATCH");
     row.state = "COMMITTED"; return { ...row };
   }
   async release(id: string, input: { session_token:string;reason:string }): Promise<ReservationDto> {
     this.releaseCalls++;
-    const row = [...this.rows.values()][0]!; row.state = "RELEASED"; return { ...row };
+    const row = [...this.rows.values()].find(value => value.reservation_id === id)!; row.state = "RELEASED"; return { ...row };
   }
 }
 async function apply(db: { prepare(sql:string):{run():Promise<unknown>} }, sql: string) {
@@ -59,6 +64,9 @@ describe("Direct R2 customer download lifecycle candidate — Miniflare D1 + moc
   let ls: FakeLicenseServer;
   let token = "";
   let signCalls = 0;
+  const signTtls: number[] = [];
+  let deferSigning = false;
+  let signedHost = r2Host;
   const now = Math.floor(Date.now() / 1000);
   beforeAll(async () => {
     mf = new Miniflare(convertV4MiniflareOptions({
@@ -83,10 +91,14 @@ describe("Direct R2 customer download lifecycle candidate — Miniflare D1 + moc
       licenseServer: ls,
       nowSeconds: () => now,
       nowIso: () => new Date(now * 1000).toISOString(),
-      signUrl: async () => {
+      expectedR2Host: r2Host,
+      expectedR2BucketName: r2Bucket,
+      signUrl: async (_sha, ttl) => {
         signCalls++;
-        return { url: "https://account.r2.cloudflarestorage.com/bucket/" + objectKey + "?X-Amz-Signature=TEST",
-          method: "GET", expires_at: new Date((now + 240) * 1000).toISOString(), required_headers: {} };
+        signTtls.push(ttl);
+        if (deferSigning) return null;
+        return { url: "https://" + signedHost + "/" + r2Bucket + "/" + objectKey + "?X-Amz-Signature=TEST",
+          method: "GET", expires_at: new Date((now + Math.min(ttl, 240)) * 1000).toISOString(), required_headers: {} };
       },
       isClientSupported: () => true,
     };
@@ -105,7 +117,9 @@ describe("Direct R2 customer download lifecycle candidate — Miniflare D1 + moc
     expect(payload.error).toBeNull();
     expect(payload.data.download_id).toBe("res_download_e2e_0001");
     expect(payload.data.state).toBe("DOWNLOADING");
-    expect(String(payload.data.url)).toContain("r2.cloudflarestorage.com");
+    expect(String(payload.data.url)).toContain(r2Host);
+    expect(signTtls[0]).toBe(300);
+    expect(payload.data.url_expires_at).toBe(new Date((now + 240) * 1000).toISOString());
     expect(ls.reserveCalls).toBe(1);
     expect(signCalls).toBe(1);
   });
@@ -137,6 +151,71 @@ describe("Direct R2 customer download lifecycle candidate — Miniflare D1 + moc
     expect((await response.json() as {data:{state:string}}).data.state).toBe("COMMITTED");
     expect(ls.commitCalls).toBe(1);
   });
+  it("shortens URL TTL to remain strictly inside reservation expiry", async () => {
+    ls.reservationLifetimeSeconds = 90;
+    const response = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method:"POST",headers:headers("idem_download_short"),body:JSON.stringify({version_id:versionId}),
+    }),deps);
+    const payload = await response.json() as {data:Record<string,unknown>};
+    expect(response.status).toBe(200);
+    expect(signTtls[signTtls.length - 1]).toBe(89);
+    expect(Date.parse(String(payload.data.url_expires_at))).toBeLessThan(Date.parse(String(payload.data.expires_at)));
+    ls.reservationLifetimeSeconds = 900;
+  });
+
+  it("does not sign URLs when reservation has less than the minimum safe lifetime", async () => {
+    ls.reservationLifetimeSeconds = 20;
+    const before = signCalls;
+    const response = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method:"POST",headers:headers("idem_download_expiring"),body:JSON.stringify({version_id:versionId}),
+    }),deps);
+    expect(response.status).toBe(409);
+    expect((await response.json() as {error:{code:string}}).error.code).toBe("RESERVATION_EXPIRING");
+    expect(signCalls).toBe(before);
+    ls.reservationLifetimeSeconds = 900;
+  });
+
+  it("rejects a signed URL from a different R2 account host", async () => {
+    signedHost = "attacker.r2.cloudflarestorage.com";
+    const response = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method:"POST",headers:headers("idem_download_wrong_host"),body:JSON.stringify({version_id:versionId}),
+    }),deps);
+    expect(response.status).toBe(502);
+    expect((await response.json() as {error:{code:string}}).error.code).toBe("R2_URL_POLICY");
+    signedHost = r2Host;
+  });
+
+  it("returns 202 only for explicit URL deferral and recovers by GET under the same ID", async () => {
+    deferSigning = true;
+    const create = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method:"POST",headers:headers("idem_download_deferred"),body:JSON.stringify({version_id:versionId}),
+    }),deps);
+    const deferred = await create.json() as {data:Record<string,unknown>};
+    expect(create.status).toBe(202);
+    expect(deferred.data.state).toBe("RESERVED");
+    expect(deferred.data.url).toBeNull();
+    const id = String(deferred.data.download_id);
+    deferSigning = false;
+    const refresh = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + id, {
+      method:"GET",headers:{Authorization:"Bearer "+token,"X-OUMIJIA-Catalog-Client-Version":"1.2.3.4"},
+    }),deps);
+    const refreshed = await refresh.json() as {data:Record<string,unknown>};
+    expect(refresh.status).toBe(200);
+    expect(refreshed.data.download_id).toBe(id);
+    expect(refreshed.data.state).toBe("DOWNLOADING");
+  });
+
+  it("does not convert R2 signing errors into a deferred reservation", async () => {
+    const original = deps.signUrl;
+    deps.signUrl = async () => { throw new Error("synthetic R2 configuration failure"); };
+    const response = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method:"POST",headers:headers("idem_download_sign_error"),body:JSON.stringify({version_id:versionId}),
+    }),deps);
+    expect(response.status).toBe(503);
+    expect((await response.json() as {error:{code:string}}).error.code).toBe("R2_SIGNING_UNAVAILABLE");
+    deps.signUrl = original;
+  });
+
   it("fails closed when a reservation's idempotency key is reused for a different version", async () => {
     await db.prepare("INSERT INTO artifact_versions VALUES(?,?,?,?,?,?)").bind("version_download_0002","artifact_download_01","blob_download_01",sha,1234,"ACTIVE").run();
     const response = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {

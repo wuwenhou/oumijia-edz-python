@@ -55,7 +55,10 @@ export type DownloadLifecycleDeps = {
   db: CatalogD1Database;
   resolveSessionKey: SessionKeyResolver;
   licenseServer: LicenseReservationGateway;
-  signUrl: (sha256: string) => Promise<SignedR2Url>;
+  /** Return null only when URL issuance is deliberately deferred; throw on signer/configuration errors. */
+  signUrl: (sha256: string, expiresInSeconds: number) => Promise<SignedR2Url | null>;
+  expectedR2Host: string;
+  expectedR2BucketName: string;
   nowSeconds?: () => number;
   nowIso?: () => string;
   /** The compatibility matrix is default-deny until the owner publishes an active list. */
@@ -149,11 +152,17 @@ export function createDownloadLifecycleDependencies(env: DownloadLifecycleEnv): 
     R2_ACCOUNT_ID: env.R2_ACCOUNT_ID, R2_BUCKET_NAME: env.R2_BUCKET_NAME,
     R2_ACCESS_KEY_ID: env.R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY: env.R2_SECRET_ACCESS_KEY,
   };
+  if (!env.R2_ACCOUNT_ID || !/^[0-9a-f]{32}$/.test(env.R2_ACCOUNT_ID) ||
+      !env.R2_BUCKET_NAME || !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(env.R2_BUCKET_NAME)) {
+    throw new Error("R2_NOT_CONFIGURED");
+  }
   return {
     db: env.DB,
     resolveSessionKey: (kid) => ring[kid] ?? null,
     licenseServer,
-    signUrl: (sha) => createBlobPresignedUrl(r2Env, sha, "GET", 300),
+    expectedR2Host: env.R2_ACCOUNT_ID + ".r2.cloudflarestorage.com",
+    expectedR2BucketName: env.R2_BUCKET_NAME,
+    signUrl: (sha, ttl) => createBlobPresignedUrl(r2Env, sha, "GET", ttl),
   };
 }
 async function all<T>(db: CatalogD1Database, sql: string, ...values: Array<string | number | null>): Promise<T[]> {
@@ -237,6 +246,11 @@ function mapLicenseError(error: LicenseServerError): { status: number; code: str
     CANNOT_RELEASE_COMMITTED: { status: 409, code: "CANNOT_RELEASE_COMMITTED", retryable: false },
     RESERVATION_NOT_ACTIVE: { status: 409, code: "RESERVATION_NOT_ACTIVE", retryable: false },
     RESERVATION_EXPIRED: { status: 410, code: "RESERVATION_EXPIRED", retryable: false },
+    RESERVATION_EXPIRING: { status: 409, code: "RESERVATION_EXPIRING", retryable: false },
+    R2_NOT_CONFIGURED: { status: 503, code: "R2_NOT_CONFIGURED", retryable: false },
+    R2_SIGNING_UNAVAILABLE: { status: 503, code: "R2_SIGNING_UNAVAILABLE", retryable: true },
+    R2_URL_POLICY: { status: 502, code: "R2_URL_POLICY", retryable: false },
+    RESERVATION_INVALID: { status: 502, code: "RESERVATION_INVALID", retryable: false },
     LICENSE_SERVER_UNAVAILABLE: { status: 503, code: "LICENSE_SERVER_UNAVAILABLE", retryable: true },
     LICENSE_SERVER_BAD_RESPONSE: { status: 502, code: "LICENSE_SERVER_BAD_RESPONSE", retryable: true },
   };
@@ -273,33 +287,67 @@ async function persistReservation(db: CatalogD1Database, input: {
 async function issueUrl(
   row: DownloadLifecycleRow, deps: DownloadLifecycleDeps,
 ): Promise<Response> {
-  const now = Date.parse(nowIso(deps));
+  const nowText = nowIso(deps);
+  const now = Date.parse(nowText);
   const expiry = Date.parse(row.expires_at);
-  if (!Number.isFinite(expiry) || expiry <= now + 300000) return json(410, null, "RESERVATION_EXPIRED");
+  if (!Number.isFinite(now) || !Number.isFinite(expiry)) {
+    throw new LicenseServerError("RESERVATION_INVALID", 502);
+  }
+  if (expiry <= now) return json(410, null, "RESERVATION_EXPIRED");
+
+  // Keep at least one second between the signed URL expiry and reservation expiry.
+  // The R2 signer accepts 30–300 seconds, so a reservation with too little life
+  // remaining is not safe to issue a new URL against.
+  const remainingSeconds = Math.floor((expiry - now) / 1000);
+  const ttlSeconds = Math.min(300, remainingSeconds - 1);
+  if (ttlSeconds < 30) return json(409, null, "RESERVATION_EXPIRING");
+
+  if (!/^[0-9a-f]{32}\.r2\.cloudflarestorage\.com$/.test(deps.expectedR2Host) ||
+      !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(deps.expectedR2BucketName)) {
+    throw new LicenseServerError("R2_NOT_CONFIGURED", 503);
+  }
+
+  let signed: SignedR2Url | null;
   try {
-    const signed = await deps.signUrl(row.expected_sha256);
-    const url = new URL(signed.url);
-    const urlExpiry = Date.parse(signed.expires_at);
-    if (url.protocol !== "https:" || !url.hostname.endsWith(".r2.cloudflarestorage.com") ||
-        !Number.isFinite(urlExpiry) || urlExpiry <= now || urlExpiry >= expiry) {
-      throw new Error("R2_URL_POLICY");
-    }
-    await all(deps.db,
-      "UPDATE customer_download_reservations SET state='DOWNLOADING',updated_at=? WHERE download_id=? AND state='RESERVED'",
-      nowIso(deps), row.download_id);
-    return json(200, {
-      download_id: row.download_id, state: "DOWNLOADING", expires_at: row.expires_at,
-      url: signed.url, url_expires_at: signed.expires_at,
-      expected_sha256: row.expected_sha256, expected_size_bytes: row.expected_size_bytes,
-      content_disposition_filename: row.filename, required_headers: signed.required_headers,
-    });
+    signed = await deps.signUrl(row.expected_sha256, ttlSeconds);
   } catch {
+    // Signing/configuration failures are errors, not proof that the reservation
+    // is merely waiting for a deferred URL.
+    throw new LicenseServerError("R2_SIGNING_UNAVAILABLE", 503);
+  }
+  if (signed === null) {
+    // 202 is reserved for an explicit deferred response from the signer.
     return json(202, {
       download_id: row.download_id, state: "RESERVED", expires_at: row.expires_at,
       url: null, expected_sha256: row.expected_sha256, expected_size_bytes: row.expected_size_bytes,
       content_disposition_filename: row.filename,
     });
   }
+
+  let url: URL;
+  try { url = new URL(signed.url); }
+  catch { throw new LicenseServerError("R2_URL_POLICY", 502); }
+  const urlExpiry = Date.parse(signed.expires_at);
+  const expectedPath = "/" + deps.expectedR2BucketName + "/" + blobObjectKey(row.expected_sha256);
+  if (signed.method !== "GET" || url.protocol !== "https:" ||
+      url.hostname !== deps.expectedR2Host || url.pathname !== expectedPath ||
+      url.username !== "" || url.password !== "" || url.hash !== "" ||
+      !Number.isFinite(urlExpiry) || urlExpiry <= now || urlExpiry >= expiry ||
+      urlExpiry > now + (ttlSeconds + 2) * 1000) {
+    throw new LicenseServerError("R2_URL_POLICY", 502);
+  }
+
+  // Do not turn D1 state-write failures into a misleading 202. The caller must
+  // retry GET with the same download_id and let the reservation authority reconcile.
+  await all(deps.db,
+    "UPDATE customer_download_reservations SET state='DOWNLOADING',updated_at=? WHERE download_id=? AND state='RESERVED'",
+    nowText, row.download_id);
+  return json(200, {
+    download_id: row.download_id, state: "DOWNLOADING", expires_at: row.expires_at,
+    url: signed.url, url_expires_at: signed.expires_at,
+    expected_sha256: row.expected_sha256, expected_size_bytes: row.expected_size_bytes,
+    content_disposition_filename: row.filename, required_headers: signed.required_headers,
+  });
 }
 export async function handleDownloadLifecycleCandidate(
   request: Request, deps: DownloadLifecycleDeps,
