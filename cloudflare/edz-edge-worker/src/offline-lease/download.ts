@@ -47,7 +47,7 @@ export async function streamReservedOfflineDownload(input: {
 }): Promise<Response> {
   const { db, bucket, reservation } = input;
   const now = input.nowSeconds ?? Math.floor(Date.now() / 1000);
-  const claimed = await claimOfflineDownloadStream(db, claimed.download_id, now);
+  const claimed = await claimOfflineDownloadStream(db, reservation.download_id, now);
   let object: OfflineR2Object | null;
   try { object = await bucket.get(claimed.object_key); }
   catch {
