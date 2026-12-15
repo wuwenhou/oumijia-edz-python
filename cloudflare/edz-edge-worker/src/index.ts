@@ -66,9 +66,9 @@ async function handleRequest(request:Request,env:Env):Promise<Response> {
    const candidate=await handleDownloadLifecycleCandidate(request,deps);
    const headers=new Headers(candidate.headers);
    const cors=responseHeaders(candidate.headers.get("x-request-id")??crypto.randomUUID(),request.headers.get("origin"),env);
-   for(const [key,value] of cors.entries()) {
+   cors.forEach((value,key) => {
     if(key.startsWith("access-control-")) headers.set(key,value);
-   }
+   });
    return new Response(candidate.body,{status:candidate.status,statusText:candidate.statusText,headers});
   } catch {
    return errorResponse(request,env,503,"DOWNLOAD_DEPENDENCIES_UNAVAILABLE","The local download candidate dependencies are unavailable.",true);
