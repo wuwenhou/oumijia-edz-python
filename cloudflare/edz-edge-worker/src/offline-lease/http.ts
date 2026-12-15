@@ -10,8 +10,17 @@ export interface OfflineLeaseHttpEnv {
 }
 type CatalogObjectRow = { version_id:string; object_key:string; sha256:string; size_bytes:number };
 function json(status:number,code:string,retryable=false,data:unknown=null):Response {
-  return new Response(JSON.stringify({data,error:{code,retryable}}),{status,headers:{
-    "content-type":"application/json; charset=utf-8","cache-control":"no-store","x-content-type-options":"nosniff"}});
+  const requestId=crypto.randomUUID();
+  const success=status>=200&&status<300;
+  const envelope={
+    api_version:1,
+    request_id:requestId,
+    data:success?data:null,
+    error:success?null:{code,message:code,retryable,details:null},
+  };
+  return new Response(JSON.stringify(envelope),{status,headers:{
+    "content-type":"application/json; charset=utf-8","cache-control":"no-store",
+    "x-content-type-options":"nosniff","x-request-id":requestId}});
 }
 function asOfflineDb(env:OfflineLeaseHttpEnv):OfflineD1Database {
   if(!env.DB) throw new OfflineStoreError("OFFLINE_D1_UNAVAILABLE",503,true);
@@ -106,7 +115,7 @@ export async function handleDeviceKeySyncRequest(request:Request,env:OfflineLeas
       return json(400,"INVALID_DEVICE_KEY");
     await registerOfflineDeviceKeyFromTrustedService(asOfflineDb(env),{
       licenseId:body.license_id,deviceHash:body.device_hash,publicKeyHex:body.public_key_hex});
-    return json(200,"DEVICE_KEY_REGISTERED",false,{accepted:true});
+    return json(200,"DEVICE_KEY_REGISTERED",false,{accepted:true,status:"DEVICE_KEY_REGISTERED"});
   } catch(error) {
     if(error instanceof InternalHmacError) return json(error.status,error.code,error.status>=500);
     if(error instanceof OfflineStoreError) return json(error.status,error.code,error.retryable);

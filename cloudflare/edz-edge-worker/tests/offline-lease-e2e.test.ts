@@ -167,6 +167,15 @@ describe("Offline Lease real local D1 + R2 route", () => {
       method: "POST", headers: syncHeaders, body: syncBody,
     }), env as never);
     expect(syncResponse.status).toBe(200);
+    const syncEnvelope = await syncResponse.json() as {
+      api_version: number; request_id: string; data: { accepted: boolean; status: string } | null;
+      error: null | { code: string };
+    };
+    expect(syncEnvelope.api_version).toBe(1);
+    expect(syncEnvelope.request_id).toBeTruthy();
+    expect(syncEnvelope.data?.accepted).toBe(true);
+    expect(syncEnvelope.data?.status).toBe("DEVICE_KEY_REGISTERED");
+    expect(syncEnvelope.error).toBeNull();
 
     // Replaying the exact internal HMAC nonce must fail closed.
     const replayResponse = await worker.fetch(new Request("https://edge.test" + syncPath, {

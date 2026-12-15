@@ -130,8 +130,19 @@ export async function streamReservedOfflineDownload(input: {
 }
 export function offlineErrorResponse(error: unknown): Response {
   const e = mapError(error);
-  return new Response(JSON.stringify({error:{code:e.code,retryable:e.retryable}}),{
-    status:e.status,
-    headers:{"content-type":"application/json; charset=utf-8","cache-control":"no-store","x-content-type-options":"nosniff"},
+  const requestId = crypto.randomUUID();
+  return new Response(JSON.stringify({
+    api_version: 1,
+    request_id: requestId,
+    data: null,
+    error: { code: e.code, message: e.code, retryable: e.retryable, details: null },
+  }), {
+    status: e.status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "x-request-id": requestId,
+    },
   });
 }
