@@ -6,6 +6,17 @@ import { signInternalRequest } from "../src/auth/internal-hmac";
 import { canonicalJson, deviceProofMessage } from "../src/offline-lease/protocol";
 
 const encoder = new TextEncoder();
+
+async function applySqlStatements(db: { prepare(sql: string): { run(): Promise<unknown> } }, source: string): Promise<void> {
+  const statements = source
+    .replace(/--[^\\n]*/g, "")
+    .split(";")
+    .map((statement) => statement.trim())
+    .filter(Boolean);
+  for (const statement of statements) {
+    await db.prepare(statement).run();
+  }
+}
 const secret = "local-e2e-only-internal-secret-32-bytes-minimum";
 const versionId = "version_e2e_0001";
 const licenseId = "license_e2e_0001";
@@ -92,9 +103,9 @@ describe("Offline Lease real local D1 + R2 route", () => {
 
     const migration3 = readFileSync(new URL("../migrations/0003_internal_request_nonces.sql", import.meta.url), "utf8");
     const migration4 = readFileSync(new URL("../migrations/0004_offline_lease.sql", import.meta.url), "utf8");
-    await db.exec(migration3);
-    await db.exec(migration4);
-    await db.exec([
+    await applySqlStatements(db, migration3);
+    await applySqlStatements(db, migration4);
+    await applySqlStatements(db, [
       "CREATE TABLE catalog_artifacts(catalog_artifact_id TEXT PRIMARY KEY,lifecycle_state TEXT NOT NULL)",
       "CREATE TABLE catalog_publications(publication_id TEXT PRIMARY KEY,catalog_artifact_id TEXT NOT NULL,publication_state TEXT NOT NULL)",
       "CREATE TABLE blob_objects(blob_id TEXT PRIMARY KEY,sha256 TEXT NOT NULL,size_bytes INTEGER NOT NULL,object_key TEXT NOT NULL,object_state TEXT NOT NULL,verified_sha256 TEXT,verified_size_bytes INTEGER)",
