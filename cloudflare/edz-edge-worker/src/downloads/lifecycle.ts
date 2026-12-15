@@ -311,7 +311,7 @@ export async function handleDownloadLifecycleCandidate(
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
     const create = request.method === "POST" && path === "/api/v1/downloads";
-    const commitMatch = request.method === "POST" && path.match(/^\/api\/v1\/downloads\/([A-Za-z0-9_-]{8,128})\/commit$/);
+    const commitMatch = request.method === "POST" ? path.match(/^\/api\/v1\/downloads\/([A-Za-z0-9_-]{8,128})\/commit$/) : null;
     const itemMatch = path.match(/^\/api\/v1\/downloads\/([A-Za-z0-9_-]{8,128})$/);
     if (!create && !commitMatch && !(itemMatch && (request.method === "GET" || request.method === "DELETE"))) {
       return json(404, null, "NOT_FOUND");
