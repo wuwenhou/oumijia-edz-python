@@ -1,0 +1,399 @@
+import { verifySessionToken, type SessionClaims, type SessionKeyResolver } from "../auth/session";
+import { compareCanonicalClientVersions, InvalidClientVersionError } from "../protocol/version";
+import { blobObjectKey, assertCanonicalBlobObjectKey } from "../storage/object-key";
+import type { CatalogD1Database } from "../catalog/repository";
+import { createBlobPresignedUrl, type R2SigningEnv, type SignedR2Url } from "../storage/r2";
+import { signInternalRequest } from "../auth/internal-hmac";
+
+export type ReservationDto = {
+  reservation_id: string;
+  state: "RESERVED" | "COMMITTED" | "RELEASED" | "EXPIRED";
+  expires_at: string;
+  expected_sha256: string;
+  expected_size_bytes: number;
+  created_at?: string;
+  committed_at?: string | null;
+};
+export type ReservationRequest = {
+  session_token: string;
+  version_id: string;
+  idempotency_key: string;
+  expected_sha256: string;
+  expected_size_bytes: number;
+};
+export interface LicenseReservationGateway {
+  reserve(input: ReservationRequest): Promise<ReservationDto>;
+  commit(reservationId: string, input: { session_token: string; sha256: string; size_bytes: number }): Promise<ReservationDto>;
+  release(reservationId: string, input: { session_token: string; reason: string }): Promise<ReservationDto>;
+}
+export class LicenseServerError extends Error {
+  readonly code: string;
+  readonly status: number;
+  constructor(code: string, status: number) {
+    super(code); this.name = "LicenseServerError"; this.code = code; this.status = status;
+  }
+}
+export type DownloadLifecycleRow = {
+  download_id: string;
+  reservation_id: string;
+  license_ref: string;
+  device_hash: string;
+  version_id: string;
+  idempotency_key: string;
+  expected_sha256: string;
+  expected_size_bytes: number;
+  filename: string;
+  state: string;
+  expires_at: string;
+  committed_sha256: string | null;
+  committed_size_bytes: number | null;
+};
+type DownloadableVersion = {
+  version_id: string; sha256: string; size_bytes: number; object_key: string; filename: string;
+};
+export type DownloadLifecycleDeps = {
+  db: CatalogD1Database;
+  resolveSessionKey: SessionKeyResolver;
+  licenseServer: LicenseReservationGateway;
+  signUrl: (sha256: string) => Promise<SignedR2Url>;
+  nowSeconds?: () => number;
+  nowIso?: () => string;
+  /** The compatibility matrix is default-deny until the owner publishes an active list. */
+  isClientSupported?: (version: string) => boolean;
+};
+export type DownloadLifecycleEnv = {
+  DB?: CatalogD1Database;
+  SESSION_SIGNING_KEYS_JSON?: string;
+  LICENSE_SERVER_BASE_URL?: string;
+  LICENSE_SERVER_HMAC_SECRET?: string;
+  R2_ACCOUNT_ID?: string; R2_BUCKET_NAME?: string;
+  R2_ACCESS_KEY_ID?: string; R2_SECRET_ACCESS_KEY?: string;
+};
+const encoder = new TextEncoder();
+function json(status: number, data: unknown, code: string | null = null, retryable = false): Response {
+  const requestId = crypto.randomUUID();
+  const ok = status >= 200 && status < 300;
+  return new Response(JSON.stringify({
+    api_version: 1, request_id: requestId, data: ok ? data : null,
+    error: ok ? null : { code: code ?? "INTERNAL", message: code ?? "INTERNAL", retryable, details: null },
+  }), { status, headers: { "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store", "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer", "x-request-id": requestId } });
+}
+function parseSessionKeyRing(raw: string | undefined): Record<string, string> {
+  if (!raw || raw.length > 16384) throw new Error("SESSION_KEYS_NOT_CONFIGURED");
+  const value: unknown = JSON.parse(raw);
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("SESSION_KEYS_NOT_CONFIGURED");
+  const keys: Record<string, string> = {};
+  for (const [kid, secret] of Object.entries(value as Record<string, unknown>)) {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(kid) || typeof secret !== "string" || encoder.encode(secret).length < 32) {
+      throw new Error("SESSION_KEYS_NOT_CONFIGURED");
+    }
+    keys[kid] = secret;
+  }
+  return keys;
+}
+export function createHttpLicenseReservationGateway(input: {
+  baseUrl: string; hmacSecret: string; fetcher?: typeof fetch; nowSeconds?: () => number;
+}): LicenseReservationGateway {
+  const base = new URL(input.baseUrl);
+  if (base.protocol !== "https:" && !base.hostname.match(/^(localhost|127\.0\.0\.1)$/)) {
+    throw new Error("LICENSE_SERVER_HTTPS_REQUIRED");
+  }
+  if (encoder.encode(input.hmacSecret).length < 32) throw new Error("LICENSE_SERVER_HMAC_NOT_CONFIGURED");
+  const fetcher = input.fetcher ?? fetch;
+  const nowSeconds = input.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
+  async function post(path: string, body: Record<string, unknown>): Promise<ReservationDto> {
+    const raw = JSON.stringify(body);
+    const headers = await signInternalRequest({
+      method: "POST", pathAndQuery: path, body: raw, secret: input.hmacSecret,
+      nowSeconds: nowSeconds(),
+    });
+    let response: Response;
+    try {
+      response = await fetcher(new URL(path, base), {
+        method: "POST", headers, body: raw, redirect: "error",
+        signal: AbortSignal.timeout(5000),
+      });
+    } catch {
+      throw new LicenseServerError("LICENSE_SERVER_UNAVAILABLE", 503);
+    }
+    let payload: unknown;
+    try { payload = await response.json(); } catch { throw new LicenseServerError("LICENSE_SERVER_BAD_RESPONSE", 502); }
+    if (!response.ok) {
+      const error = (payload as { error?: { code?: string } })?.error;
+      throw new LicenseServerError(error?.code ?? "LICENSE_SERVER_ERROR", response.status);
+    }
+    const dto = payload as Partial<ReservationDto>;
+    if (!dto.reservation_id || !dto.state || !dto.expires_at ||
+        !/^[0-9a-f]{64}$/.test(dto.expected_sha256 ?? "") ||
+        !Number.isSafeInteger(dto.expected_size_bytes) || (dto.expected_size_bytes ?? 0) <= 0) {
+      throw new LicenseServerError("LICENSE_SERVER_BAD_RESPONSE", 502);
+    }
+    return dto as ReservationDto;
+  }
+  return {
+    reserve: (v) => post("/internal/v1/reservations", v),
+    commit: (id, v) => post("/internal/v1/reservations/" + encodeURIComponent(id) + "/commit", v),
+    release: (id, v) => post("/internal/v1/reservations/" + encodeURIComponent(id) + "/release", v),
+  };
+}
+export function createDownloadLifecycleDependencies(env: DownloadLifecycleEnv): DownloadLifecycleDeps {
+  if (!env.DB) throw new Error("DOWNLOAD_D1_NOT_CONFIGURED");
+  const ring = parseSessionKeyRing(env.SESSION_SIGNING_KEYS_JSON);
+  if (!env.LICENSE_SERVER_BASE_URL || !env.LICENSE_SERVER_HMAC_SECRET) throw new Error("LICENSE_SERVER_NOT_CONFIGURED");
+  const licenseServer = createHttpLicenseReservationGateway({
+    baseUrl: env.LICENSE_SERVER_BASE_URL, hmacSecret: env.LICENSE_SERVER_HMAC_SECRET,
+  });
+  const r2Env: R2SigningEnv = {
+    R2_ACCOUNT_ID: env.R2_ACCOUNT_ID, R2_BUCKET_NAME: env.R2_BUCKET_NAME,
+    R2_ACCESS_KEY_ID: env.R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY: env.R2_SECRET_ACCESS_KEY,
+  };
+  return {
+    db: env.DB,
+    resolveSessionKey: (kid) => ring[kid] ?? null,
+    licenseServer,
+    signUrl: (sha) => createBlobPresignedUrl(r2Env, sha, "GET", 300),
+  };
+}
+async function all<T>(db: CatalogD1Database, sql: string, ...values: Array<string | number | null>): Promise<T[]> {
+  const result = await db.prepare(sql).bind(...values).all<T>();
+  if (!result.success || !Array.isArray(result.results)) throw new Error("D1_UNAVAILABLE");
+  return result.results;
+}
+function nowIso(deps: DownloadLifecycleDeps): string {
+  return deps.nowIso?.() ?? new Date((deps.nowSeconds?.() ?? Math.floor(Date.now() / 1000)) * 1000).toISOString();
+}
+async function authenticate(request: Request, deps: DownloadLifecycleDeps): Promise<SessionClaims> {
+  const auth = request.headers.get("authorization") ?? "";
+  if (!auth.startsWith("Bearer ") || auth.length <= 7 || auth.length > 4103) throw new LicenseServerError("UNAUTHORIZED", 401);
+  const version = request.headers.get("X-OUMIJIA-Catalog-Client-Version") ?? "";
+  try { compareCanonicalClientVersions(version, version); }
+  catch (error) {
+    if (error instanceof InvalidClientVersionError) throw new LicenseServerError("CLIENT_VERSION_REQUIRED", 400);
+    throw error;
+  }
+  if (deps.isClientSupported && !deps.isClientSupported(version)) throw new LicenseServerError("CLIENT_VERSION_UNSUPPORTED", 400);
+  return verifySessionToken(auth.slice(7), {
+    resolveKey: deps.resolveSessionKey,
+    nowSeconds: deps.nowSeconds?.(),
+    audience: "edz-catalog",
+  });
+}
+async function resolveVersion(db: CatalogD1Database, versionId: string): Promise<DownloadableVersion> {
+  const rows = await all<DownloadableVersion>(db, [
+    "SELECT av.version_id,av.sha256,av.size_bytes,b.object_key,ca.filename_original AS filename",
+    "FROM v_catalog_downloadable d",
+    "JOIN artifact_versions av ON av.version_id=d.version_id",
+    "JOIN catalog_artifacts ca ON ca.catalog_artifact_id=d.catalog_artifact_id",
+    "JOIN blob_objects b ON b.blob_id=av.blob_id AND b.sha256=av.sha256 AND b.size_bytes=av.size_bytes",
+    "WHERE d.version_id=? AND b.object_state='AVAILABLE' AND b.verified_sha256=av.sha256",
+    "AND b.verified_size_bytes=av.size_bytes ORDER BY d.product_id LIMIT 1",
+  ].join(" " ), versionId);
+  const row = rows[0];
+  if (!row) throw new LicenseServerError("NOT_DOWNLOADABLE", 409);
+  if (!Number.isSafeInteger(row.size_bytes) || row.size_bytes <= 0 ||
+      !/^[0-9a-f]{64}$/.test(row.sha256)) throw new LicenseServerError("CATALOG_OBJECT_INVALID", 503);
+  try { assertCanonicalBlobObjectKey(row.object_key, row.sha256); }
+  catch { throw new LicenseServerError("CATALOG_OBJECT_INVALID", 503); }
+  return row;
+}
+function parseCreateBody(raw: string): { version_id: string } {
+  if (raw.length > 2048) throw new LicenseServerError("INVALID_REQUEST", 413);
+  let value: unknown;
+  try { value = JSON.parse(raw); } catch { throw new LicenseServerError("INVALID_REQUEST", 400); }
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new LicenseServerError("INVALID_REQUEST", 400);
+  const body = value as Record<string, unknown>;
+  if (Object.keys(body).length !== 1 || typeof body.version_id !== "string" ||
+      !/^[A-Za-z0-9_-]{8,128}$/.test(body.version_id)) throw new LicenseServerError("INVALID_REQUEST", 400);
+  return { version_id: body.version_id };
+}
+function parseCommitBody(raw: string): { sha256: string; size_bytes: number } {
+  if (raw.length > 1024) throw new LicenseServerError("INVALID_REQUEST", 413);
+  let value: unknown;
+  try { value = JSON.parse(raw); } catch { throw new LicenseServerError("INVALID_REQUEST", 400); }
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new LicenseServerError("INVALID_REQUEST", 400);
+  const body = value as Record<string, unknown>;
+  if (Object.keys(body).length !== 2 || !/^[0-9a-f]{64}$/.test(String(body.sha256 ?? "")) ||
+      typeof body.size_bytes !== "number" || !Number.isSafeInteger(body.size_bytes) || body.size_bytes <= 0) {
+    throw new LicenseServerError("INVALID_REQUEST", 400);
+  }
+  return { sha256: body.sha256 as string, size_bytes: body.size_bytes };
+}
+function mapLicenseError(error: LicenseServerError): { status: number; code: string; retryable: boolean } {
+  const map: Record<string, { status: number; code: string; retryable: boolean }> = {
+    INVALID_LICENSE_KEY: { status: 403, code: "LICENSE_REQUIRED", retryable: false },
+    UNKNOWN_LICENSE: { status: 403, code: "LICENSE_REQUIRED", retryable: false },
+    LICENSE_EXPIRED: { status: 403, code: "LICENSE_REQUIRED", retryable: false },
+    LICENSE_REVOKED: { status: 403, code: "LICENSE_REQUIRED", retryable: false },
+    DEVICE_MISMATCH: { status: 403, code: "DEVICE_MISMATCH", retryable: false },
+    UNAUTHORIZED: { status: 401, code: "UNAUTHORIZED", retryable: false },
+    UNAUTHORIZED_REVOKED: { status: 401, code: "UNAUTHORIZED", retryable: false },
+    UNAUTHORIZED_EXPIRED: { status: 401, code: "SESSION_EXPIRED", retryable: false },
+    QUOTA_EXHAUSTED: { status: 429, code: "LIMIT_REACHED", retryable: false },
+    IDEMPOTENCY_CONFLICT: { status: 409, code: "IDEMPOTENCY_CONFLICT", retryable: false },
+    HASH_MISMATCH: { status: 422, code: "HASH_MISMATCH", retryable: false },
+    COMMIT_CONFLICT: { status: 409, code: "COMMIT_CONFLICT", retryable: false },
+    CANNOT_RELEASE_COMMITTED: { status: 409, code: "CANNOT_RELEASE_COMMITTED", retryable: false },
+    RESERVATION_NOT_ACTIVE: { status: 409, code: "RESERVATION_NOT_ACTIVE", retryable: false },
+    RESERVATION_EXPIRED: { status: 410, code: "RESERVATION_EXPIRED", retryable: false },
+    LICENSE_SERVER_UNAVAILABLE: { status: 503, code: "LICENSE_SERVER_UNAVAILABLE", retryable: true },
+    LICENSE_SERVER_BAD_RESPONSE: { status: 502, code: "LICENSE_SERVER_BAD_RESPONSE", retryable: true },
+  };
+  return map[error.code] ?? { status: error.status >= 500 ? 503 : error.status, code: error.code, retryable: error.status >= 500 };
+}
+async function loadById(db: CatalogD1Database, downloadId: string): Promise<DownloadLifecycleRow | null> {
+  const rows = await all<DownloadLifecycleRow>(db,
+    "SELECT * FROM customer_download_reservations WHERE download_id=?", downloadId);
+  return rows[0] ?? null;
+}
+async function persistReservation(db: CatalogD1Database, input: {
+  dto: ReservationDto; claims: SessionClaims; version: DownloadableVersion; idempotencyKey: string; now: string;
+}): Promise<DownloadLifecycleRow> {
+  const { dto, claims, version, idempotencyKey, now } = input;
+  if (dto.expected_sha256 !== version.sha256 || dto.expected_size_bytes !== version.size_bytes ||
+      !/^res_[A-Za-z0-9_-]{8,128}$/.test(dto.reservation_id)) {
+    throw new LicenseServerError("LICENSE_SERVER_RESERVATION_MISMATCH", 502);
+  }
+  await all(db, [
+    "INSERT INTO customer_download_reservations(download_id,reservation_id,license_ref,device_hash,version_id,idempotency_key,",
+    "expected_sha256,expected_size_bytes,filename,state,expires_at,created_at,updated_at,committed_sha256,committed_size_bytes)",
+    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL) ON CONFLICT(license_ref,idempotency_key) DO NOTHING RETURNING download_id",
+  ].join(" ").replace(/\s+/g," "), dto.reservation_id, dto.reservation_id, claims.sub, claims.dev,
+     version.version_id, idempotencyKey, version.sha256, version.size_bytes, version.filename,
+     dto.state, dto.expires_at, now, now);
+  const row = await loadById(db, dto.reservation_id);
+  if (!row || row.license_ref !== claims.sub || row.device_hash !== claims.dev ||
+      row.version_id !== version.version_id || row.expected_sha256 !== version.sha256 ||
+      row.expected_size_bytes !== version.size_bytes || row.idempotency_key !== idempotencyKey) {
+    throw new LicenseServerError("IDEMPOTENCY_CONFLICT", 409);
+  }
+  return row;
+}
+async function issueUrl(
+  row: DownloadLifecycleRow, deps: DownloadLifecycleDeps,
+): Promise<Response> {
+  const now = Date.parse(nowIso(deps));
+  const expiry = Date.parse(row.expires_at);
+  if (!Number.isFinite(expiry) || expiry <= now + 300000) return json(410, null, "RESERVATION_EXPIRED");
+  try {
+    const signed = await deps.signUrl(row.expected_sha256);
+    const url = new URL(signed.url);
+    const urlExpiry = Date.parse(signed.expires_at);
+    if (url.protocol !== "https:" || !url.hostname.endsWith(".r2.cloudflarestorage.com") ||
+        !Number.isFinite(urlExpiry) || urlExpiry <= now || urlExpiry >= expiry) {
+      throw new Error("R2_URL_POLICY");
+    }
+    await all(deps.db,
+      "UPDATE customer_download_reservations SET state='DOWNLOADING',updated_at=? WHERE download_id=? AND state='RESERVED'",
+      nowIso(deps), row.download_id);
+    return json(200, {
+      download_id: row.download_id, state: "DOWNLOADING", expires_at: row.expires_at,
+      url: signed.url, url_expires_at: signed.expires_at,
+      expected_sha256: row.expected_sha256, expected_size_bytes: row.expected_size_bytes,
+      content_disposition_filename: row.filename, required_headers: signed.required_headers,
+    });
+  } catch {
+    return json(202, {
+      download_id: row.download_id, state: "RESERVED", expires_at: row.expires_at,
+      url: null, expected_sha256: row.expected_sha256, expected_size_bytes: row.expected_size_bytes,
+      content_disposition_filename: row.filename,
+    });
+  }
+}
+export async function handleDownloadLifecycleCandidate(
+  request: Request, deps: DownloadLifecycleDeps,
+): Promise<Response> {
+  try {
+    if (request.method !== "GET" && request.method !== "POST" && request.method !== "DELETE") {
+      return json(405, null, "METHOD_NOT_ALLOWED");
+    }
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, "") || "/";
+    const create = request.method === "POST" && path === "/api/v1/downloads";
+    const commitMatch = request.method === "POST" && path.match(/^\/api\/v1\/downloads\/([A-Za-z0-9_-]{8,128})\/commit$/);
+    const itemMatch = path.match(/^\/api\/v1\/downloads\/([A-Za-z0-9_-]{8,128})$/);
+    if (!create && !commitMatch && !(itemMatch && (request.method === "GET" || request.method === "DELETE"))) {
+      return json(404, null, "NOT_FOUND");
+    }
+    const claims = await authenticate(request, deps);
+    if (create) {
+      const idem = request.headers.get("Idempotency-Key") ?? "";
+      if (!/^[A-Za-z0-9_-]{8,128}$/.test(idem)) return json(400, null, "IDEMPOTENCY_KEY_REQUIRED");
+      const body = parseCreateBody(await request.text());
+      const version = await resolveVersion(deps.db, body.version_id);
+      const existingRows = await all<DownloadLifecycleRow>(deps.db,
+        "SELECT * FROM customer_download_reservations WHERE license_ref=? AND idempotency_key=?",
+        claims.sub, idem);
+      const existing = existingRows[0];
+      if (existing && (existing.version_id !== version.version_id ||
+          existing.expected_sha256 !== version.sha256 || existing.expected_size_bytes !== version.size_bytes)) {
+        return json(409, null, "IDEMPOTENCY_CONFLICT");
+      }
+      const dto = await deps.licenseServer.reserve({
+        session_token: request.headers.get("authorization")!.slice(7),
+        version_id: version.version_id, idempotency_key: idem,
+        expected_sha256: version.sha256, expected_size_bytes: version.size_bytes,
+      });
+      const row = await persistReservation(deps.db, {
+        dto, claims, version, idempotencyKey: idem, now: nowIso(deps),
+      });
+      if (dto.state === "EXPIRED") return json(410, null, "RESERVATION_EXPIRED");
+      if (dto.state === "RELEASED") return json(409, null, "RESERVATION_NOT_ACTIVE");
+      if (dto.state === "COMMITTED") return json(200, { download_id: row.download_id, state: "COMMITTED", expires_at: row.expires_at });
+      return issueUrl(row, deps);
+    }
+    const downloadId = (commitMatch?.[1] ?? itemMatch?.[1]) as string;
+    const row = await loadById(deps.db, downloadId);
+    if (!row) return json(404, null, "NOT_FOUND");
+    if (row.license_ref !== claims.sub || row.device_hash !== claims.dev) return json(403, null, "FORBIDDEN");
+    if (commitMatch) {
+      const body = parseCommitBody(await request.text());
+      const dto = await deps.licenseServer.commit(downloadId, {
+        session_token: request.headers.get("authorization")!.slice(7),
+        sha256: body.sha256, size_bytes: body.size_bytes,
+      });
+      await all(deps.db,
+        "UPDATE customer_download_reservations SET state=?,committed_sha256=?,committed_size_bytes=?,updated_at=? WHERE download_id=?",
+        dto.state, body.sha256, body.size_bytes, nowIso(deps), downloadId);
+      return json(200, { download_id: downloadId, state: dto.state });
+    }
+    if (request.method === "DELETE") {
+      const dto = await deps.licenseServer.release(downloadId, {
+        session_token: request.headers.get("authorization")!.slice(7), reason: "CLIENT_CANCELLED",
+      });
+      await all(deps.db,
+        "UPDATE customer_download_reservations SET state=?,updated_at=? WHERE download_id=?",
+        dto.state, nowIso(deps), downloadId);
+      return json(200, { download_id: downloadId, state: dto.state });
+    }
+    if (row.state === "COMMITTED") return json(200, { download_id: downloadId, state: "COMMITTED", expires_at: row.expires_at });
+    if (row.state === "RELEASED") return json(409, null, "RESERVATION_NOT_ACTIVE");
+    if (row.state === "EXPIRED" || Date.parse(row.expires_at) <= Date.parse(nowIso(deps))) {
+      return json(410, null, "RESERVATION_EXPIRED");
+    }
+    const version = await resolveVersion(deps.db, row.version_id);
+    const dto = await deps.licenseServer.reserve({
+      session_token: request.headers.get("authorization")!.slice(7),
+      version_id: row.version_id, idempotency_key: row.idempotency_key,
+      expected_sha256: row.expected_sha256, expected_size_bytes: row.expected_size_bytes,
+    });
+    if (dto.reservation_id !== row.reservation_id || dto.expected_sha256 !== row.expected_sha256 ||
+        dto.expected_size_bytes !== row.expected_size_bytes) throw new LicenseServerError("LICENSE_SERVER_RESERVATION_MISMATCH", 502);
+    if (dto.state === "EXPIRED") return json(410, null, "RESERVATION_EXPIRED");
+    if (dto.state === "RELEASED") return json(409, null, "RESERVATION_NOT_ACTIVE");
+    if (dto.state === "COMMITTED") return json(200, { download_id: downloadId, state: "COMMITTED", expires_at: row.expires_at });
+    return issueUrl({ ...row, filename: version.filename }, deps);
+  } catch (error) {
+    if (error instanceof LicenseServerError) {
+      const mapped = mapLicenseError(error); return json(mapped.status, null, mapped.code, mapped.retryable);
+    }
+    const e = error as { code?: string };
+    if (e?.code === "SESSION_EXPIRED" || e?.code === "INVALID_SESSION" ||
+        e?.code === "SESSION_AUDIENCE_INVALID" || e?.code === "UNAUTHORIZED") {
+      return json(401, null, e.code);
+    }
+    if (error instanceof Error && error.message === "D1_UNAVAILABLE") return json(503, null, "DEPENDENCY_UNAVAILABLE", true);
+    return json(500, null, "INTERNAL", true);
+  }
+}

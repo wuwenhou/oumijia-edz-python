@@ -1,0 +1,148 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+import { handleDownloadLifecycleCandidate, type DownloadLifecycleDeps, type ReservationDto, type ReservationRequest } from "../src/downloads/lifecycle";
+import { signInternalRequest } from "../src/auth/internal-hmac";
+
+const encoder = new TextEncoder();
+const sessionSecret = "m3-local-session-signing-secret-32bytes";
+const licenseRef = "license_download_e2e";
+const deviceHash = "device_download_e2e";
+const versionId = "version_download_0001";
+const sha = "a".repeat(64);
+const objectKey = "edz/sha256/aa/" + sha + ".edz";
+
+function b64url(bytes: Uint8Array): string {
+  let s = ""; for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+}
+async function sessionToken(now: number): Promise<string> {
+  const claims = { sub: licenseRef, dev: deviceHash, aud: "edz-catalog", iat: now - 1,
+    exp: now + 1800, jti: "session_download_e2e", plan: "FREE", kid: "session-test-k1" };
+  const payload = b64url(encoder.encode(JSON.stringify(claims, Object.keys(claims).sort())));
+  const key = await crypto.subtle.importKey("raw", encoder.encode(sessionSecret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = b64url(new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode("oumj1." + payload))));
+  return "oumj1." + payload + "." + sig;
+}
+class FakeLicenseServer {
+  rows = new Map<string, ReservationDto>();
+  reserveCalls = 0; commitCalls = 0; releaseCalls = 0;
+  async reserve(input: ReservationRequest): Promise<ReservationDto> {
+    this.reserveCalls++;
+    const key = input.session_token + "|" + input.idempotency_key;
+    let row = this.rows.get(key);
+    if (!row) {
+      row = { reservation_id: "res_download_e2e_0001", state: "RESERVED",
+        expires_at: new Date(Date.now() + 15 * 60_000).toISOString(),
+        expected_sha256: input.expected_sha256, expected_size_bytes: input.expected_size_bytes };
+      this.rows.set(key, row);
+    }
+    return { ...row };
+  }
+  async commit(id: string, input: { session_token:string;sha256:string;size_bytes:number }): Promise<ReservationDto> {
+    this.commitCalls++;
+    const row = [...this.rows.values()][0]!;
+    if (input.sha256 !== row.expected_sha256 || input.size_bytes !== row.expected_size_bytes) throw new Error("HASH_MISMATCH");
+    row.state = "COMMITTED"; return { ...row };
+  }
+  async release(id: string, input: { session_token:string;reason:string }): Promise<ReservationDto> {
+    this.releaseCalls++;
+    const row = [...this.rows.values()][0]!; row.state = "RELEASED"; return { ...row };
+  }
+}
+async function apply(db: { prepare(sql:string):{run():Promise<unknown>} }, sql: string) {
+  for (const statement of sql.split(";").map(x=>x.trim()).filter(Boolean)) await db.prepare(statement).run();
+}
+describe("Direct R2 customer download lifecycle candidate — Miniflare D1 + mocked authorities", () => {
+  let mf: Miniflare;
+  let db: Awaited<ReturnType<Miniflare["getD1Database"]>>;
+  let deps: DownloadLifecycleDeps;
+  let ls: FakeLicenseServer;
+  let token = "";
+  let signCalls = 0;
+  const now = Math.floor(Date.now() / 1000);
+  beforeAll(async () => {
+    mf = new Miniflare(convertV4MiniflareOptions({
+      script: 'export default { async fetch() { return new Response("ready"); } };',
+      modules: true, compatibilityDate: "2026-12-15", d1Databases: { DB: "download-lifecycle-e2e" },
+    }));
+    db = await mf.getD1Database("DB");
+    await apply(db, [
+      "CREATE TABLE catalog_artifacts(catalog_artifact_id TEXT PRIMARY KEY,filename_original TEXT NOT NULL,lifecycle_state TEXT NOT NULL)",
+      "CREATE TABLE artifact_versions(version_id TEXT PRIMARY KEY,catalog_artifact_id TEXT NOT NULL,blob_id TEXT NOT NULL,sha256 TEXT NOT NULL,size_bytes INTEGER NOT NULL,version_state TEXT NOT NULL)",
+      "CREATE TABLE blob_objects(blob_id TEXT PRIMARY KEY,sha256 TEXT NOT NULL,size_bytes INTEGER NOT NULL,object_key TEXT NOT NULL,object_state TEXT NOT NULL,verified_sha256 TEXT,verified_size_bytes INTEGER)",
+      "CREATE VIEW v_catalog_downloadable AS SELECT ca.catalog_artifact_id,av.version_id,'product_download_01' AS product_id FROM catalog_artifacts ca JOIN artifact_versions av ON av.catalog_artifact_id=ca.catalog_artifact_id JOIN blob_objects b ON b.blob_id=av.blob_id WHERE ca.lifecycle_state='ACTIVE' AND av.version_state='ACTIVE' AND b.object_state='AVAILABLE' AND b.verified_sha256=av.sha256 AND b.verified_size_bytes=av.size_bytes",
+      "CREATE TABLE customer_download_reservations(download_id TEXT PRIMARY KEY,reservation_id TEXT NOT NULL UNIQUE,license_ref TEXT NOT NULL,device_hash TEXT NOT NULL,version_id TEXT NOT NULL,idempotency_key TEXT NOT NULL,expected_sha256 TEXT NOT NULL,expected_size_bytes INTEGER NOT NULL,filename TEXT NOT NULL,state TEXT NOT NULL,expires_at TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,committed_sha256 TEXT,committed_size_bytes INTEGER,UNIQUE(license_ref,idempotency_key))",
+    ].join(";"));
+    await db.prepare("INSERT INTO catalog_artifacts VALUES(?,?,?)").bind("artifact_download_01","sample.edz","ACTIVE").run();
+    await db.prepare("INSERT INTO blob_objects VALUES(?,?,?,?,?,?,?)").bind("blob_download_01",sha,1234,objectKey,"AVAILABLE",sha,1234).run();
+    await db.prepare("INSERT INTO artifact_versions VALUES(?,?,?,?,?,?)").bind(versionId,"artifact_download_01","blob_download_01",sha,1234,"ACTIVE").run();
+    token = await sessionToken(now);
+    ls = new FakeLicenseServer();
+    deps = {
+      db, resolveSessionKey: (kid) => kid === "session-test-k1" ? sessionSecret : null,
+      licenseServer: ls,
+      nowSeconds: () => now,
+      nowIso: () => new Date(now * 1000).toISOString(),
+      signUrl: async () => {
+        signCalls++;
+        return { url: "https://account.r2.cloudflarestorage.com/bucket/" + objectKey + "?X-Amz-Signature=TEST",
+          method: "GET", expires_at: new Date((now + 240) * 1000).toISOString(), required_headers: {} };
+      },
+      isClientSupported: () => true,
+    };
+  });
+  afterAll(async () => { await mf?.dispose(); });
+  const headers = (idem:string) => ({
+    Authorization: "Bearer " + token, "X-OUMIJIA-Catalog-Client-Version": "1.2.3.4",
+    "Idempotency-Key": idem, "Content-Type": "application/json",
+  });
+  it("creates one reservation and signs a direct R2 URL only after the reservation succeeds", async () => {
+    const response = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method:"POST",headers:headers("idem_download_0001"),body:JSON.stringify({version_id:versionId}),
+    }),deps);
+    const payload = await response.json() as {data:Record<string,unknown>;error:unknown};
+    expect(response.status).toBe(200);
+    expect(payload.error).toBeNull();
+    expect(payload.data.download_id).toBe("res_download_e2e_0001");
+    expect(payload.data.state).toBe("DOWNLOADING");
+    expect(String(payload.data.url)).toContain("r2.cloudflarestorage.com");
+    expect(ls.reserveCalls).toBe(1);
+    expect(signCalls).toBe(1);
+  });
+  it("replays the same idempotency key without creating a second reservation", async () => {
+    const response = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method:"POST",headers:headers("idem_download_0001"),body:JSON.stringify({version_id:versionId}),
+    }),deps);
+    const payload = await response.json() as {data:Record<string,unknown>};
+    expect(response.status).toBe(200);
+    expect(payload.data.download_id).toBe("res_download_e2e_0001");
+    expect(ls.reserveCalls).toBe(2); // same idempotent License Server key, never a second reservation
+    expect(signCalls).toBe(2);
+  });
+  it("refreshes a signed URL through GET under the same reservation", async () => {
+    const response = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/res_download_e2e_0001", {
+      method:"GET",headers:{Authorization:"Bearer "+token,"X-OUMIJIA-Catalog-Client-Version":"1.2.3.4"},
+    }),deps);
+    const payload = await response.json() as {data:Record<string,unknown>};
+    expect(response.status).toBe(200);
+    expect(payload.data.download_id).toBe("res_download_e2e_0001");
+    expect(ls.reserveCalls).toBe(3);
+  });
+  it("commits only after the exact expected SHA and byte size are reported", async () => {
+    const response = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/res_download_e2e_0001/commit", {
+      method:"POST",headers:{Authorization:"Bearer "+token,"X-OUMIJIA-Catalog-Client-Version":"1.2.3.4","Content-Type":"application/json"},
+      body:JSON.stringify({sha256:sha,size_bytes:1234}),
+    }),deps);
+    expect(response.status).toBe(200);
+    expect((await response.json() as {data:{state:string}}).data.state).toBe("COMMITTED");
+    expect(ls.commitCalls).toBe(1);
+  });
+  it("fails closed when a reservation's idempotency key is reused for a different version", async () => {
+    await db.prepare("INSERT INTO artifact_versions VALUES(?,?,?,?,?,?)").bind("version_download_0002","artifact_download_01","blob_download_01",sha,1234,"ACTIVE").run();
+    const response = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method:"POST",headers:headers("idem_download_0001"),body:JSON.stringify({version_id:"version_download_0002"}),
+    }),deps);
+    expect(response.status).toBe(409);
+    expect((await response.json() as {error:{code:string}}).error.code).toBe("IDEMPOTENCY_CONFLICT");
+  });
+});
