@@ -28,7 +28,7 @@ async function startPythonLicenseServer(): Promise<BackendProcess> {
   const fixturePath = fileURLToPath(new URL("./fixtures/license_server_http_fixture.py", import.meta.url));
   const child = spawn("python3", [fixturePath], {
     cwd: repoRoot,
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["pipe", "pipe", "pipe"],
     env: { ...process.env, PYTHONUNBUFFERED: "1" },
   });
 
