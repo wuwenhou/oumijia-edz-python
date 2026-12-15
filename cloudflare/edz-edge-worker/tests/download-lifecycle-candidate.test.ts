@@ -29,6 +29,7 @@ class FakeLicenseServer {
   rows = new Map<string, ReservationDto>();
   reserveCalls = 0; commitCalls = 0; releaseCalls = 0;
   reservationLifetimeSeconds = 900;
+  constructor(private readonly nowSeconds: () => number) {}
   async reserve(input: ReservationRequest): Promise<ReservationDto> {
     this.reserveCalls++;
     const key = input.session_token + "|" + input.idempotency_key;
@@ -37,7 +38,7 @@ class FakeLicenseServer {
       const reservationId = input.idempotency_key === "idem_download_0001"
         ? "res_download_e2e_0001" : "res_" + input.idempotency_key;
       row = { reservation_id: reservationId, state: "RESERVED",
-        expires_at: new Date(Date.now() + this.reservationLifetimeSeconds * 1000).toISOString(),
+        expires_at: new Date((this.nowSeconds() + this.reservationLifetimeSeconds) * 1000).toISOString(),
         expected_sha256: input.expected_sha256, expected_size_bytes: input.expected_size_bytes };
       this.rows.set(key, row);
     }
@@ -85,7 +86,7 @@ describe("Direct R2 customer download lifecycle candidate — Miniflare D1 + moc
     await db.prepare("INSERT INTO blob_objects VALUES(?,?,?,?,?,?,?)").bind("blob_download_01",sha,1234,objectKey,"AVAILABLE",sha,1234).run();
     await db.prepare("INSERT INTO artifact_versions VALUES(?,?,?,?,?,?)").bind(versionId,"artifact_download_01","blob_download_01",sha,1234,"ACTIVE").run();
     token = await sessionToken(now);
-    ls = new FakeLicenseServer();
+    ls = new FakeLicenseServer(() => now);
     deps = {
       db, resolveSessionKey: (kid) => kid === "session-test-k1" ? sessionSecret : null,
       licenseServer: ls,

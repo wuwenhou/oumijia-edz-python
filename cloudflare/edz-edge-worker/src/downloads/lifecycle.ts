@@ -389,7 +389,7 @@ export async function handleDownloadLifecycleCandidate(
       if (dto.state === "EXPIRED") return json(410, null, "RESERVATION_EXPIRED");
       if (dto.state === "RELEASED") return json(409, null, "RESERVATION_NOT_ACTIVE");
       if (dto.state === "COMMITTED") return json(200, { download_id: row.download_id, state: "COMMITTED", expires_at: row.expires_at });
-      return issueUrl(row, deps);
+      return await issueUrl(row, deps);
     }
     const downloadId = (commitMatch?.[1] ?? itemMatch?.[1]) as string;
     const row = await loadById(deps.db, downloadId);
@@ -431,7 +431,7 @@ export async function handleDownloadLifecycleCandidate(
     if (dto.state === "EXPIRED") return json(410, null, "RESERVATION_EXPIRED");
     if (dto.state === "RELEASED") return json(409, null, "RESERVATION_NOT_ACTIVE");
     if (dto.state === "COMMITTED") return json(200, { download_id: downloadId, state: "COMMITTED", expires_at: row.expires_at });
-    return issueUrl({ ...row, filename: version.filename }, deps);
+    return await issueUrl({ ...row, filename: version.filename }, deps);
   } catch (error) {
     if (error instanceof LicenseServerError) {
       const mapped = mapLicenseError(error); return json(mapped.status, null, mapped.code, mapped.retryable);
