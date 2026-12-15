@@ -351,3 +351,45 @@ This is the single canonical description of the offline lease. It supersedes the
 - **Worker obligation:** verify the signature AND recompute \`event_id\` with the same function before dedupe or ACK. A received \`event_id\` is never trusted. A tampered \`event_id\` or any tampered signed field fails with \`REVOCATION_EVENT_ID_MISMATCH\` (tested).
 - **Golden fixture:** \`contracts/revocation_event_v1_golden.json\` (RFC 8032 public test key; PUBLIC TEST VECTOR ONLY).
 - **Ordering:** strictly increasing \`sequence\`; duplicates are ACKed as \`duplicate\`; gaps are held until filled.
+
+### 14.2 Device proof HTTP headers and byte encoding (canonical)
+
+For an Offline Lease download request, all four headers below are mandatory:
+
+- `X-OUMIJIA-Offline-Lease: oumj-lease1.<payload-b64url>.<signature-b64url>`
+- `X-OUMIJIA-Device-Proof: <Ed25519-signature-base64url>`
+- `X-OUMIJIA-Device-Nonce: <stable nonce>`
+- `X-OUMIJIA-Device-Timestamp: <ASCII decimal Unix seconds>`
+
+The proof signature is the unpadded RFC 4648 Base64URL encoding (alphabet `A-Z a-z 0-9 - _`; no `=` padding) of the 64-byte Ed25519 signature. The signed message is UTF-8 bytes with LF separators and no trailing LF:
+`oumj-device-proof1\n<grant_id>\n<download_id>\n<nonce>\n<timestamp>`.
+The timestamp is the canonical ASCII decimal representation of Unix seconds (no sign, no leading zero except the value `0`). It must be within +/-120 seconds of Worker time. The nonce is stable for retries of the same download operation, and D1 consumes it once; a fresh proof nonce is required for a new operation.
+
+The headers are part of the canonical protocol, not optional implementation hints. DTO §16 and this section must remain byte-for-byte consistent.
+
+### 14.3 Device public-key binding and trusted Worker sync
+
+Backend enrollment binds a public key to `(license_id, device_hash)` only after an active online session proves the same license and device. The hash is an identifier and is NOT mathematically derived from the public key. The Worker must never accept this mapping from a customer request.
+
+The proposed internal sync request is:
+- `POST /internal/v1/offline-lease/device-keys`
+- Raw UTF-8 JSON body with exactly `license_id`, `device_hash`, `public_key_hex`.
+- HMAC-SHA256 headers `X-OUMIJIA-Timestamp`, `X-OUMIJIA-Nonce`, `X-OUMIJIA-Signature`.
+- Signature input (UTF-8, LF, no trailing LF):
+  `POST\n/internal/v1/offline-lease/device-keys\n<timestamp>\n<nonce>\n<lowercase-hex-sha256-of-raw-body>`.
+- Timestamp freshness +/-300 seconds; nonce is one-use in Worker D1. The exact raw body bytes used for SHA-256 must be the bytes sent on the wire. HMAC secret is private to Backend and Worker, separate from Ed25519 Lease keys.
+
+Backend enrollment remains authoritative. Worker D1 receives mappings only through this authenticated service channel. A successful sync response acknowledges storage in D1; production sender/retry/outbox and revocation sync still require implementation and operational tests.
+
+### 14.4 Outage semantics
+
+- **Ubuntu License Server unavailable, Worker + D1 + R2 + customer Internet available:** a not-expired, validly signed grant may continue to authorize downloads within its remaining credits. Reconciliation is retried on the 12-hour cadence. Revocation cannot be instantaneous while Ubuntu is unreachable.
+- **Worker or D1 unavailable:** no new download reservation can be authorized. Return a retryable service-unavailable state; do not fall back to the Windows local counter.
+- **R2 unavailable or object integrity unavailable:** do not return bytes; fail the transfer and release/expire an uncommitted reservation according to Worker state rules.
+- **Customer Internet unavailable:** a new remote download is impossible. The Offline Lease does not imply offline access to uncached R2 objects.
+
+### 14.5 Revocation key identifier — decision required before freeze
+
+The current v1 revocation event has no `kid`, although Lease v2 uses `kid` for key rotation. Do NOT silently resolve a revocation event with whichever Lease key happens to be current.
+
+Proposed resolution for owner review: add a required `kid` to the signed revocation event and signature message, resolve the public key by that `kid`, and keep `event_id` based on the existing six identity fields (sequence and signing-key identity are signed metadata, not event identity). This changes the signed bytes and therefore requires a versioned golden vector plus coordinated Backend/Worker/Windows ACK before implementation. Until approved, revocation ingress remains disabled and the protocol is CANDIDATE / NOT FROZEN.
