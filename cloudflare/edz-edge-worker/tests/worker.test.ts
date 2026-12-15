@@ -99,16 +99,28 @@ describe("Worker foundation routes", () => {
       {} as TestEnv as never,
     );
     const postBody = await post.json() as { error: { code: string } };
-    expect(post.status).toBe(405);
-    expect(postBody.error.code).toBe("METHOD_NOT_ALLOWED");
+    expect(post.status).toBe(503);
+    expect(postBody.error.code).toBe("CANDIDATE_ROUTE_DISABLED");
+
+    const productionWithLocalFlag = await worker.fetch(
+      request("/api/v1/downloads", "POST", {
+        Authorization: "Bearer synthetic-test-token",
+        "Idempotency-Key": "idem-production-guard-01",
+        "Content-Type": "application/json",
+      }),
+      { APP_ENV: "production", CUSTOMER_DOWNLOADS_LOCAL_ENABLED: "true" } as TestEnv as never,
+    );
+    const productionBody = await productionWithLocalFlag.json() as { error: { code: string } };
+    expect(productionWithLocalFlag.status).toBe(503);
+    expect(productionBody.error.code).toBe("CANDIDATE_ROUTE_DISABLED");
 
     const get = await worker.fetch(
       request("/api/v1/downloads/download-opaque-01"),
       {} as TestEnv as never,
     );
     const getBody = await get.json() as { error: { code: string } };
-    expect(get.status).toBe(404);
-    expect(getBody.error.code).toBe("NOT_FOUND");
+    expect(get.status).toBe(503);
+    expect(getBody.error.code).toBe("CANDIDATE_ROUTE_DISABLED");
   });
 
 
