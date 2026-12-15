@@ -458,3 +458,39 @@ The signed URL is generated and URL policy is checked using synthetic R2 credent
 5. Build and test the new MSI/installer on clean supported Windows/EPLAN systems.
 
 Do not bypass change control or label the product production-ready until every required gate is evidenced.
+
+
+---
+
+## 13. Real R2 object E2E — manual non-production workflow prepared, not yet run
+
+A separate manual workflow is now available:
+
+[.github/workflows/m3-r2-nonprod-e2e.yml](https://github.com/wuwenhou/oumijia-edz-python/blob/agent/m3-cloudflare-d1-workers-r2/.github/workflows/m3-r2-nonprod-e2e.yml)
+
+- Trigger: GitHub Actions workflow_dispatch only.
+- The operator must explicitly set confirm_nonproduction_bucket=true.
+- Bucket name must start with oumijia-m3-nonprod-.
+- Test creates one synthetic content-addressed object, presigns PUT, uploads, presigns GET, verifies full bytes and SHA-256, exercises HTTP Range partial/resume, then signs DELETE and removes the object in a finally block.
+- It does not deploy the Worker or modify D1.
+
+Owner must configure these GitHub Actions secrets (never paste values in chat or commit them):
+
+| Secret | Purpose |
+|---|---|
+| OUMIJIA_M3_R2_NONPROD_ACCOUNT_ID | Cloudflare R2 account ID |
+| OUMIJIA_M3_R2_NONPROD_BUCKET_NAME | Dedicated bucket with the oumijia-m3-nonprod- prefix |
+| OUMIJIA_M3_R2_NONPROD_ACCESS_KEY_ID | S3 key with access only to the non-production test bucket |
+| OUMIJIA_M3_R2_NONPROD_SECRET_ACCESS_KEY | Matching S3 secret |
+
+**No R2 secret/bucket was configured and the manual workflow has not been run.** Normal CI skips this one test when credentials are absent.
+
+### Latest Worker snapshot after adding the R2 smoke test
+
+- Worker HEAD: d891b6c9c99e4cb3d15569f4315ed30ad3a59098.
+- Exact-head Actions: [49566357147 SUCCESS](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49566357147).
+- 29/30 test files PASS; 238/239 tests PASS; 1 non-production R2 test skipped.
+- TypeScript, migration-copy, Miniflare migrations 0001–0006, M1 schema gate and snapshot write-barrier PASS.
+- Local Worker↔Backend real HTTP integration still passes.
+
+Next R2 gate: Owner creates the dedicated non-production bucket and adds the four Actions secrets, then manually dispatches the workflow with explicit confirmation. Never run it against a production bucket.
