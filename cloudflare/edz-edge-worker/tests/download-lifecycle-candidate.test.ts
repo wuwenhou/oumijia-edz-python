@@ -131,29 +131,6 @@ describe("Direct R2 customer download lifecycle candidate — Miniflare D1 + moc
     expect(ls.reserveCalls).toBe(before);
   });
 
-  it("rejects oversized commit Content-Length before committing quota", async () => {
-    const idem = "idem_download_oversized_commit";
-    const create = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
-      method:"POST",headers:headers(idem),body:JSON.stringify({version_id:versionId}),
-    }),deps);
-    expect(create.status).toBe(201);
-    const before = ls.commitCalls;
-    const response = await handleDownloadLifecycleCandidate(new Request(
-      "https://edge.test/api/v1/downloads/res_${idem}/commit", {
-        method:"POST",
-        headers:{
-          Authorization:"Bearer "+token,
-          "X-OUMIJIA-Catalog-Client-Version":"1.2.3.4",
-          "Content-Type":"application/json",
-          "Content-Length":"1025",
-        },
-        body:JSON.stringify({sha256:sha,size_bytes:1234}),
-      }),deps);
-    expect(response.status).toBe(413);
-    expect((await response.json() as {error:{code:string}}).error.code).toBe("INVALID_REQUEST");
-    expect(ls.commitCalls).toBe(before);
-  });
-
   it("creates one reservation and signs a direct R2 URL only after the reservation succeeds", async () => {
     const response = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
       method:"POST",headers:headers("idem_download_0001"),body:JSON.stringify({version_id:versionId}),
@@ -169,6 +146,24 @@ describe("Direct R2 customer download lifecycle candidate — Miniflare D1 + moc
     expect(ls.reserveCalls).toBe(1);
     expect(signCalls).toBe(1);
   });
+  it("rejects oversized commit Content-Length before committing quota", async () => {
+    const before = ls.commitCalls;
+    const response = await handleDownloadLifecycleCandidate(new Request(
+      "https://edge.test/api/v1/downloads/res_download_e2e_0001/commit", {
+        method:"POST",
+        headers:{
+          Authorization:"Bearer "+token,
+          "X-OUMIJIA-Catalog-Client-Version":"1.2.3.4",
+          "Content-Type":"application/json",
+          "Content-Length":"1025",
+        },
+        body:JSON.stringify({sha256:sha,size_bytes:1234}),
+      }),deps);
+    expect(response.status).toBe(413);
+    expect((await response.json() as {error:{code:string}}).error.code).toBe("INVALID_REQUEST");
+    expect(ls.commitCalls).toBe(before);
+  });
+
   it("replays the same idempotency key without creating a second reservation", async () => {
     const response = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
       method:"POST",headers:headers("idem_download_0001"),body:JSON.stringify({version_id:versionId}),
