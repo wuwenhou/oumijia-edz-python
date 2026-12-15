@@ -494,3 +494,64 @@ Owner must configure these GitHub Actions secrets (never paste values in chat or
 - Local Worker↔Backend real HTTP integration still passes.
 
 Next R2 gate: Owner creates the dedicated non-production bucket and adds the four Actions secrets, then manually dispatches the workflow with explicit confirmation. Never run it against a production bucket.
+
+
+---
+
+## 14. Latest verified update — Windows 202 poller PASS; Worker streamed-body guard PASS; snapshot v3 blocked
+
+**Verification date:** 2026-12-15. This section supersedes older snapshot status where it differs.
+
+### Exact branch HEAD and CI
+
+| Workstream | Branch HEAD | Exact-head Actions | Result |
+|---|---|---|---|
+| AGENT-01 Windows | `d3875efc60a3c944f071a4b396721225d34e3565` | [49575962127 SUCCESS](https://github.com/wuwenhou/Tool-Oumijia-EPLAN/actions/runs/49575962127) | 155/155 net48 x64 tests |
+| AGENT-02 Backend | `e40f80dbac484553abf7dc6265176df1c50998b2` | [49560305846 SUCCESS](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49560305846) | 150 tests + 90 subtests |
+| AGENT-03 Worker | `9f175b3ac217c492c9748d3118feedf8309fe427` | [49575861365 SUCCESS](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49575861365) | 29/30 files; 242 passed, 1 skipped |
+
+### Windows D-34–D-43 poller coverage
+
+- D-34 repeated GET after 202 RESERVED, same download_id/idempotency key/SHA/size; exactly one create POST.
+- D-35 timeout; D-36 cancellation; D-37 reservation expiry.
+- D-38 COMMITTED; D-39 RELEASED terminal.
+- D-40 missing URL; D-41 missing URL expiry.
+- D-42 maximum GET attempt bound.
+- D-43 Worker HTTP 410 RESERVATION_EXPIRED.
+- D-32 verifies activation carries `X-OUMIJIA-Catalog-Client-Version` when configured.
+- Total net48 harness: 155 PASS / 0 FAIL / 0 SKIP.
+
+### Worker latest hardening
+
+- Create body >2 KiB and commit body >1 KiB are rejected based on actual streamed bytes even if Content-Length is absent; reserve/commit are not invoked.
+- Exact-head CI: 242 passed, 1 skipped (the manual non-production R2 object/Range test; no dedicated credentials/bucket configured).
+- Real local HTTP activation + reservation flow still passes against the pinned Python SQLite License Server.
+
+### Confirmed initial catalogue bootstrap blocker — v3 fields are absent from accepted M1 schema
+
+Windows `HttpSnapshotTransport` expects:
+- `GET /api/v1/catalog/snapshot/latest`: exact schema-v3 manifest bytes (base64) and out-of-band SHA-256.
+- `GET /api/v1/catalog/snapshot/shards/{payload_ref}`: short-lived signed storage URL, expiry, digest/size and required headers.
+
+Worker has candidate snapshot HTTP handlers and a D1 resolver, but `src/index.ts` still returns 503 `SESSION_AUTH_NOT_CONFIGURED` for all `/api/v1/catalog/*` routes. These candidates remain unregistered.
+
+Accepted M1 migration `0001_catalog_m1.sql` does not define:
+- `catalog_snapshots.generation`, a positive monotonic snapshot generation.
+- `catalog_snapshot_shards.payload_ref`, the opaque `pr1_` customer-facing shard reference.
+
+The candidate D1 resolver explicitly queries these fields. Do not register it against M1, synthesize generation, or derive payload_ref from a private R2 object key. A proper additive migration must extend existing snapshot immutability/build-lock/state-machine guards and define treatment of any legacy READY rows.
+
+Owner decision requested at [Issue #5 comment 7740304487](https://github.com/wuwenhou/oumijia-edz-python/issues/5#issuecomment-7740304487):
+- APPROVE V3 ADDITIVE MIGRATION (local tests only; no deploy).
+- CHANGE REQUIRED with explicit backfill/retirement/identity policy.
+- KEEP SNAPSHOT ROUTES DISABLED and choose another approved initial-catalogue design.
+
+### Remaining gates
+
+1. Owner freezes public reservation item-4 matrix: [Issue #5 proposal 7738412280](https://github.com/wuwenhou/oumijia-edz-python/issues/5#issuecomment-7738412280).
+2. Owner decides additive snapshot v3 migration (generation + payload_ref): [Issue #5 comment 7740304487](https://github.com/wuwenhou/oumijia-edz-python/issues/5#issuecomment-7740304487).
+3. Owner provisions a dedicated `oumijia-m3-nonprod-` R2 bucket and four Actions secrets, then manually dispatches the real R2 PUT/GET/Range/SHA/cleanup test. No credentials are currently configured.
+4. After schema/API decisions, register snapshot routes local-only and test Windows HttpSnapshotTransport against Worker HTTP and non-production R2.
+5. Only after those gates and separate Owner approval, integrate CatalogClient into Tool runtime, build MSI and run clean Windows/EPLAN acceptance.
+
+Until then, M3 remains an integration candidate, not a usable installed Tool service.
