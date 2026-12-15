@@ -26,7 +26,7 @@ export type OfflineGrantRow = {
 export type OfflineDownloadRow = {
   download_id: string; grant_id: string; lease_id: string; license_id: string; device_hash: string;
   period_index: number; object_key: string; expected_sha256: string; expected_size_bytes: number;
-  state: "RESERVED" | "COMMITTED" | "RELEASED"; reserved_at: number; reservation_expires_at: number;
+  state: "RESERVED" | "STREAMING" | "COMMITTED" | "RELEASED"; reserved_at: number; reservation_expires_at: number;
   sha256: string | null; size_bytes: number | null; completed_at: number | null; failure_code: string | null;
 };
 async function queryRows<T>(db: OfflineD1Database, sql: string, ...values: Array<string | number | null>): Promise<T[]> {
@@ -143,6 +143,10 @@ export async function reserveOfflineDownload(
 
   const attemptId = crypto.randomUUID();
   const statements = [
+    db.prepare(
+      "UPDATE offline_downloads SET state='RELEASED',failure_code='RESERVATION_EXPIRED' " +
+      "WHERE grant_id=? AND state IN ('RESERVED','STREAMING') AND reservation_expires_at<=?",
+    ).bind(grant.grant_id, now),
     db.prepare("DELETE FROM offline_device_proof_nonces WHERE expires_at<=?").bind(now),
     db.prepare(
       `INSERT INTO offline_device_proof_nonces(
@@ -170,7 +174,7 @@ export async function reserveOfflineDownload(
       )
       AND NOT EXISTS (SELECT 1 FROM offline_revocation_events r WHERE r.grant_id=?)
       AND (SELECT COUNT(*) FROM offline_downloads d
-        WHERE d.grant_id=? AND d.state IN ('RESERVED','COMMITTED'))
+        WHERE d.grant_id=? AND d.state IN ('RESERVED','STREAMING','COMMITTED'))
         < (SELECT g.credits_granted FROM offline_lease_grants g WHERE g.grant_id=?)
       ON CONFLICT(download_id) DO UPDATE SET
         state='RESERVED',reserved_at=excluded.reserved_at,
@@ -197,11 +201,11 @@ export async function reserveOfflineDownload(
   let batch: Array<OfflineD1Result<unknown>>;
   try { batch = await db.batch(statements); }
   catch { throw new OfflineStoreError("OFFLINE_D1_UNAVAILABLE", 503, true); }
-  if (batch.length !== 4 || batch.some((r) => !r.success)) {
+  if (batch.length !== 5 || batch.some((r) => !r.success)) {
     throw new OfflineStoreError("OFFLINE_D1_UNAVAILABLE", 503, true);
   }
-  if (batch[1].results.length === 0) throw new OfflineStoreError("REPLAY_DETECTED");
-  const row = batch[3].results[0] as OfflineDownloadRow | undefined;
+  if (batch[2].results.length === 0) throw new OfflineStoreError("REPLAY_DETECTED");
+  const row = batch[4].results[0] as OfflineDownloadRow | undefined;
   if (!row) throw new OfflineStoreError("LIMIT_REACHED", 403);
   const same =
     row.grant_id === grant.grant_id && row.lease_id === grant.lease_id &&
@@ -213,6 +217,38 @@ export async function reserveOfflineDownload(
   return row;
 }
 
+/** Claims the only active R2 stream for this download operation. */
+export async function claimOfflineDownloadStream(
+  db: OfflineD1Database,
+  downloadId: string,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): Promise<OfflineDownloadRow> {
+  const claimed = await queryRows<OfflineDownloadRow>(
+    db,
+    `UPDATE offline_downloads SET state='STREAMING'
+     WHERE download_id=? AND state='RESERVED' AND reservation_expires_at>?
+     RETURNING *`,
+    downloadId, nowSeconds,
+  );
+  if (claimed[0]) return claimed[0];
+
+  const existing = await queryRows<OfflineDownloadRow>(
+    db, "SELECT * FROM offline_downloads WHERE download_id=? LIMIT 1", downloadId,
+  );
+  if (!existing[0]) throw new OfflineStoreError("UNKNOWN_DOWNLOAD", 404);
+  if (existing[0].state === "STREAMING") throw new OfflineStoreError("DOWNLOAD_IN_PROGRESS", 409, true);
+  if (existing[0].state === "COMMITTED") throw new OfflineStoreError("DOWNLOAD_ALREADY_COMPLETED", 409);
+  if (existing[0].state === "RELEASED") throw new OfflineStoreError("DOWNLOAD_RESERVATION_RELEASED", 409);
+  if (existing[0].reservation_expires_at <= nowSeconds) {
+    await db.prepare(
+      `UPDATE offline_downloads SET state='RELEASED',failure_code='RESERVATION_EXPIRED'
+       WHERE download_id=? AND state='RESERVED' AND reservation_expires_at<=?`,
+    ).bind(downloadId, nowSeconds).all();
+    throw new OfflineStoreError("RESERVATION_EXPIRED", 409, true);
+  }
+  throw new OfflineStoreError("DOWNLOAD_IN_PROGRESS", 409, true);
+}
+
 export async function commitOfflineDownload(
   db: OfflineD1Database,
   input: { downloadId: string; sha256: string; sizeBytes: number; nowSeconds?: number },
@@ -222,7 +258,7 @@ export async function commitOfflineDownload(
   }
   const result = await db.prepare(
     `UPDATE offline_downloads SET state='COMMITTED',sha256=?,size_bytes=?,completed_at=?
-     WHERE download_id=? AND state='RESERVED' AND expected_sha256=? AND expected_size_bytes=?
+     WHERE download_id=? AND state='STREAMING' AND expected_sha256=? AND expected_size_bytes=?
      RETURNING download_id`,
   ).bind(
     input.sha256, input.sizeBytes, input.nowSeconds ?? Math.floor(Date.now() / 1000),
@@ -242,7 +278,7 @@ export async function releaseOfflineDownload(
 ): Promise<void> {
   const result = await db.prepare(
     `UPDATE offline_downloads SET state='RELEASED',failure_code=?
-     WHERE download_id=? AND state='RESERVED' RETURNING download_id`,
+     WHERE download_id=? AND state IN ('RESERVED','STREAMING') RETURNING download_id`,
   ).bind(failureCode.slice(0, 80), downloadId).all<{ download_id: string }>();
   if (!result.success) throw new OfflineStoreError("OFFLINE_D1_UNAVAILABLE", 503, true);
 }
@@ -322,14 +358,14 @@ export async function buildGrantCloseSummary(
   const now = input.nowSeconds ?? Math.floor(Date.now() / 1000);
   const result = await db.batch([
     db.prepare(
-      "UPDATE offline_downloads SET state='RELEASED',failure_code='RESERVATION_EXPIRED' WHERE grant_id=? AND state='RESERVED' AND reservation_expires_at<=?",
+      "UPDATE offline_downloads SET state='RELEASED',failure_code='RESERVATION_EXPIRED' WHERE grant_id=? AND state IN ('RESERVED','STREAMING') AND reservation_expires_at<=?",
     ).bind(input.grantId,now),
     db.prepare("SELECT grant_id FROM offline_lease_grants WHERE grant_id=?").bind(input.grantId),
     db.prepare(
       "SELECT download_id,sha256,size_bytes FROM offline_downloads WHERE grant_id=? AND state='COMMITTED' ORDER BY download_id",
     ).bind(input.grantId),
     db.prepare(
-      "SELECT COUNT(*) AS count FROM offline_downloads WHERE grant_id=? AND state='RESERVED'",
+      "SELECT COUNT(*) AS count FROM offline_downloads WHERE grant_id=? AND state IN ('RESERVED','STREAMING')",
     ).bind(input.grantId),
   ]);
   if (result.length !== 4 || result.some((r) => !r.success)) {

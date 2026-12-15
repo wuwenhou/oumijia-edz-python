@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS offline_downloads (
   object_key TEXT NOT NULL,
   expected_sha256 TEXT NOT NULL CHECK(length(expected_sha256) = 64),
   expected_size_bytes INTEGER NOT NULL CHECK(expected_size_bytes > 0),
-  state TEXT NOT NULL CHECK(state IN ('RESERVED','COMMITTED','RELEASED')),
+  state TEXT NOT NULL CHECK(state IN ('RESERVED','STREAMING','COMMITTED','RELEASED')),
   reserved_at INTEGER NOT NULL,
   reservation_expires_at INTEGER NOT NULL,
   sha256 TEXT,

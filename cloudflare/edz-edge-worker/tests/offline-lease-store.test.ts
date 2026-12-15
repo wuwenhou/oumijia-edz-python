@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
-  applyRevocationEvent, reserveOfflineDownload,
+  applyRevocationEvent, claimOfflineDownloadStream, reserveOfflineDownload,
   type OfflineD1Database, type OfflineD1Result, type OfflineD1Statement, type OfflineGrantRow,
 } from "../src/offline-lease/store";
 import type { OfflineLeaseClaims, RevocationEvent } from "../src/offline-lease/protocol";
@@ -17,9 +17,13 @@ class FakeD1 implements OfflineD1Database {
   responses:Array<Array<OfflineD1Result<unknown>>>=[];
   keyHex="";
   cursor=0;
+  streamClaimRow:Record<string,unknown>|null=null;
+  currentDownloadRow:Record<string,unknown>|null=null;
   events=new Map<string,{event_id:string;sequence:number}>();
   prepare(sql:string):OfflineD1Statement{return new FakeStatement(sql,this);}
   async query<T>(sql:string,values:Array<string|number|null>):Promise<OfflineD1Result<T>>{
+    if(sql.startsWith("UPDATE offline_downloads SET state='STREAMING'"))return {success:true,results:this.streamClaimRow?[this.streamClaimRow as T]:[]};
+    if(sql.includes("FROM offline_downloads WHERE download_id"))return {success:true,results:this.currentDownloadRow?[this.currentDownloadRow as T]:[]};
     if(sql.includes("FROM offline_device_keys"))return {success:true,results:this.keyHex?[{public_key_hex:this.keyHex} as T]:[]};
     if(sql.includes("FROM offline_revocation_cursor"))return {success:true,results:[{last_sequence:this.cursor} as T]};
     if(sql.includes("FROM offline_revocation_events WHERE event_id")){
@@ -86,7 +90,7 @@ describe("Offline Lease D1 reservation candidate",()=>{
     const db=new FakeD1(); const now=1800000010; const proof=await signedProof(now); db.keyHex=proof.publicKey;
     db.responses.push([ok(),ok([grant])]);
     db.responses.push([
-      ok(),ok([{nonce:"nonce-demo-0001"}]),ok([{download_id:"download-0001",state:"RESERVED"}]),
+      ok(),ok(),ok([{nonce:"nonce-demo-0001"}]),ok([{download_id:"download-0001",state:"RESERVED"}]),
       ok([{
         download_id:"download-0001",grant_id:grant.grant_id,lease_id:grant.lease_id,license_id:grant.license_id,
         device_hash:grant.device_hash,period_index:grant.period_index,object_key:"sha256/aa/item",
@@ -101,20 +105,41 @@ describe("Offline Lease D1 reservation candidate",()=>{
     expect(result.state).toBe("RESERVED");
     expect(db.batches).toHaveLength(2);
     const reserveBatch=db.batches[1];
-    expect(reserveBatch).toHaveLength(4);
-    expect(reserveBatch[1].sql).toContain("ON CONFLICT(nonce) DO NOTHING");
-    expect(reserveBatch[2].sql).toContain("COUNT(*)");
-    expect(reserveBatch[2].sql).toContain("state IN ('RESERVED','COMMITTED')");
-    expect(reserveBatch[2].sql).toContain("ON CONFLICT(download_id) DO UPDATE");
+    expect(reserveBatch).toHaveLength(5);
+    expect(reserveBatch[0].sql).toContain("reservation_expires_at<=?");
+    expect(reserveBatch[2].sql).toContain("ON CONFLICT(nonce) DO NOTHING");
+    expect(reserveBatch[3].sql).toContain("COUNT(*)");
+    expect(reserveBatch[3].sql).toContain("state IN ('RESERVED','STREAMING','COMMITTED')");
+    expect(reserveBatch[3].sql).toContain("ON CONFLICT(download_id) DO UPDATE");
   });
   it("consumes an already-used proof nonce as replay before reservation",async()=>{
     const db=new FakeD1();const now=1800000010;const proof=await signedProof(now);db.keyHex=proof.publicKey;
     db.responses.push([ok(),ok([grant])]);
-    db.responses.push([ok(),ok(),ok(),ok()]);
+    db.responses.push([ok(),ok(),ok(),ok(),ok()]);
     await expect(reserveOfflineDownload(db,{
       claims,downloadId:"download-0001",objectKey:"sha256/aa/item",expectedSha256:"a".repeat(64),
       expectedSizeBytes:100,proof:{nonce:"nonce-demo-0001",timestamp:String(now),signature:proof.signature},nowSeconds:now,
     })).rejects.toMatchObject({code:"REPLAY_DETECTED"});
+  });
+});
+describe("Offline Lease single-stream claim",()=>{
+  it("permits one RESERVED-to-STREAMING claim",async()=>{
+    const db=new FakeD1();
+    db.streamClaimRow={download_id:"download-0001",state:"STREAMING"};
+    await expect(claimOfflineDownloadStream(db,"download-0001",1800000010))
+      .resolves.toMatchObject({state:"STREAMING"});
+  });
+  it("rejects a second concurrent stream for the same download ID",async()=>{
+    const db=new FakeD1();
+    db.currentDownloadRow={download_id:"download-0001",state:"STREAMING"};
+    await expect(claimOfflineDownloadStream(db,"download-0001",1800000010))
+      .rejects.toMatchObject({code:"DOWNLOAD_IN_PROGRESS"});
+  });
+  it("does not stream a previously committed download again",async()=>{
+    const db=new FakeD1();
+    db.currentDownloadRow={download_id:"download-0001",state:"COMMITTED"};
+    await expect(claimOfflineDownloadStream(db,"download-0001",1800000010))
+      .rejects.toMatchObject({code:"DOWNLOAD_ALREADY_COMPLETED"});
   });
 });
 describe("Revocation event D1 ordering",()=>{

@@ -1,6 +1,6 @@
 import { OfflineLeaseError, verifyOfflineLease, type OfflineLeaseKeyResolver } from "./protocol";
 import {
-  OfflineStoreError, commitOfflineDownload, releaseOfflineDownload, reserveOfflineDownload,
+  OfflineStoreError, claimOfflineDownloadStream, commitOfflineDownload, releaseOfflineDownload, reserveOfflineDownload,
   type OfflineD1Database, type OfflineDownloadRow,
 } from "./store";
 
@@ -46,40 +46,42 @@ export async function streamReservedOfflineDownload(input: {
   db: OfflineD1Database; bucket: OfflineR2Bucket; reservation: OfflineDownloadRow; nowSeconds?: number;
 }): Promise<Response> {
   const { db, bucket, reservation } = input;
+  const now = input.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const claimed = await claimOfflineDownloadStream(db, claimed.download_id, now);
   let object: OfflineR2Object | null;
-  try { object = await bucket.get(reservation.object_key); }
+  try { object = await bucket.get(claimed.object_key); }
   catch {
-    await releaseOfflineDownload(db,reservation.download_id,"R2_UNAVAILABLE");
+    await releaseOfflineDownload(db,claimed.download_id,"R2_UNAVAILABLE");
     throw new OfflineDownloadError("UPSTREAM_UNAVAILABLE",503,true);
   }
   if (!object) {
-    await releaseOfflineDownload(db,reservation.download_id,"OBJECT_MISSING");
+    await releaseOfflineDownload(db,claimed.download_id,"OBJECT_MISSING");
     throw new OfflineDownloadError("OBJECT_MISSING",404);
   }
   const checksum = object.checksums?.sha256 ? bytesToHex(object.checksums.sha256) : null;
-  if (object.size !== reservation.expected_size_bytes) {
-    await releaseOfflineDownload(db,reservation.download_id,"SIZE_MISMATCH");
+  if (object.size !== claimed.expected_size_bytes) {
+    await releaseOfflineDownload(db,claimed.download_id,"SIZE_MISMATCH");
     throw new OfflineDownloadError("SIZE_MISMATCH",502,true);
   }
   if (!checksum) {
-    await releaseOfflineDownload(db,reservation.download_id,"CHECKSUM_NOT_VERIFIED");
+    await releaseOfflineDownload(db,claimed.download_id,"CHECKSUM_NOT_VERIFIED");
     throw new OfflineDownloadError("CHECKSUM_NOT_VERIFIED",502,true);
   }
-  if (checksum !== reservation.expected_sha256) {
-    await releaseOfflineDownload(db,reservation.download_id,"SHA256_MISMATCH");
+  if (checksum !== claimed.expected_sha256) {
+    await releaseOfflineDownload(db,claimed.download_id,"SHA256_MISMATCH");
     throw new OfflineDownloadError("SHA256_MISMATCH",502);
   }
 
   const reader = object.body.getReader();
   let sent = 0;
-  let settled = reservation.state === "COMMITTED";
+  let settled = false;
   const stream = new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
         const part = await reader.read();
         if (part.done) {
-          if (sent !== reservation.expected_size_bytes) {
-            if (!settled) await releaseOfflineDownload(db,reservation.download_id,"TRUNCATED_STREAM");
+          if (sent !== claimed.expected_size_bytes) {
+            if (!settled) await releaseOfflineDownload(db,claimed.download_id,"TRUNCATED_STREAM");
             settled = true;
             controller.error(new OfflineDownloadError("TRUNCATED_STREAM",502,true));
             return;
@@ -87,22 +89,22 @@ export async function streamReservedOfflineDownload(input: {
           controller.close(); return;
         }
         sent += part.value.byteLength;
-        if (sent > reservation.expected_size_bytes) {
-          if (!settled) await releaseOfflineDownload(db,reservation.download_id,"SIZE_MISMATCH");
+        if (sent > claimed.expected_size_bytes) {
+          if (!settled) await releaseOfflineDownload(db,claimed.download_id,"SIZE_MISMATCH");
           settled = true;
           controller.error(new OfflineDownloadError("SIZE_MISMATCH",502)); return;
         }
-        if (sent === reservation.expected_size_bytes && !settled) {
+        if (sent === claimed.expected_size_bytes && !settled) {
           await commitOfflineDownload(db,{
-            downloadId: reservation.download_id,sha256: checksum,sizeBytes: sent,nowSeconds: input.nowSeconds,
+            downloadId: claimed.download_id,sha256: checksum,sizeBytes: sent,nowSeconds: input.nowSeconds,
           });
           settled = true;
         }
         controller.enqueue(part.value);
-        if (sent === reservation.expected_size_bytes) controller.close();
+        if (sent === claimed.expected_size_bytes) controller.close();
       } catch {
         if (!settled) {
-          try { await releaseOfflineDownload(db,reservation.download_id,"STREAM_FAILED"); } catch { /* fail closed */ }
+          try { await releaseOfflineDownload(db,claimed.download_id,"STREAM_FAILED"); } catch { /* fail closed */ }
         }
         settled = true;
         controller.error(new OfflineDownloadError("STREAM_FAILED",503,true));
@@ -111,7 +113,7 @@ export async function streamReservedOfflineDownload(input: {
     async cancel(reason) {
       try { await reader.cancel(reason); }
       finally {
-        if (!settled) { await releaseOfflineDownload(db,reservation.download_id,"CLIENT_CANCELLED"); settled = true; }
+        if (!settled) { await releaseOfflineDownload(db,claimed.download_id,"CLIENT_CANCELLED"); settled = true; }
       }
     },
   });
@@ -119,7 +121,7 @@ export async function streamReservedOfflineDownload(input: {
     status:200,
     headers:{
       "content-type":"application/octet-stream",
-      "content-length":String(reservation.expected_size_bytes),
+      "content-length":String(claimed.expected_size_bytes),
       "cache-control":"private, no-store",
       "x-content-type-options":"nosniff",
       "accept-ranges":"none",

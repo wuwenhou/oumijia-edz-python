@@ -20,16 +20,16 @@ Against Backend commit `32ac1b3797c16f874da6254e72e31979aced68a7`:
 - Device-proof canonical message and Ed25519 proof-of-possession verifier.
 - D1 migration for grants, device keys, proof nonces, downloads, revocation events and cursor.
 - First-use grant registration from a verified Lease; subsequent claims are immutable.
-- Atomic D1 batch for proof nonce + conditional quota reservation; counts both `RESERVED` and `COMMITTED`; stable download ID conflicts across different evidence.
+- Atomic D1 batch for proof nonce + conditional quota reservation; counts `RESERVED`, `STREAMING` and `COMMITTED`; an atomic RESERVED-to-STREAMING claim prevents concurrent replay of one download ID; stable download ID conflicts across different evidence.
 - Idempotent commit/release, revocation sequencing, canonical close summary and HMAC request signer.
-- Worker-proxied R2 streaming; verifies provider SHA-256/size and does not expose presigned URL.
+- Worker-proxied R2 streaming; verifies provider SHA-256/size and does not expose presigned URL. A single D1 RESERVED-to-STREAMING claim prevents concurrent duplicate streams; completed download IDs cannot be streamed again.
 
 ## Integration blockers — explicitly not implemented
 
 1. Backend stores device public keys in its SQLite prototype, but no authenticated Backend→Worker key-sync endpoint exists yet. `registerOfflineDeviceKeyFromTrustedService()` is an internal adapter only; its future caller must verify service HMAC and Backend enrollment first.
 2. Revocation ingress/ACK and outbound grant-close scheduler/routes are not registered.
 3. Catalogue resolution of asset metadata/object key must happen server-side; never accept an R2 key directly from the client.
-4. Fake-D1 tests verify SQL/batch construction; concurrent real Miniflare D1 quota-race E2E is outstanding. D1 batches are ordered atomic SQLite transactions, but this candidate has not yet tested race behavior against local D1.
+4. Fake-D1 tests verify SQL/batch construction; concurrent real Miniflare D1 quota-race E2E and local R2 binding E2E remain outstanding. D1 batches are ordered atomic SQLite transactions, but this candidate has not yet tested race behavior against local D1.
 5. Range/resume behavior and R2 stream integration need real local binding tests before route registration.
 
 ## R2 choice
