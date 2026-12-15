@@ -184,7 +184,7 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
     expect((await productionActivationDenied.json() as { error: { code: string } }).error.code)
       .toBe("CANDIDATE_ROUTE_DISABLED");
 
-    const missingVersionPolicy = await worker.fetch(new Request("https://edge.test/api/v1/session/activate", {
+    const activationMissingVersionPolicy = await worker.fetch(new Request("https://edge.test/api/v1/session/activate", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-OUMIJIA-Catalog-Client-Version": clientVersion },
       body: JSON.stringify({
@@ -193,8 +193,8 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
         client_version: clientVersion,
       }),
     }), { ...workerEnv, SUPPORTED_CATALOG_CLIENT_VERSIONS_JSON: undefined } as never);
-    expect(missingVersionPolicy.status).toBe(503);
-    expect((await missingVersionPolicy.json() as { error: { code: string } }).error.code)
+    expect(activationMissingVersionPolicy.status).toBe(503);
+    expect((await activationMissingVersionPolicy.json() as { error: { code: string } }).error.code)
       .toBe("CLIENT_VERSION_POLICY_NOT_CONFIGURED");
 
     const missingVersionHeader = await worker.fetch(new Request("https://edge.test/api/v1/session/activate", {
@@ -281,8 +281,8 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
       headers: headers("http-e2e-no-version-policy"),
       body: JSON.stringify({ version_id: versionId }),
     }), { ...workerEnv, SUPPORTED_CATALOG_CLIENT_VERSIONS_JSON: undefined } as never);
-    expect(missingVersionPolicy.status).toBe(503);
-    expect((await missingVersionPolicy.json() as { error: { code: string } }).error.code)
+    expect(activationMissingVersionPolicy.status).toBe(503);
+    expect((await activationMissingVersionPolicy.json() as { error: { code: string } }).error.code)
       .toBe("CLIENT_VERSION_POLICY_NOT_CONFIGURED");
 
     const preflight = await worker.fetch(new Request("https://edge.test/api/v1/downloads", {
