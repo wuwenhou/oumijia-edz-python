@@ -3,7 +3,8 @@ import worker from "../src/index";
 
 type TestEnv = {
   APP_ENV?: string;
-  ALLOWED_ORIGIN?: string;\n  OFFLINE_LEASE_LOCAL_ENABLED?: string;
+  ALLOWED_ORIGIN?: string;
+  OFFLINE_LEASE_LOCAL_ENABLED?: string;
   DB?: { prepare: (sql: string) => { first: <T>() => Promise<T | null> } };
 };
 
@@ -120,7 +121,8 @@ describe("Worker foundation routes", () => {
     expect(response.status).toBe(503);
     expect(body.error.code).toBe("CANDIDATE_ROUTE_DISABLED");
   });
-\n  it("does not enable wildcard or unconfigured CORS", async () => {
+
+  it("does not enable wildcard or unconfigured CORS", async () => {
     const response = await worker.fetch(
       request("/readyz", "OPTIONS", { Origin: "https://untrusted.example" }),
       {} as TestEnv as never,

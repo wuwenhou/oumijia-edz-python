@@ -44,7 +44,11 @@ async function handleRequest(request:Request,env:Env):Promise<Response> {
  if(path==="/readyz"&&(request.method==="GET"||request.method==="HEAD")) return handleReady(request,env);
  if(path==="/internal/v1/device-keys/events") return handleDeviceKeyEventsRequest(request,env);
  if(path==="/internal/v1/offline-lease/device-keys") return handleDeviceKeySyncRequest(request,env);
- if(path==="/api/v1/offline/download") {\n  if(env.APP_ENV!=="local"||env.OFFLINE_LEASE_LOCAL_ENABLED!=="true")\n   return errorResponse(request,env,503,"CANDIDATE_ROUTE_DISABLED","The Offline Lease stream-proxy experiment is local-only and disabled by default.",false);\n  return handleOfflineDownloadRequest(request,env);\n }
+ if(path==="/api/v1/offline/download") {
+  if(env.APP_ENV!=="local"||env.OFFLINE_LEASE_LOCAL_ENABLED!=="true")
+   return errorResponse(request,env,503,"CANDIDATE_ROUTE_DISABLED","The Offline Lease stream-proxy experiment is local-only and disabled by default.",false);
+  return handleOfflineDownloadRequest(request,env);
+ }
  if(request.method!=="GET"&&request.method!=="HEAD")
   return errorResponse(request,env,405,"METHOD_NOT_ALLOWED","This endpoint does not support the requested method.");
  if(path==="/api/v1/catalog"||path.startsWith("/api/v1/catalog/"))
