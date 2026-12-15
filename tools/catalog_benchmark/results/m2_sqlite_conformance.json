@@ -1,0 +1,34 @@
+{
+ "target": "sqlite",
+ "evidence": "SQLite prototype only (NOT Cloudflare D1)",
+ "checks": {
+  "test_catalog_contract_v03.py": {
+   "cmd": "/usr/local/bin/python -m unittest ...",
+   "returncode": 0,
+   "tail": [
+    "................................................",
+    "----------------------------------------------------------------------",
+    "Ran 48 tests in 1.050s",
+    "",
+    "OK"
+   ]
+  },
+  "test_version_policy.py": {
+   "cmd": "/usr/local/bin/python -m unittest ...",
+   "returncode": 0,
+   "tail": [
+    "..............",
+    "----------------------------------------------------------------------",
+    "Ran 14 tests in 0.003s",
+    "",
+    "OK"
+   ]
+  },
+  "fts5_available": {
+   "returncode": 0,
+   "tail": [
+    "FTS5 available"
+   ]
+  }
+ }
+}

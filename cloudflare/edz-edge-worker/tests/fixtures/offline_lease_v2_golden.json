@@ -1,0 +1,13 @@
+{
+  "schema_version":2,
+  "notice":"PUBLIC TEST VECTOR ONLY. Never configure this test key in production.",
+  "algorithm":"Ed25519",
+  "lease_prefix":"oumj-lease1",
+  "kid":"lease-test-kid-01",
+  "test_only_private_seed_hex":"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+  "public_key_hex":"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+  "payload":{"v":2,"typ":"offline-lease","iss":"oumijia-license-server","aud":"oumijia-catalog","kid":"lease-test-kid-01","sub":"lic_golden_0001","dev":"device-hash-golden-01","plan":"FREE","period_start":1800000000,"period_end":1802592000,"period_index":0,"grant_id":"gr_golden_0001","lease_id":"le_golden_0001","credits_granted":30,"iat":1800000000,"exp":1800259200},
+  "payload_base64url_no_padding":"eyJhdWQiOiJvdW1pamlhLWNhdGFsb2ciLCJjcmVkaXRzX2dyYW50ZWQiOjMwLCJkZXYiOiJkZXZpY2UtaGFzaC1nb2xkZW4tMDEiLCJleHAiOjE4MDAyNTkyMDAsImdyYW50X2lkIjoiZ3JfZ29sZGVuXzAwMDEiLCJpYXQiOjE4MDAwMDAwMDAsImlzcyI6Im91bWlqaWEtbGljZW5zZS1zZXJ2ZXIiLCJraWQiOiJsZWFzZS10ZXN0LWtpZC0wMSIsImxlYXNlX2lkIjoibGVfZ29sZGVuXzAwMDEiLCJwZXJpb2RfZW5kIjoxODAyNTkyMDAwLCJwZXJpb2RfaW5kZXgiOjAsInBlcmlvZF9zdGFydCI6MTgwMDAwMDAwMCwicGxhbiI6IkZSRUUiLCJzdWIiOiJsaWNfZ29sZGVuXzAwMDEiLCJ0eXAiOiJvZmZsaW5lLWxlYXNlIiwidiI6Mn0",
+  "signature_base64url_no_padding":"hwM9b5iwOkE2hDC0QEJY_en8tsCK9a5NX3KQtRv-jNg9zSIjixy_0qOthpm_Ym5wbeC8D-xp809M5-R0c2fBCw",
+  "token":"oumj-lease1.eyJhdWQiOiJvdW1pamlhLWNhdGFsb2ciLCJjcmVkaXRzX2dyYW50ZWQiOjMwLCJkZXYiOiJkZXZpY2UtaGFzaC1nb2xkZW4tMDEiLCJleHAiOjE4MDAyNTkyMDAsImdyYW50X2lkIjoiZ3JfZ29sZGVuXzAwMDEiLCJpYXQiOjE4MDAwMDAwMDAsImlzcyI6Im91bWlqaWEtbGljZW5zZS1zZXJ2ZXIiLCJraWQiOiJsZWFzZS10ZXN0LWtpZC0wMSIsImxlYXNlX2lkIjoibGVfZ29sZGVuXzAwMDEiLCJwZXJpb2RfZW5kIjoxODAyNTkyMDAwLCJwZXJpb2RfaW5kZXgiOjAsInBlcmlvZF9zdGFydCI6MTgwMDAwMDAwMCwicGxhbiI6IkZSRUUiLCJzdWIiOiJsaWNfZ29sZGVuXzAwMDEiLCJ0eXAiOiJvZmZsaW5lLWxlYXNlIiwidiI6Mn0.hwM9b5iwOkE2hDC0QEJY_en8tsCK9a5NX3KQtRv-jNg9zSIjixy_0qOthpm_Ym5wbeC8D-xp809M5-R0c2fBCw"
+}

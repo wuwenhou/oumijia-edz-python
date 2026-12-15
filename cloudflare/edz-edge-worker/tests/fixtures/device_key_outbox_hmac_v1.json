@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "notice": "PUBLIC TEST VECTOR ONLY. Never configure this test key in production.",
+  "algorithm": "HMAC-SHA256",
+  "test_key_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+  "method": "POST",
+  "path": "/internal/v1/device-keys/events",
+  "timestamp": 1800000000,
+  "nonce": "DEVICE_NONCE_0001",
+  "body_utf8": "{\"events\":[{\"action\":\"ENROLL\",\"device_hash\":\"device-hash-golden-01\",\"event_id\":\"dk_10b0b90b8c734f9a8ef3d512a386c93c\",\"license_id\":\"lic_golden_0001\",\"public_key_hex\":\"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\",\"revision\":1}],\"schema_version\":1}",
+  "body_sha256_hex": "f66df86ce4bd5db64845c24fca3cb71c07a381cfd9ae2fb860509d2e527ec593",
+  "canonical_input_utf8": "POST\n/internal/v1/device-keys/events\n1800000000\nDEVICE_NONCE_0001\nf66df86ce4bd5db64845c24fca3cb71c07a381cfd9ae2fb860509d2e527ec593",
+  "signature_hex": "3fc5e5812614eecf34e913627be912b35c6d3941376091111769708932ec4fbb"
+}

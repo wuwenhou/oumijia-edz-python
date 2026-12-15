@@ -1,0 +1,57 @@
+name: M3 Cloudflare Worker local checks
+
+on:
+  push:
+    branches:
+      - agent/m3-cloudflare-d1-workers-r2
+    paths:
+      - "cloudflare/edz-edge-worker/**"
+      - "migrations/d1/**"
+      - ".github/workflows/m3-cloudflare-worker.yml"
+  pull_request:
+    paths:
+      - "cloudflare/edz-edge-worker/**"
+      - "migrations/d1/**"
+      - ".github/workflows/m3-cloudflare-worker.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  local-checks:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cloudflare/edz-edge-worker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Check Python runtime for local License Server HTTP integration
+        run: python3 --version
+      - name: Checkout pinned Backend License Server source for real HTTP integration
+        uses: actions/checkout@v4
+        with:
+          ref: e40f80dbac484553abf7dc6265176df1c50998b2
+          path: backend-reference
+      - name: Verify Backend reference package and export path
+        run: |
+          test -f "$GITHUB_WORKSPACE/backend-reference/edzbot/__init__.py"
+          test -f "$GITHUB_WORKSPACE/backend-reference/edzbot/license/http_api.py"
+          echo "OUMIJIA_BACKEND_REF_ROOT=$GITHUB_WORKSPACE/backend-reference" >> "$GITHUB_ENV"
+          echo "OUMIJIA_BACKEND_REF_SHA=e40f80dbac484553abf7dc6265176df1c50998b2" >> "$GITHUB_ENV"
+          echo "Pinned Backend reference: e40f80dbac484553abf7dc6265176df1c50998b2"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: cloudflare/edz-edge-worker/package.json
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Verify migration copy, typecheck and unit tests
+        run: npm run check
+      - name: Apply accepted D1 migrations to local Miniflare only
+        run: npm run db:migrate:local
+      - name: Verify snapshot write barrier in local D1
+        run: npm run test:snapshot-lock:local

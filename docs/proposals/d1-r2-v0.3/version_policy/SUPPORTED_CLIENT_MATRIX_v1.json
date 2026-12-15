@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "policy_version": "1.0.0",
+  "status": "DRAFT",
+  "default_action": "DENY",
+  "range_representation": {
+    "format": "MAJOR.MINOR.PATCH.BUILD",
+    "min_bound": "INCLUSIVE",
+    "max_bound": "EXCLUSIVE"
+  },
+  "active_supported_clients": [],
+  "catalog_schema_formats": [
+    {
+      "catalog_schema_version": 3,
+      "format_id": "d1-r2-v0.3",
+      "status": "DRAFT"
+    }
+  ],
+  "owner_approval": {
+    "required": true,
+    "process": "Any change to this matrix requires a reviewed GitHub change and explicit owner approval recorded in the coordination issue. The default action is DENY; no real Tool release is supported until an owner-approved ACTIVE entry exists."
+  },
+  "notes": "The active list is intentionally empty. Synthetic entries used by tests must never be added here."
+}

@@ -1,0 +1,40 @@
+{
+  "profile_id": "m2-3m-v1",
+  "description": "Deterministic synthetic OUMIJIA EDZ Library catalogue workload for M2. Synthetic only: no Telegram, production, customer or personal data.",
+  "seed": 20261212,
+  "counts": {
+    "manufacturers": 2000,
+    "products": 2500000,
+    "artifacts": 3000000,
+    "publications": 3000000,
+    "blob_objects": 3000000,
+    "artifact_versions": 3000000,
+    "artifact_product_links": 4500000
+  },
+  "historical_version_stress_multiplier": 0.2,
+  "link_distribution": {
+    "primary_per_artifact": 1,
+    "related_total": 1500000,
+    "rule": "every artifact has one PRIMARY link; every second artifact adds one RELATED link"
+  },
+  "filename_distribution": {
+    "styles": ["<Manufacturer>_<n>.edz", "<PART>.edz", "<part lower>.edz", "<Part> (1).edz", "<Part>_copy.edz", "EDZ_<year>-<n>.edz"],
+    "mixed_case": true,
+    "punctuation": true,
+    "duplicate_like": "about 2% of filenames reuse a previous base name with a suffix",
+    "unicode": "Vietnamese with diacritics and accented Latin; a no-diacritic alias is stored in the FTS table"
+  },
+  "size_distribution_mib": {
+    "lt_10": 0.60,
+    "10_100": 0.32,
+    "100_500": 0.075,
+    "gt_500": 0.005
+  },
+  "assumptions": [
+    "Every artifact has one publication and one current version in this profile; versions are 1:1 with artifacts.",
+    "Every blob object has a unique fake SHA-256 so no deduplication is exercised in the 3M baseline.",
+    "Destinations are a single private synthetic channel; message IDs are synthetic.",
+    "Strings are synthetic and generated from fixed word lists; they are not claims about the real catalogue.",
+    "The optional historical stress variant adds 20% extra versions; it is not part of the baseline counts."
+  ]
+}

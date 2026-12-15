@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "notice": "PUBLIC TEST VECTOR ONLY. Never configure this test key in production.",
+  "algorithm": "Ed25519",
+  "domain": "oumj-revocation1",
+  "event_id_rule": "rev_ + hex(SHA-256(UTF-8 of canonical JSON {grant_id,lease_id,license_id,device_hash,revoked_at,reason}))",
+  "test_only_private_seed_hex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+  "public_key_hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+  "event": {
+    "sequence": 1,
+    "grant_id": "gr_golden_0001",
+    "lease_id": "le_golden_0001",
+    "license_id": "lic_golden_0001",
+    "device_hash": "device-hash-golden-01",
+    "revoked_at": "2026-12-15T00:00:00Z",
+    "reason": "device_rebind",
+    "event_id": "rev_2a4287e0bfbf2b63679c8a9ab15ad5e4900c52cb70c63a9a16ed57bda31f7111",
+    "signature": "0xPaL1gnHv6WFXdrwcZsU9W4AuFCqh2N3QixZQh9464fFkWdJGlwrrJC6d_zgcHT9DhtHIzJl6xc72LweharCQ"
+  }
+}

@@ -1,0 +1,56 @@
+name: M3 R2 non-production object E2E
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_nonproduction_bucket:
+        description: "Confirm this writes only to the dedicated oumijia-m3-nonprod-* bucket"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: m3-r2-nonprod-e2e
+  cancel-in-progress: false
+
+jobs:
+  r2-nonproduction-e2e:
+    if: ${{ inputs.confirm_nonproduction_bucket == true }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cloudflare/edz-edge-worker
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: agent/m3-cloudflare-d1-workers-r2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: cloudflare/edz-edge-worker/package.json
+      - name: Install Worker dependencies
+        run: npm install --no-audit --no-fund
+      - name: Validate non-production bucket and credentials
+        env:
+          OUMIJIA_M3_R2_NONPROD_ACCOUNT_ID: ${{ secrets.OUMIJIA_M3_R2_NONPROD_ACCOUNT_ID }}
+          OUMIJIA_M3_R2_NONPROD_BUCKET_NAME: ${{ secrets.OUMIJIA_M3_R2_NONPROD_BUCKET_NAME }}
+          OUMIJIA_M3_R2_NONPROD_ACCESS_KEY_ID: ${{ secrets.OUMIJIA_M3_R2_NONPROD_ACCESS_KEY_ID }}
+          OUMIJIA_M3_R2_NONPROD_SECRET_ACCESS_KEY: ${{ secrets.OUMIJIA_M3_R2_NONPROD_SECRET_ACCESS_KEY }}
+        run: |
+          test -n "$OUMIJIA_M3_R2_NONPROD_ACCOUNT_ID"
+          test -n "$OUMIJIA_M3_R2_NONPROD_BUCKET_NAME"
+          test -n "$OUMIJIA_M3_R2_NONPROD_ACCESS_KEY_ID"
+          test -n "$OUMIJIA_M3_R2_NONPROD_SECRET_ACCESS_KEY"
+          [[ "$OUMIJIA_M3_R2_NONPROD_BUCKET_NAME" =~ ^oumijia-m3-nonprod-[a-z0-9-]{1,48}$ ]]
+          echo "Non-production R2 inputs are present; values are not printed."
+      - name: PUT / GET / Range / SHA-256 / cleanup against non-production R2
+        env:
+          OUMIJIA_M3_R2_NONPROD_ACCOUNT_ID: ${{ secrets.OUMIJIA_M3_R2_NONPROD_ACCOUNT_ID }}
+          OUMIJIA_M3_R2_NONPROD_BUCKET_NAME: ${{ secrets.OUMIJIA_M3_R2_NONPROD_BUCKET_NAME }}
+          OUMIJIA_M3_R2_NONPROD_ACCESS_KEY_ID: ${{ secrets.OUMIJIA_M3_R2_NONPROD_ACCESS_KEY_ID }}
+          OUMIJIA_M3_R2_NONPROD_SECRET_ACCESS_KEY: ${{ secrets.OUMIJIA_M3_R2_NONPROD_SECRET_ACCESS_KEY }}
+        run: npx vitest run tests/r2-nonprod-object-e2e.test.ts

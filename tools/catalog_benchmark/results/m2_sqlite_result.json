@@ -1,0 +1,241 @@
+{
+ "db": "data/catalog.db",
+ "evidence": "SQLite prototype only (NOT Cloudflare D1)",
+ "storage": {
+  "file_bytes": 7041478656,
+  "page_size": 4096,
+  "page_count": 1719111,
+  "logical_bytes": 7041478656,
+  "freelist_pages": 130,
+  "wal_bytes": 0
+ },
+ "tables": {
+  "manufacturers": 2000,
+  "products": 2500000,
+  "catalog_artifacts": 3000000,
+  "catalog_publications": 3000000,
+  "blob_objects": 3000000,
+  "artifact_versions": 3000000,
+  "artifact_product_links": 4500000,
+  "catalog_fts": 3000000
+ },
+ "index_and_table_bytes": [
+  {
+   "name": "blob_objects",
+   "bytes": 1026670592
+  },
+  {
+   "name": "products",
+   "bytes": 569143296
+  },
+  {
+   "name": "artifact_versions",
+   "bytes": 424710144
+  },
+  {
+   "name": "catalog_publications",
+   "bytes": 410599424
+  },
+  {
+   "name": "catalog_fts_content",
+   "bytes": 409448448
+  },
+  {
+   "name": "catalog_artifacts",
+   "bytes": 320884736
+  },
+  {
+   "name": "sqlite_autoindex_blob_objects_3",
+   "bytes": 314175488
+  },
+  {
+   "name": "sqlite_autoindex_blob_objects_4",
+   "bytes": 299950080
+  },
+  {
+   "name": "sqlite_autoindex_artifact_versions_4",
+   "bytes": 299950080
+  },
+  {
+   "name": "catalog_fts_data",
+   "bytes": 299937792
+  },
+  {
+   "name": "sqlite_autoindex_artifact_versions_3",
+   "bytes": 292667392
+  },
+  {
+   "name": "sqlite_autoindex_blob_objects_2",
+   "bytes": 250740736
+  },
+  {
+   "name": "idx_versions_sha",
+   "bytes": 250740736
+  },
+  {
+   "name": "sqlite_autoindex_artifact_product_links_1",
+   "bytes": 186036224
+  },
+  {
+   "name": "artifact_product_links",
+   "bytes": 165924864
+  },
+  {
+   "name": "idx_products_manufacturer_mpn",
+   "bytes": 102641664
+  },
+  {
+   "name": "idx_publications_published",
+   "bytes": 99975168
+  },
+  {
+   "name": "sqlite_autoindex_artifact_versions_2",
+   "bytes": 96071680
+  },
+  {
+   "name": "idx_artifact_product_links_product",
+   "bytes": 88825856
+  },
+  {
+   "name": "idx_artifacts_filename_key",
+   "bytes": 85118976
+  },
+  {
+   "name": "sqlite_autoindex_products_2",
+   "bytes": 82673664
+  },
+  {
+   "name": "idx_products_mpn",
+   "bytes": 82673664
+  },
+  {
+   "name": "sqlite_autoindex_catalog_publications_1",
+   "bytes": 68685824
+  },
+  {
+   "name": "sqlite_autoindex_catalog_publications_3",
+   "bytes": 65056768
+  },
+  {
+   "name": "sqlite_autoindex_catalog_publications_2",
+   "bytes": 61784064
+  }
+ ],
+ "queries": {
+  "Q1_exact_part_key": {
+   "p50_ms": 0.062,
+   "p95_ms": 1.335,
+   "p99_ms": 1.335,
+   "min_ms": 0.037,
+   "max_ms": 1.335,
+   "query_plan": [
+    "SEARCH products USING INDEX sqlite_autoindex_products_2 (eplan_part_key=?)"
+   ]
+  },
+  "Q2a_prefix_like": {
+   "p50_ms": 0.113,
+   "p95_ms": 0.224,
+   "p99_ms": 0.224,
+   "min_ms": 0.104,
+   "max_ms": 0.224,
+   "query_plan": [
+    "SCAN catalog_artifacts"
+   ]
+  },
+  "Q2b_prefix_range": {
+   "p50_ms": 0.557,
+   "p95_ms": 1.522,
+   "p99_ms": 1.522,
+   "min_ms": 0.201,
+   "max_ms": 1.522,
+   "query_plan": [
+    "SEARCH catalog_artifacts USING INDEX idx_artifacts_filename_key (filename_key_v1>? AND filename_key_v1<?)"
+   ]
+  },
+  "Q4_substring_scan": {
+   "p50_ms": 552.464,
+   "p95_ms": 728.531,
+   "p99_ms": 728.531,
+   "min_ms": 0.134,
+   "max_ms": 728.531,
+   "query_plan": [
+    "SCAN catalog_artifacts"
+   ]
+  },
+  "Q6_product_part_lookup": {
+   "p50_ms": 0.734,
+   "p95_ms": 1.652,
+   "p99_ms": 1.652,
+   "min_ms": 0.384,
+   "max_ms": 1.652,
+   "query_plan": [
+    "SEARCH p USING INDEX sqlite_autoindex_products_2 (eplan_part_key=?)",
+    "SEARCH l USING INDEX idx_artifact_product_links_product (product_id=?)",
+    "SEARCH a USING COVERING INDEX sqlite_autoindex_catalog_artifacts_1 (catalog_artifact_id=?)"
+   ]
+  },
+  "Q7_manufacturer_filter": {
+   "p50_ms": 0.406,
+   "p95_ms": 0.93,
+   "p99_ms": 0.93,
+   "min_ms": 0.171,
+   "max_ms": 0.93,
+   "query_plan": [
+    "SEARCH products USING INDEX idx_products_manufacturer_mpn (manufacturer_id=?)"
+   ]
+  },
+  "Q8_pagination": {
+   "p50_ms": 56.82,
+   "p95_ms": 110.343,
+   "p99_ms": 110.343,
+   "min_ms": 0.446,
+   "max_ms": 110.343,
+   "query_plan": [
+    "SCAN catalog_artifacts USING COVERING INDEX sqlite_autoindex_catalog_artifacts_1"
+   ]
+  },
+  "Q9_combined": {
+   "p50_ms": 104.257,
+   "p95_ms": 427.681,
+   "p99_ms": 427.681,
+   "min_ms": 29.959,
+   "max_ms": 427.681,
+   "query_plan": [
+    "SEARCH p USING INDEX idx_products_manufacturer_mpn (manufacturer_id=?)",
+    "SEARCH l USING INDEX idx_artifact_product_links_product (product_id=?)",
+    "SEARCH a USING INDEX sqlite_autoindex_catalog_artifacts_1 (catalog_artifact_id=?)",
+    "SEARCH v USING INDEX sqlite_autoindex_artifact_versions_2 (catalog_artifact_id=?)"
+   ]
+  },
+  "Q3_fts_token": {
+   "p50_ms": 0.103,
+   "p95_ms": 5.601,
+   "p99_ms": 5.601,
+   "min_ms": 0.066,
+   "max_ms": 5.601,
+   "query_plan": [
+    "SCAN catalog_fts VIRTUAL TABLE INDEX 0:M4"
+   ]
+  },
+  "Q5_fts_ascii_alias": {
+   "p50_ms": 0.07,
+   "p95_ms": 0.075,
+   "p99_ms": 0.075,
+   "min_ms": 0.068,
+   "max_ms": 0.075,
+   "query_plan": [
+    "SCAN catalog_fts VIRTUAL TABLE INDEX 0:M4"
+   ]
+  }
+ },
+ "concurrency": {
+  "threads": 4,
+  "queries_per_thread": 10,
+  "total_queries": 40,
+  "wall_seconds": 9.405,
+  "qps": 4.3,
+  "p50_ms": 929.245,
+  "p95_ms": 1149.557,
+  "p99_ms": 1236.022
+ }
+}
