@@ -131,13 +131,15 @@ describe("Backend device-key batch inbox — Miniflare D1", () => {
   });
 
   it("revokes the device key and blocks its existing active grants", async () => {
-    const now = Math.floor(Date.now() / 1000);
+    const grantNow = Math.floor(Date.now() / 1000);
     await db.prepare(
       "INSERT INTO offline_lease_grants(grant_id,lease_id,license_id,device_hash,plan,period_start,period_end,period_index,credits_granted,issued_at,expires_at,state,registered_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
     ).bind("grant_device_revoke_01", "lease_device_revoke_01", licenseId, deviceHash,
-      "FREE", now - 100, now + 86400, 0, 30, now - 10, now + 3600, "ACTIVE", now).run();
+      "FREE", grantNow - 100, grantNow + 86400, 0, 30, grantNow - 10, grantNow + 3600, "ACTIVE", grantNow).run();
     const id = await eventId("REVOKE", null, 3);
+    const requestStartedAt = Math.floor(Date.now() / 1000);
     const response = await send(batch(event("REVOKE", null, 3, id)), "device-event-revoke-003");
+    const responseFinishedAt = Math.floor(Date.now() / 1000);
     const payload = await response.json() as { data: { acks: Array<{ status: string }> } };
     expect(response.status).toBe(200);
     expect(payload.data.acks[0].status).toBe("APPLIED");
@@ -146,7 +148,8 @@ describe("Backend device-key batch inbox — Miniflare D1", () => {
     const grant = await db.prepare("SELECT state FROM offline_lease_grants WHERE grant_id=?")
       .bind("grant_device_revoke_01").first<{ state: string }>();
     expect(key?.revision).toBe(3);
-    expect(key?.revoked_at).toBe(now);
+    expect(key?.revoked_at).toBeGreaterThanOrEqual(requestStartedAt);
+    expect(key?.revoked_at).toBeLessThanOrEqual(responseFinishedAt);
     expect(grant?.state).toBe("REVOKED");
   });
 
