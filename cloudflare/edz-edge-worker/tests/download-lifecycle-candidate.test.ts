@@ -217,6 +217,69 @@ describe("Direct R2 customer download lifecycle candidate — Miniflare D1 + moc
     deps.signUrl = original;
   });
 
+  it("reconciles a committed License Server reservation into the D1 mirror on GET", async () => {
+    const idem = "idem_download_terminal_commit";
+    const create = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method:"POST",headers:headers(idem),body:JSON.stringify({version_id:versionId}),
+    }),deps);
+    expect(create.status).toBe(200);
+    const id = "res_" + idem;
+    const reservation = [...ls.rows.values()].find(value => value.reservation_id === id)!;
+    reservation.state = "COMMITTED";
+
+    const refresh = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + id, {
+      method:"GET",headers:{Authorization:"Bearer "+token,"X-OUMIJIA-Catalog-Client-Version":"1.2.3.4"},
+    }),deps);
+    expect(refresh.status).toBe(200);
+    expect((await refresh.json() as {data:{state:string}}).data.state).toBe("COMMITTED");
+    const mirror = await db.prepare(
+      "SELECT state,committed_sha256,committed_size_bytes FROM customer_download_reservations WHERE download_id=?",
+    ).bind(id).first<{state:string;committed_sha256:string|null;committed_size_bytes:number|null}>();
+    expect(mirror).toEqual({state:"COMMITTED",committed_sha256:sha,committed_size_bytes:1234});
+  });
+
+  it("reconciles a released License Server reservation into the D1 mirror on GET", async () => {
+    const idem = "idem_download_terminal_release";
+    const create = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method:"POST",headers:headers(idem),body:JSON.stringify({version_id:versionId}),
+    }),deps);
+    expect(create.status).toBe(200);
+    const id = "res_" + idem;
+    const reservation = [...ls.rows.values()].find(value => value.reservation_id === id)!;
+    reservation.state = "RELEASED";
+
+    const refresh = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + id, {
+      method:"GET",headers:{Authorization:"Bearer "+token,"X-OUMIJIA-Catalog-Client-Version":"1.2.3.4"},
+    }),deps);
+    expect(refresh.status).toBe(409);
+    expect((await refresh.json() as {error:{code:string}}).error.code).toBe("RESERVATION_NOT_ACTIVE");
+    const mirror = await db.prepare(
+      "SELECT state FROM customer_download_reservations WHERE download_id=?",
+    ).bind(id).first<{state:string}>();
+    expect(mirror?.state).toBe("RELEASED");
+  });
+
+  it("reconciles an expired License Server reservation into the D1 mirror on GET", async () => {
+    const idem = "idem_download_terminal_expired";
+    const create = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method:"POST",headers:headers(idem),body:JSON.stringify({version_id:versionId}),
+    }),deps);
+    expect(create.status).toBe(200);
+    const id = "res_" + idem;
+    const reservation = [...ls.rows.values()].find(value => value.reservation_id === id)!;
+    reservation.state = "EXPIRED";
+
+    const refresh = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + id, {
+      method:"GET",headers:{Authorization:"Bearer "+token,"X-OUMIJIA-Catalog-Client-Version":"1.2.3.4"},
+    }),deps);
+    expect(refresh.status).toBe(410);
+    expect((await refresh.json() as {error:{code:string}}).error.code).toBe("RESERVATION_EXPIRED");
+    const mirror = await db.prepare(
+      "SELECT state FROM customer_download_reservations WHERE download_id=?",
+    ).bind(id).first<{state:string}>();
+    expect(mirror?.state).toBe("EXPIRED");
+  });
+
   it("fails closed when a reservation's idempotency key is reused for a different version", async () => {
     await db.prepare("INSERT INTO artifact_versions VALUES(?,?,?,?,?,?)").bind("version_download_0002","artifact_download_01","blob_download_01",sha,1234,"ACTIVE").run();
     const response = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {

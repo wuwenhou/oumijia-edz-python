@@ -128,7 +128,9 @@ export function createHttpLicenseReservationGateway(input: {
       throw new LicenseServerError(error?.code ?? "LICENSE_SERVER_ERROR", response.status);
     }
     const dto = payload as Partial<ReservationDto>;
-    if (!dto.reservation_id || !dto.state || !dto.expires_at ||
+    const validStates: ReservationDto["state"][] = ["RESERVED", "COMMITTED", "RELEASED", "EXPIRED"];
+    if (!dto.reservation_id || !validStates.includes(dto.state as ReservationDto["state"]) || !dto.expires_at ||
+        !Number.isFinite(Date.parse(dto.expires_at)) ||
         !/^[0-9a-f]{64}$/.test(dto.expected_sha256 ?? "") ||
         !Number.isSafeInteger(dto.expected_size_bytes) || (dto.expected_size_bytes ?? 0) <= 0) {
       throw new LicenseServerError("LICENSE_SERVER_BAD_RESPONSE", 502);
@@ -261,11 +263,31 @@ async function loadById(db: CatalogD1Database, downloadId: string): Promise<Down
     "SELECT * FROM customer_download_reservations WHERE download_id=?", downloadId);
   return rows[0] ?? null;
 }
+async function reconcileTerminalReservation(
+  db: CatalogD1Database, row: DownloadLifecycleRow, dto: ReservationDto, updatedAt: string,
+): Promise<void> {
+  if (dto.state === "RESERVED") return;
+  if (dto.state === "COMMITTED") {
+    // A COMMITTED reservation can only be returned by the License Server after
+    // exact expected SHA/size verification, so mirror those trusted expected values.
+    await all(db,
+      "UPDATE customer_download_reservations SET state='COMMITTED',committed_sha256=expected_sha256," +
+      "committed_size_bytes=expected_size_bytes,updated_at=? " +
+      "WHERE download_id=? AND reservation_id=? AND state IN ('RESERVED','DOWNLOADING')",
+      updatedAt, row.download_id, row.reservation_id);
+    return;
+  }
+  await all(db,
+    "UPDATE customer_download_reservations SET state=?,updated_at=? " +
+    "WHERE download_id=? AND reservation_id=? AND state IN ('RESERVED','DOWNLOADING')",
+    dto.state, updatedAt, row.download_id, row.reservation_id);
+}
 async function persistReservation(db: CatalogD1Database, input: {
   dto: ReservationDto; claims: SessionClaims; version: DownloadableVersion; idempotencyKey: string; now: string;
 }): Promise<DownloadLifecycleRow> {
   const { dto, claims, version, idempotencyKey, now } = input;
-  if (dto.expected_sha256 !== version.sha256 || dto.expected_size_bytes !== version.size_bytes ||
+  if (!["RESERVED", "COMMITTED", "RELEASED", "EXPIRED"].includes(dto.state) ||
+      dto.expected_sha256 !== version.sha256 || dto.expected_size_bytes !== version.size_bytes ||
       !/^res_[A-Za-z0-9_-]{8,128}$/.test(dto.reservation_id)) {
     throw new LicenseServerError("LICENSE_SERVER_RESERVATION_MISMATCH", 502);
   }
@@ -386,6 +408,7 @@ export async function handleDownloadLifecycleCandidate(
       const row = await persistReservation(deps.db, {
         dto, claims, version, idempotencyKey: idem, now: nowIso(deps),
       });
+      await reconcileTerminalReservation(deps.db, row, dto, nowIso(deps));
       if (dto.state === "EXPIRED") return json(410, null, "RESERVATION_EXPIRED");
       if (dto.state === "RELEASED") return json(409, null, "RESERVATION_NOT_ACTIVE");
       if (dto.state === "COMMITTED") return json(200, { download_id: row.download_id, state: "COMMITTED", expires_at: row.expires_at });
@@ -428,6 +451,7 @@ export async function handleDownloadLifecycleCandidate(
     });
     if (dto.reservation_id !== row.reservation_id || dto.expected_sha256 !== row.expected_sha256 ||
         dto.expected_size_bytes !== row.expected_size_bytes) throw new LicenseServerError("LICENSE_SERVER_RESERVATION_MISMATCH", 502);
+    await reconcileTerminalReservation(deps.db, row, dto, nowIso(deps));
     if (dto.state === "EXPIRED") return json(410, null, "RESERVATION_EXPIRED");
     if (dto.state === "RELEASED") return json(409, null, "RESERVATION_NOT_ACTIVE");
     if (dto.state === "COMMITTED") return json(200, { download_id: downloadId, state: "COMMITTED", expires_at: row.expires_at });
