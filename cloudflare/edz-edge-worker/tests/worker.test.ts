@@ -3,7 +3,7 @@ import worker from "../src/index";
 
 type TestEnv = {
   APP_ENV?: string;
-  ALLOWED_ORIGIN?: string;
+  ALLOWED_ORIGIN?: string;\n  OFFLINE_LEASE_LOCAL_ENABLED?: string;
   DB?: { prepare: (sql: string) => { first: <T>() => Promise<T | null> } };
 };
 
@@ -110,7 +110,17 @@ describe("Worker foundation routes", () => {
     expect(getBody.error.code).toBe("NOT_FOUND");
   });
 
-  it("does not enable wildcard or unconfigured CORS", async () => {
+
+  it("keeps the legacy Offline Lease stream-proxy candidate disabled outside explicit local mode", async () => {
+    const response = await worker.fetch(
+      request("/api/v1/offline/download", "POST", { "Content-Type": "application/json" }),
+      { APP_ENV: "production", OFFLINE_LEASE_LOCAL_ENABLED: "true" } as TestEnv as never,
+    );
+    const body = await response.json() as { error: { code: string } };
+    expect(response.status).toBe(503);
+    expect(body.error.code).toBe("CANDIDATE_ROUTE_DISABLED");
+  });
+\n  it("does not enable wildcard or unconfigured CORS", async () => {
     const response = await worker.fetch(
       request("/readyz", "OPTIONS", { Origin: "https://untrusted.example" }),
       {} as TestEnv as never,

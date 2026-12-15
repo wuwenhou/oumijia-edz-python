@@ -34,3 +34,4 @@ A direct signed GET URL is a bearer credential and can be replayed during its sh
 8. Keep offline-lease stream-proxy endpoint isolated or remove it after the direct-R2 flow has its own local integration evidence.
 
 No Worker deployment, R2 bucket, paid resource, real License Server secret, main merge or Tool runtime/MSI/EPLAN change is authorized by this ADR.
+\n\n## Legacy Offline Lease stream-proxy gate\n\nThe older `/api/v1/offline/download` Miniflare E2E route is explicitly gated by `APP_ENV=local` AND `OFFLINE_LEASE_LOCAL_ENABLED=true`. The Wrangler local config does not set the feature flag. Outside explicit local mode the route returns `503 CANDIDATE_ROUTE_DISABLED`. This proxy is an experiment only; it is not the approved direct-R2 release path.\n
