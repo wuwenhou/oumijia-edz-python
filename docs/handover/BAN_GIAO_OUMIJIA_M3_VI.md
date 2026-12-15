@@ -297,3 +297,55 @@ Chỉ xác nhận M3 sẵn sàng khi có bằng chứng cho tất cả các cổ
 - [ ] Owner phê duyệt rõ mọi hành động release/deploy/production.
 
 Cho tới khi các mục này có bằng chứng, trạng thái phải ghi là **đang phát triển / ứng viên tích hợp**, không phải production-ready.
+
+
+---
+
+## 11. Cập nhật tiến độ tiếp quản — 15/12/2026 (bổ sung sau snapshot ban đầu)
+
+Đây là bản cập nhật mới hơn so với bảng commit ở đầu tài liệu. Khi tiếp tục, vẫn phải kiểm tra lại HEAD và CI.
+
+### HEAD/CI đã xác minh
+
+| Agent | Branch HEAD mới | CI đúng HEAD | Kết quả |
+|---|---|---|---|
+| AGENT-01 Windows | `030ebd9b2a0d38b6bca8297ddb84c754e2ced651` | [49548626417](https://github.com/wuwenhou/Tool-Oumijia-EPLAN/actions/runs/49548626417) | PASS |
+| AGENT-02 Backend | `e40f80dbac484553abf7dc6265176df1c50998b2` | [49560305846](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49560305846) | 150 tests + 90 subtests PASS |
+| AGENT-03 Worker | `128fa05c89f48c61d07f00b6171aeba980480963` | [49564958594](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49564958594) | 29/29 test files, 238/238 tests PASS |
+
+### Worker hiện đã làm được trong môi trường kiểm thử
+
+- Device-key event ID/HMAC fixture Backend và Worker thống nhất; event ID có trusted `license_id`.
+- Worker xử lý đúng `NOT_FOUND`, `NOT_DOWNLOADABLE`, `CACHE_PENDING`; không reserve quota khi version chưa sẵn sàng.
+- Signed URL issuance và lỗi signer có response/error mapping; test clock thống nhất.
+- D1 mirror được reconcile khi License Server cho biết reservation `COMMITTED`, `RELEASED` hoặc `EXPIRED`.
+- Worker đã nối customer download candidate qua `worker.fetch`, nhưng **chỉ local-only**: phải có cả `APP_ENV=local` và `CUSTOMER_DOWNLOADS_LOCAL_ENABLED=true`. Production hoặc chỉ bật feature flag sẽ nhận 503 `CANDIDATE_ROUTE_DISABLED`.
+- Compatibility matrix hiện mặc định deny: phải cấu hình `SUPPORTED_CATALOG_CLIENT_VERSIONS_JSON` với danh sách canonical `MAJOR.MINOR.PATCH.BUILD`; thiếu danh sách trả 503 `CLIENT_VERSION_POLICY_NOT_CONFIGURED`.
+- CORS allow-methods đã có DELETE cho release.
+
+### Kiểm thử HTTP thật Backend ↔ Worker
+
+CI Worker dùng pinned Backend commit `e40f80dbac484553abf7dc6265176df1c50998b2`, chạy License Server Python thật với SQLite tạm và TCP localhost; Worker gọi qua HTTP gateway/HMAC thực, không mock HTTP response Backend.
+
+Đã kiểm tra:
+1. Reserve → download ID ổn định.
+2. Replay cùng idempotency key → cùng reservation, không tạo quota reservation thứ hai.
+3. GET refresh → cùng download ID.
+4. Commit đúng SHA-256/size và replay commit.
+5. Release, release replay, commit sau release.
+6. Commit-vs-release race qua Worker HTTP gateway; đúng một terminal state thắng.
+7. Quota limit và `LIMIT_REACHED`.
+8. Worker router local-only guard; production flag riêng lẻ không bật route.
+9. Thiếu client-version allow-list bị fail-closed.
+
+Đây là **local HTTP integration**, không phải Cloudflare deployment. Signed URL được tạo/kiểm tra bằng credentials R2 giả; **chưa tải object R2 thật**, chưa kiểm tra Range/Resume với bucket thật.
+
+### Quyết định còn cần Owner
+
+- Đề xuất API freeze (quota 429 `LIMIT_REACHED`, commit replay idempotent, commit sau RELEASED 409 `RESERVATION_NOT_ACTIVE`, commit sau EXPIRED 410 `RESERVATION_EXPIRED`, release sau COMMITTED trả 200 COMMITTED no-op) nằm tại [Backend Issue #5 comment 7738412280](https://github.com/wuwenhou/oumijia-edz-python/issues/5#issuecomment-7738412280). Chưa coi là API freeze cho tới khi Owner/AGENT-01/02 ACK.
+- Backend hiện trả 409 `CANNOT_RELEASE_COMMITTED`; Windows đề xuất release sau commit là no-op 200. Cần Owner quyết định.
+- AGENT-01 được giao bổ sung bounded polling cho `202 RESERVED` trên [Windows Issue #9 comment 7738525334](https://github.com/wuwenhou/Tool-Oumijia-EPLAN/issues/9#issuecomment-7738525334). Tại thời điểm cập nhật chưa có commit mới cho poller.
+- Chưa có R2 bucket non-production để test tải object thật; chưa có Worker production binding, chưa merge/deploy.
+- Chưa tích hợp CatalogClient vào Tool runtime, chưa tạo MSI tích hợp M3, chưa EPLAN acceptance test.
+
+**Việc tiếp theo:** (1) nhận Owner + Agent01/02 ACK cho item 4; (2) hoàn tất Windows 202 poller; (3) chạy controlled real R2 object/Range test trong non-production; (4) sau phê duyệt mới xem xét bật customer route và nối Tool runtime; (5) build/test MSI. Không bỏ qua bất kỳ bước change-control nào.
