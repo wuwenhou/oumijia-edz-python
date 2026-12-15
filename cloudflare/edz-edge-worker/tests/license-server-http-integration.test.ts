@@ -137,6 +137,7 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
       ALLOWED_ORIGIN: "https://tool.test",
       DB: db,
       SESSION_SIGNING_KEYS_JSON: JSON.stringify({ k1: "s".repeat(32) }),
+      SUPPORTED_CATALOG_CLIENT_VERSIONS_JSON: JSON.stringify([clientVersion]),
       LICENSE_SERVER_BASE_URL: "http://127.0.0.1:" + backend.bootstrap.port,
       LICENSE_SERVER_HMAC_SECRET: "h".repeat(32),
       R2_ACCOUNT_ID: accountId,
@@ -174,6 +175,15 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
     }), { ...workerEnv, APP_ENV: "production", CUSTOMER_DOWNLOADS_LOCAL_ENABLED: "true" } as never);
     expect(productionDenied.status).toBe(503);
     expect((await productionDenied.json() as { error: { code: string } }).error.code).toBe("CANDIDATE_ROUTE_DISABLED");
+
+    const missingVersionPolicy = await worker.fetch(new Request("https://edge.test/api/v1/downloads", {
+      method: "POST",
+      headers: headers("http-e2e-no-version-policy"),
+      body: JSON.stringify({ version_id: versionId }),
+    }), { ...workerEnv, SUPPORTED_CATALOG_CLIENT_VERSIONS_JSON: undefined } as never);
+    expect(missingVersionPolicy.status).toBe(503);
+    expect((await missingVersionPolicy.json() as { error: { code: string } }).error.code)
+      .toBe("CLIENT_VERSION_POLICY_NOT_CONFIGURED");
 
     const preflight = await worker.fetch(new Request("https://edge.test/api/v1/downloads", {
       method: "OPTIONS",

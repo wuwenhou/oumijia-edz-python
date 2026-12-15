@@ -72,6 +72,8 @@ export type DownloadLifecycleEnv = {
   LICENSE_SERVER_HMAC_SECRET?: string;
   R2_ACCOUNT_ID?: string; R2_BUCKET_NAME?: string;
   R2_ACCESS_KEY_ID?: string; R2_SECRET_ACCESS_KEY?: string;
+  /** JSON array of exact canonical MAJOR.MINOR.PATCH.BUILD versions allowed by the owner. Missing means deny all. */
+  SUPPORTED_CATALOG_CLIENT_VERSIONS_JSON?: string;
 };
 const encoder = new TextEncoder();
 function json(status: number, data: unknown, code: string | null = null, retryable = false): Response {
@@ -144,8 +146,27 @@ export function createHttpLicenseReservationGateway(input: {
     release: (id, v) => post("/internal/v1/reservations/" + encodeURIComponent(id) + "/release", v),
   };
 }
+function parseSupportedClientVersions(raw: string | undefined): Set<string> | null {
+  if (!raw) return null;
+  if (raw.length > 8192) throw new Error("CLIENT_VERSION_POLICY_INVALID");
+  let value: unknown;
+  try { value = JSON.parse(raw); } catch { throw new Error("CLIENT_VERSION_POLICY_INVALID"); }
+  if (!Array.isArray(value) || value.length < 1 || value.length > 256 ||
+      value.some((item) => typeof item !== "string")) {
+    throw new Error("CLIENT_VERSION_POLICY_INVALID");
+  }
+  const versions = new Set<string>();
+  for (const version of value as string[]) {
+    try { compareCanonicalClientVersions(version, version); }
+    catch { throw new Error("CLIENT_VERSION_POLICY_INVALID"); }
+    if (versions.has(version)) throw new Error("CLIENT_VERSION_POLICY_INVALID");
+    versions.add(version);
+  }
+  return versions;
+}
 export function createDownloadLifecycleDependencies(env: DownloadLifecycleEnv): DownloadLifecycleDeps {
   if (!env.DB) throw new Error("DOWNLOAD_D1_NOT_CONFIGURED");
+  const supportedVersions = parseSupportedClientVersions(env.SUPPORTED_CATALOG_CLIENT_VERSIONS_JSON);
   const ring = parseSessionKeyRing(env.SESSION_SIGNING_KEYS_JSON);
   if (!env.LICENSE_SERVER_BASE_URL || !env.LICENSE_SERVER_HMAC_SECRET) throw new Error("LICENSE_SERVER_NOT_CONFIGURED");
   const licenseServer = createHttpLicenseReservationGateway({
@@ -165,6 +186,7 @@ export function createDownloadLifecycleDependencies(env: DownloadLifecycleEnv): 
     licenseServer,
     expectedR2Host: env.R2_ACCOUNT_ID + ".r2.cloudflarestorage.com",
     expectedR2BucketName: env.R2_BUCKET_NAME,
+    isClientSupported: supportedVersions ? (version) => supportedVersions.has(version) : undefined,
     signUrl: (sha, ttl) => createBlobPresignedUrl(r2Env, sha, "GET", ttl),
   };
 }
@@ -185,7 +207,8 @@ async function authenticate(request: Request, deps: DownloadLifecycleDeps): Prom
     if (error instanceof InvalidClientVersionError) throw new LicenseServerError("CLIENT_VERSION_REQUIRED", 400);
     throw error;
   }
-  if (deps.isClientSupported && !deps.isClientSupported(version)) throw new LicenseServerError("CLIENT_VERSION_UNSUPPORTED", 400);
+  if (!deps.isClientSupported) throw new LicenseServerError("CLIENT_VERSION_POLICY_NOT_CONFIGURED", 503);
+  if (!deps.isClientSupported(version)) throw new LicenseServerError("CLIENT_VERSION_UNSUPPORTED", 400);
   return verifySessionToken(auth.slice(7), {
     resolveKey: deps.resolveSessionKey,
     nowSeconds: deps.nowSeconds?.(),
@@ -272,6 +295,7 @@ function mapLicenseError(error: LicenseServerError): { status: number; code: str
     NOT_FOUND: { status: 404, code: "NOT_FOUND", retryable: false },
     NOT_DOWNLOADABLE: { status: 409, code: "NOT_DOWNLOADABLE", retryable: false },
     CACHE_PENDING: { status: 503, code: "CACHE_PENDING", retryable: true },
+    CLIENT_VERSION_POLICY_NOT_CONFIGURED: { status: 503, code: "CLIENT_VERSION_POLICY_NOT_CONFIGURED", retryable: false },
   };
   return map[error.code] ?? { status: error.status >= 500 ? 503 : error.status, code: error.code, retryable: error.status >= 500 };
 }
