@@ -7,8 +7,8 @@
   "path": "/internal/v1/device-keys/events",
   "timestamp": 1800000000,
   "nonce": "DEVICE_NONCE_0001",
-  "body_utf8": "{\"events\":[{\"action\":\"ENROLL\",\"device_hash\":\"device-hash-golden-01\",\"event_id\":\"dk_golden_0001\",\"public_key_hex\":\"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\",\"revision\":1}],\"schema_version\":1}",
-  "body_sha256_hex": "87a5d4cdb0f591222b92cecdd342f4150f8a15fc61575359ed8ed7174e6ff274",
-  "canonical_input_utf8": "POST\n/internal/v1/device-keys/events\n1800000000\nDEVICE_NONCE_0001\n87a5d4cdb0f591222b92cecdd342f4150f8a15fc61575359ed8ed7174e6ff274",
-  "signature_hex": "1b3949df57967cc26cc9460768482d0c74c4eea95fcd356fac9d271db1fd6637"
+  "body_utf8": "{\"events\":[{\"action\":\"ENROLL\",\"device_hash\":\"device-hash-golden-01\",\"event_id\":\"dk_golden_0001\",\"license_id\":\"lic_golden_0001\",\"public_key_hex\":\"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\",\"revision\":1}],\"schema_version\":1}",
+  "body_sha256_hex": "7ee40b04051000f49991976cfa06da4b343a181e6834d1af6569a6af593902f5",
+  "canonical_input_utf8": "POST\n/internal/v1/device-keys/events\n1800000000\nDEVICE_NONCE_0001\n7ee40b04051000f49991976cfa06da4b343a181e6834d1af6569a6af593902f5",
+  "signature_hex": "a0271ddd8e46fb35832c4c186a472c34fe0b62f6900f61ec264cd83fd00611b3"
 }

@@ -401,3 +401,12 @@ Proposed resolution for owner review: add a required `kid` to the signed revocat
 - **Key rotation (PROPOSED):** 90-day target for lease/revocation signing keys; old public keys stay on the Worker for at least 7 days after the last lease or revocation event issued under them (covers the 72 h lease TTL plus rollout). Emergency compromise means immediate retirement and may interrupt still-valid offline leases - documented, never silent.
 - **Golden vector:** `contracts/m3/device_key_outbox_hmac_v1.json` (HMAC-SHA256, public test key only; signature `1b3949df...`).
 - **AGENT-03 coordination:** the Backend -> Worker conversation is tested only against a local mock Worker. Real Worker endpoints, ACK persistence and nonce storage remain PROPOSED and must be agreed before integration.
+
+### 15.1 Worker device-key endpoint alignment (Worker HEAD a959df7)
+
+- Event fields: `event_id, license_id, device_hash, action, public_key_hex, revision`. `license_id` comes only from the authenticated online-session binding `(license_id, device_hash) -> public_key` (`enqueue_from_session`), never from customer request fields.
+- `POST /internal/v1/device-keys/events` keeps the canonical HMAC over the raw body; `X-OUMIJIA-Kid` selects the secret but **is not part of the canonical bytes**.
+- The Worker response is the standard envelope: ACKs are read from `response.data.acks` (never top level). Statuses `APPLIED | DUPLICATE` advance the contiguous checkpoint; `CONFLICT` marks the event FAILED; unknown, malformed or missing ACKs do not advance the checkpoint and follow bounded retry/backoff.
+- `REVOKE` events carry `public_key_hex: null`.
+- Shared HMAC golden vector regenerated over the actual batch body including the trusted `license_id` (`contracts/m3/device_key_outbox_hmac_v1.json`, signature `a0271ddd...`).
+- The separate signed revocation-event v2 is **not dispatched** until the owner, AGENT-01 and AGENT-03 ACK the exact golden bytes.

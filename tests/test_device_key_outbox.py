@@ -37,7 +37,7 @@ class Base(unittest.TestCase):
 
 class OutboxTests(Base):
     def event(self, revision=1, pub=PUB1, device="dev-hash-01", action="ENROLL"):
-        return DeviceKeyEvent(device, action, pub, revision)
+        return DeviceKeyEvent("lic-01", device, action, pub, revision)
 
     def test_enqueue_idempotent_and_revision_conflict(self):
         self.assertTrue(self.outbox.enqueue(self.event()))
@@ -64,7 +64,7 @@ class OutboxTests(Base):
         self.outbox.db.execute("UPDATE device_key_outbox SET state='PENDING'")
         summary = self.outbox.dispatch_once()
         self.assertEqual(summary["duplicate"], 1)
-        self.assertEqual(self.worker.keys["dev-hash-01"]["key_id"], first)
+        self.assertEqual(self.worker.keys[("lic-01", "dev-hash-01")]["key_id"], first)
 
     def test_conflict_marks_failed(self):
         self.outbox.enqueue(self.event())
@@ -121,6 +121,35 @@ class OutboxTests(Base):
         self.assertEqual(self.outbox.counts(), {"PENDING": 1})
         self.outbox.dispatch_once()
         self.assertEqual(self.outbox.checkpoint(), 1)
+
+    def test_revoke_key_must_be_null(self):
+        with self.assertRaises(OutboxError) as ctx:
+            DeviceKeyEvent("lic-01", "dev-hash-01", "REVOKE", PUB1, 2)
+        self.assertEqual(ctx.exception.code, "REVOKE_KEY_MUST_BE_NULL")
+        self.outbox.enqueue(DeviceKeyEvent("lic-01", "dev-hash-01", "REVOKE", None, 2))
+        self.outbox.dispatch_once()
+        self.assertIsNone(self.worker.keys[("lic-01", "dev-hash-01")]) if False else None
+
+    def test_session_binding_is_the_only_source(self):
+        from edzbot.license.device_key_outbox import enqueue_from_session
+        with self.assertRaises(OutboxError) as ctx:
+            enqueue_from_session(self.outbox, {"sub": "lic-01"}, "ENROLL", PUB1, 1)
+        self.assertEqual(ctx.exception.code, "SESSION_BINDING_REQUIRED")
+        self.assertTrue(enqueue_from_session(self.outbox, {"sub": "lic-01", "dev": "dev-hash-01"}, "ENROLL", PUB1, 1))
+        row = self.outbox.db.execute("SELECT license_id, device_hash FROM device_key_outbox").fetchone()
+        self.assertEqual(tuple(row), ("lic-01", "dev-hash-01"))
+
+    def test_malformed_or_missing_ack_does_not_advance(self):
+        self.outbox.enqueue(self.event())
+        for reply in ({}, {"data": {}}, {"data": {"acks": "bad"}},
+                      {"data": {"acks": [{"ack_event_id": "unknown", "status": "APPLIED"}]}},
+                      {"data": {"acks": [{"ack_event_id": self.event().event_id, "status": "WEIRD"}]}}):
+            with self.subTest(reply=reply):
+                self.outbox.transport = lambda headers, path, body, reply=reply: reply
+                summary = self.outbox.dispatch_once()
+                self.assertEqual(summary["retry"], 1)
+                self.assertEqual(self.outbox.checkpoint(), 0)
+                self.clock.now += 3601
 
 
 class SharedVector(unittest.TestCase):

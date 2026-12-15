@@ -23,6 +23,7 @@ SCHEMA = (
     """CREATE TABLE IF NOT EXISTS device_key_outbox(
         seq INTEGER PRIMARY KEY,
         event_id TEXT NOT NULL UNIQUE,
+        license_id TEXT NOT NULL,
         device_hash TEXT NOT NULL,
         action TEXT NOT NULL CHECK(action IN ('ENROLL','REVOKE')),
         public_key_hex TEXT,
@@ -74,22 +75,40 @@ def hmac_canonical_input(method, path, timestamp, nonce, body: bytes) -> bytes:
 
 
 class DeviceKeyEvent:
-    def __init__(self, device_hash, action, public_key_hex, revision):
+    def __init__(self, license_id, device_hash, action, public_key_hex, revision):
+        if not isinstance(license_id, str) or not license_id:
+            raise OutboxError("INVALID_LICENSE_ID")
         if action not in ("ENROLL", "REVOKE"):
             raise OutboxError("INVALID_ACTION")
+        if action == "REVOKE" and public_key_hex is not None:
+            raise OutboxError("REVOKE_KEY_MUST_BE_NULL")
         if action == "ENROLL" and (not isinstance(public_key_hex, str) or len(public_key_hex) != 64):
             raise OutboxError("INVALID_DEVICE_KEY")
+        self.license_id = license_id
         self.device_hash = device_hash
         self.action = action
         self.public_key_hex = public_key_hex
         self.revision = int(revision)
-        identity = canonical_json({"device_hash": device_hash, "action": action,
+        identity = canonical_json({"license_id": license_id, "device_hash": device_hash, "action": action,
                                    "public_key_hex": public_key_hex, "revision": self.revision})
         self.event_id = "dk_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
 
     def as_dict(self):
-        return {"event_id": self.event_id, "device_hash": self.device_hash, "action": self.action,
-                "public_key_hex": self.public_key_hex, "revision": self.revision}
+        return {"event_id": self.event_id, "license_id": self.license_id, "device_hash": self.device_hash,
+                "action": self.action, "public_key_hex": self.public_key_hex, "revision": self.revision}
+
+
+def enqueue_from_session(outbox, session_claims, action, public_key_hex, revision):
+    """Bind a device key only through an authenticated online session.
+
+    ``license_id`` and ``device_hash`` come exclusively from the verified
+    session claims, never from customer request fields.
+    """
+    license_id = session_claims.get("sub")
+    device_hash = session_claims.get("dev")
+    if not license_id or not device_hash:
+        raise OutboxError("SESSION_BINDING_REQUIRED")
+    return outbox.enqueue(DeviceKeyEvent(license_id, device_hash, action, public_key_hex, revision))
 
 
 class WorkerHMACSigner:
@@ -143,6 +162,10 @@ class MockWorker:
         payload = json.loads(body)
         acks = []
         for event in payload.get("events", []):
+            identity = (event.get("license_id"), event.get("device_hash"))
+            if not isinstance(identity[0], str) or not identity[0]:
+                acks.append({"ack_event_id": event.get("event_id"), "status": "CONFLICT", "worker_key_id": None})
+                continue
             if event["event_id"] in self.conflict_events:
                 acks.append({"ack_event_id": event["event_id"], "status": "CONFLICT", "worker_key_id": None})
                 continue
@@ -150,24 +173,24 @@ class MockWorker:
                 acks.append({"ack_event_id": event["event_id"], "status": "DUPLICATE",
                              "worker_key_id": self.seen_events[event["event_id"]]})
                 continue
-            current = self.keys.get(event["device_hash"])
+            current = self.keys.get(identity)
             if current and event["revision"] <= current["revision"]:
-                acks.append({"ack_event_id": event["event_id"], "status": "CONFLICT", "worker_key_id": current["key_id"]})
+                acks.append({"ack_event_id": event["event_id"], "status": "CONFLICT",
+                             "worker_key_id": current["key_id"]})
                 continue
             if event["action"] == "ENROLL":
-                key_id = "wk_" + hashlib.sha256((event["device_hash"] + event["public_key_hex"] + str(event["revision"])).encode()).hexdigest()[:16]
-                self.keys[event["device_hash"]] = {"key_id": key_id, "public_key_hex": event["public_key_hex"],
-                                                    "revision": event["revision"], "state": "ACTIVE"}
+                key_id = "wk_" + hashlib.sha256((str(identity) + event["public_key_hex"] + str(event["revision"])).encode()).hexdigest()[:16]
+                self.keys[identity] = {"key_id": key_id, "public_key_hex": event["public_key_hex"],
+                                       "revision": event["revision"], "state": "ACTIVE"}
                 self.seen_events[event["event_id"]] = key_id
                 acks.append({"ack_event_id": event["event_id"], "status": "APPLIED", "worker_key_id": key_id})
             else:
-                current = self.keys.get(event["device_hash"])
                 key_id = current["key_id"] if current else None
                 if current:
-                    self.keys[event["device_hash"]] = dict(current, state="REVOKED", revision=event["revision"])
+                    self.keys[identity] = dict(current, state="REVOKED", revision=event["revision"])
                 self.seen_events[event["event_id"]] = key_id
                 acks.append({"ack_event_id": event["event_id"], "status": "APPLIED", "worker_key_id": key_id})
-        return {"acks": acks}
+        return {"data": {"acks": acks}}
 
 
 class DeviceKeyOutbox:
@@ -213,9 +236,10 @@ class DeviceKeyOutbox:
                 if existing["event_id"] != event.event_id:
                     raise OutboxError("REVISION_CONFLICT", existing["event_id"])
                 return False
-            db.execute("""INSERT INTO device_key_outbox(event_id,device_hash,action,public_key_hex,revision,created_at)
-                VALUES(?,?,?,?,?,?)""",
-                (event.event_id, event.device_hash, event.action, event.public_key_hex, event.revision, self.clock()))
+            db.execute("""INSERT INTO device_key_outbox(event_id,license_id,device_hash,action,public_key_hex,revision,created_at)
+                VALUES(?,?,?,?,?,?,?)""",
+                (event.event_id, event.license_id, event.device_hash, event.action, event.public_key_hex,
+                 event.revision, self.clock()))
         return True
 
     def checkpoint(self):
@@ -233,8 +257,8 @@ class DeviceKeyOutbox:
                                (self.clock(), batch)).fetchall()
         if not rows:
             return {"acked": 0, "duplicate": 0, "conflict": 0, "retry": 0}
-        events = [{"event_id": r["event_id"], "device_hash": r["device_hash"], "action": r["action"],
-                   "public_key_hex": r["public_key_hex"], "revision": r["revision"]} for r in rows]
+        events = [{"event_id": r["event_id"], "license_id": r["license_id"], "device_hash": r["device_hash"],
+                   "action": r["action"], "public_key_hex": r["public_key_hex"], "revision": r["revision"]} for r in rows]
         body = canonical_json({"schema_version": 1, "events": events}).encode("utf-8")
         headers = self.signer.sign("POST", self.path, body)
         summary = {"acked": 0, "duplicate": 0, "conflict": 0, "retry": 0}
@@ -250,26 +274,36 @@ class DeviceKeyOutbox:
                                (state, attempts, self.clock() + delay, type(exc).__name__, row["seq"]))
             summary["retry"] = len(rows)
             return summary
-        acks = {a["ack_event_id"]: a for a in reply.get("acks", [])}
+        data = reply.get("data") if isinstance(reply, dict) else None
+        raw_acks = data.get("acks") if isinstance(data, dict) else None
+        acks = {}
+        if isinstance(raw_acks, list):
+            for ack in raw_acks:
+                if isinstance(ack, dict) and isinstance(ack.get("ack_event_id"), str):
+                    acks[ack["ack_event_id"]] = ack
         with self._tx() as db:
             for row in rows:
                 ack = acks.get(row["event_id"])
-                if ack is None:
-                    db.execute("UPDATE device_key_outbox SET last_error='MISSING_ACK' WHERE seq=?", (row["seq"],))
-                    summary["retry"] += 1
-                    continue
-                status = ack.get("status")
+                status = ack.get("status") if ack else None
                 if status == "CONFLICT":
                     db.execute("UPDATE device_key_outbox SET state='FAILED',last_error='WORKER_CONFLICT',worker_key_id=? WHERE seq=?",
                                (ack.get("worker_key_id"), row["seq"]))
                     summary["conflict"] += 1
                     continue
+                if status not in ("APPLIED", "DUPLICATE"):
+                    # Unknown, malformed or missing ACK: keep the row pending with
+                    # bounded backoff; the checkpoint never skips it.
+                    attempts = row["attempts"] + 1
+                    state = "FAILED" if attempts >= self.max_attempts else "PENDING"
+                    delay = min(3600, self.base_delay * 2 ** min(attempts, 10))
+                    db.execute("UPDATE device_key_outbox SET state=?,attempts=?,next_attempt_at=?,last_error=? WHERE seq=?",
+                               (state, attempts, self.clock() + delay,
+                                "MISSING_ACK" if ack is None else f"UNKNOWN_ACK_{status}", row["seq"]))
+                    summary["retry"] += 1
+                    continue
                 db.execute("UPDATE device_key_outbox SET state='ACKED',worker_key_id=?,last_error=NULL WHERE seq=?",
                            (ack.get("worker_key_id"), row["seq"]))
-                if status == "DUPLICATE":
-                    summary["duplicate"] += 1
-                else:
-                    summary["acked"] += 1
+                summary["acked" if status == "APPLIED" else "duplicate"] += 1
                 if ack.get("worker_key_id"):
                     db.execute("""INSERT INTO device_key_sync VALUES(?,?,?,?)
                         ON CONFLICT(device_hash) DO UPDATE SET worker_key_id=excluded.worker_key_id,
