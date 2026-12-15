@@ -398,3 +398,63 @@ Do not call M3 ready for real use until all relevant gates are evidenced:
 - [ ] Owner explicitly approves any release/deployment/production action.
 
 **Until these gates are complete, label the project “development / integration candidate”, not “production-ready”.**
+
+
+---
+
+## 12. Progress update — 2026-12-15 (after original snapshot)
+
+This section supersedes the earlier branch-status table where it conflicts. Treat these values as a later verified snapshot; always re-check current refs and exact-head Actions before resuming.
+
+### Exact remote HEAD / CI
+
+| Agent | Branch HEAD | Exact-head CI | Result |
+|---|---|---|---|
+| AGENT-01 Windows | \`030ebd9b2a0d38b6bca8297ddb84c754e2ced651\` | [49548626417](https://github.com/wuwenhou/Tool-Oumijia-EPLAN/actions/runs/49548626417) | PASS |
+| AGENT-02 Backend | \`e40f80dbac484553abf7dc6265176df1c50998b2\` | [49560305846](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49560305846) | 150 tests + 90 subtests PASS |
+| AGENT-03 Worker | \`128fa05c89f48c61d07f00b6171aeba980480963\` | [49564958594](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49564958594) | 29/29 test files, 238/238 tests PASS |
+
+### Worker changes now verified locally
+
+- Backend/Worker deterministic event ID and HMAC golden vector are byte-aligned; \`license_id\` is part of the trusted event identity.
+- Version availability is checked before quota reservation: \`NOT_FOUND\`, \`NOT_DOWNLOADABLE\`, and retryable \`CACHE_PENDING\` are distinct.
+- URL issuance errors are awaited and mapped to API envelopes; test signer and Worker share one deterministic clock.
+- D1 mirrors License Server terminal states \`COMMITTED\`, \`RELEASED\`, and \`EXPIRED\`.
+- Customer download candidate is dispatched through \`worker.fetch\`, but **local-only**: requires both \`APP_ENV=local\` and \`CUSTOMER_DOWNLOADS_LOCAL_ENABLED=true\`. Production or the feature flag alone still returns 503 \`CANDIDATE_ROUTE_DISABLED\`.
+- Client compatibility is now truly default-deny. \`SUPPORTED_CATALOG_CLIENT_VERSIONS_JSON\` must contain exact canonical \`MAJOR.MINOR.PATCH.BUILD\` versions; missing policy returns 503 \`CLIENT_VERSION_POLICY_NOT_CONFIGURED\`.
+- CORS preflight includes DELETE for release.
+
+### Real local HTTP integration (not a deployed service)
+
+Worker CI checks out pinned Backend commit \`e40f80dbac484553abf7dc6265176df1c50998b2\`, starts the actual Python SQLite LicenseService + stdlib HTTP server on localhost, then calls it through the actual Worker HTTP gateway with HMAC/session verification and Miniflare D1.
+
+Verified sequence:
+1. Reserve and stable server-issued download ID.
+2. Idempotent replay with the same key, no second reservation.
+3. GET refresh under the same ID.
+4. Commit exact SHA-256/size; duplicate matching commit.
+5. Release and release replay; commit after RELEASED.
+6. Commit-vs-release race through the Worker HTTP gateway; exactly one terminal state wins.
+7. Quota limit and \`LIMIT_REACHED\`.
+8. Actual Worker router local-only route gate and production fail-closed behavior.
+9. Missing client-version allow-list is fail-closed.
+
+The signed URL is generated and URL policy is checked using synthetic R2 credentials. This is **not** an actual R2 object transfer, Cloudflare deployment, production D1/R2 or customer traffic. No Range/resume against a real bucket is verified.
+
+### Remaining owner and integration blockers
+
+- Proposed public API freeze is on [Backend Issue #5 comment 7738412280](https://github.com/wuwenhou/oumijia-edz-python/issues/5#issuecomment-7738412280). It recommends 429 \`LIMIT_REACHED\`, idempotent matching commit, 409 \`RESERVATION_NOT_ACTIVE\` for RELEASED, 410 \`RESERVATION_EXPIRED\` for EXPIRED, and 200 COMMITTED no-op for release-after-commit. This is **not frozen** until Owner/AGENT-01/02 explicitly ACK.
+- Backend currently returns 409 \`CANNOT_RELEASE_COMMITTED\`; Windows proposed a 200 COMMITTED no-op. Owner decision required.
+- AGENT-01 bounded \`202 RESERVED\` poller task is on [Windows Issue #9 comment 7738525334](https://github.com/wuwenhou/Tool-Oumijia-EPLAN/issues/9#issuecomment-7738525334). No new Agent01 poller commit was verified at this snapshot.
+- A non-production R2 bucket/credentials are not available in this workstream; actual object download and Range/resume have not been tested.
+- No Tool runtime integration, new MSI, EPLAN acceptance test or release exists for M3.
+
+### Next execution order
+
+1. Obtain Owner + AGENT-01/02 ACK on API item 4.
+2. Complete the Windows bounded 202 poller.
+3. Run a controlled real R2 object download + integrity + Range/resume test in non-production.
+4. Only after contract freeze and approvals, consider customer-route activation and Tool runtime wiring.
+5. Build and test the new MSI/installer on clean supported Windows/EPLAN systems.
+
+Do not bypass change control or label the product production-ready until every required gate is evidenced.
