@@ -79,6 +79,8 @@ describe("Direct R2 customer download lifecycle candidate — Miniflare D1 + moc
       "CREATE TABLE catalog_artifacts(catalog_artifact_id TEXT PRIMARY KEY,filename_original TEXT NOT NULL,lifecycle_state TEXT NOT NULL)",
       "CREATE TABLE artifact_versions(version_id TEXT PRIMARY KEY,catalog_artifact_id TEXT NOT NULL,blob_id TEXT NOT NULL,sha256 TEXT NOT NULL,size_bytes INTEGER NOT NULL,version_state TEXT NOT NULL)",
       "CREATE TABLE blob_objects(blob_id TEXT PRIMARY KEY,sha256 TEXT NOT NULL,size_bytes INTEGER NOT NULL,object_key TEXT NOT NULL,object_state TEXT NOT NULL,verified_sha256 TEXT,verified_size_bytes INTEGER)",
+      "CREATE TABLE source_locations(version_id TEXT NOT NULL,availability_state TEXT NOT NULL)",
+      "CREATE VIEW v_catalog_searchable AS SELECT ca.catalog_artifact_id,av.version_id,'product_download_01' AS product_id FROM catalog_artifacts ca JOIN artifact_versions av ON av.catalog_artifact_id=ca.catalog_artifact_id WHERE ca.lifecycle_state='ACTIVE' AND av.version_state='ACTIVE'",
       "CREATE VIEW v_catalog_downloadable AS SELECT ca.catalog_artifact_id,av.version_id,'product_download_01' AS product_id FROM catalog_artifacts ca JOIN artifact_versions av ON av.catalog_artifact_id=ca.catalog_artifact_id JOIN blob_objects b ON b.blob_id=av.blob_id WHERE ca.lifecycle_state='ACTIVE' AND av.version_state='ACTIVE' AND b.object_state='AVAILABLE' AND b.verified_sha256=av.sha256 AND b.verified_size_bytes=av.size_bytes",
       "CREATE TABLE customer_download_reservations(download_id TEXT PRIMARY KEY,reservation_id TEXT NOT NULL UNIQUE,license_ref TEXT NOT NULL,device_hash TEXT NOT NULL,version_id TEXT NOT NULL,idempotency_key TEXT NOT NULL,expected_sha256 TEXT NOT NULL,expected_size_bytes INTEGER NOT NULL,filename TEXT NOT NULL,state TEXT NOT NULL,expires_at TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,committed_sha256 TEXT,committed_size_bytes INTEGER,UNIQUE(license_ref,idempotency_key))",
     ].join(";"));
@@ -114,7 +116,7 @@ describe("Direct R2 customer download lifecycle candidate — Miniflare D1 + moc
       method:"POST",headers:headers("idem_download_0001"),body:JSON.stringify({version_id:versionId}),
     }),deps);
     const payload = await response.json() as {data:Record<string,unknown>;error:unknown};
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(201);
     expect(payload.error).toBeNull();
     expect(payload.data.download_id).toBe("res_download_e2e_0001");
     expect(payload.data.state).toBe("DOWNLOADING");
@@ -158,7 +160,7 @@ describe("Direct R2 customer download lifecycle candidate — Miniflare D1 + moc
       method:"POST",headers:headers("idem_download_short"),body:JSON.stringify({version_id:versionId}),
     }),deps);
     const payload = await response.json() as {data:Record<string,unknown>};
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(201);
     expect(signTtls[signTtls.length - 1]).toBe(89);
     expect(Date.parse(String(payload.data.url_expires_at))).toBeLessThan(Date.parse(String(payload.data.expires_at)));
     ls.reservationLifetimeSeconds = 900;
@@ -217,12 +219,70 @@ describe("Direct R2 customer download lifecycle candidate — Miniflare D1 + moc
     deps.signUrl = original;
   });
 
+  it("returns NOT_FOUND for an unknown version before reserving quota", async () => {
+    const before = ls.reserveCalls;
+    const response = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method:"POST",headers:headers("idem_download_missing_version"),body:JSON.stringify({version_id:"version_missing_0001"}),
+    }),deps);
+    expect(response.status).toBe(404);
+    expect((await response.json() as {error:{code:string}}).error.code).toBe("NOT_FOUND");
+    expect(ls.reserveCalls).toBe(before);
+  });
+
+  it("returns NOT_DOWNLOADABLE for a known but non-searchable version before reserving quota", async () => {
+    await db.prepare("INSERT INTO catalog_artifacts VALUES(?,?,?)")
+      .bind("artifact_withdrawn_01","withdrawn.edz","WITHDRAWN").run();
+    await db.prepare("INSERT INTO artifact_versions VALUES(?,?,?,?,?,?)")
+      .bind("version_withdrawn_01","artifact_withdrawn_01","blob_download_01",sha,1234,"ACTIVE").run();
+    const before = ls.reserveCalls;
+    const response = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method:"POST",headers:headers("idem_download_withdrawn"),body:JSON.stringify({version_id:"version_withdrawn_01"}),
+    }),deps);
+    expect(response.status).toBe(409);
+    expect((await response.json() as {error:{code:string}}).error.code).toBe("NOT_DOWNLOADABLE");
+    expect(ls.reserveCalls).toBe(before);
+  });
+
+  it("returns CACHE_PENDING for a searchable version with a recoverable source before reserving quota", async () => {
+    await db.prepare("INSERT INTO catalog_artifacts VALUES(?,?,?)")
+      .bind("artifact_pending_01","pending.edz","ACTIVE").run();
+    await db.prepare("INSERT INTO blob_objects VALUES(?,?,?,?,?,?,?)")
+      .bind("blob_pending_01",sha,1234,objectKey,"UPLOAD_PENDING",null,null).run();
+    await db.prepare("INSERT INTO artifact_versions VALUES(?,?,?,?,?,?)")
+      .bind("version_pending_01","artifact_pending_01","blob_pending_01",sha,1234,"ACTIVE").run();
+    await db.prepare("INSERT INTO source_locations VALUES(?,?)").bind("version_pending_01","AVAILABLE").run();
+    const before = ls.reserveCalls;
+    const response = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method:"POST",headers:headers("idem_download_pending"),body:JSON.stringify({version_id:"version_pending_01"}),
+    }),deps);
+    expect(response.status).toBe(503);
+    expect((await response.json() as {error:{code:string;retryable:boolean}}).error).toMatchObject({code:"CACHE_PENDING",retryable:true});
+    expect(ls.reserveCalls).toBe(before);
+  });
+
+  it("returns NOT_DOWNLOADABLE for a searchable version with no verified cache or recoverable source", async () => {
+    await db.prepare("INSERT INTO catalog_artifacts VALUES(?,?,?)")
+      .bind("artifact_unavailable_01","unavailable.edz","ACTIVE").run();
+    await db.prepare("INSERT INTO blob_objects VALUES(?,?,?,?,?,?,?)")
+      .bind("blob_unavailable_01",sha,1234,objectKey,"ABSENT",null,null).run();
+    await db.prepare("INSERT INTO artifact_versions VALUES(?,?,?,?,?,?)")
+      .bind("version_unavailable_01","artifact_unavailable_01","blob_unavailable_01",sha,1234,"ACTIVE").run();
+    await db.prepare("INSERT INTO source_locations VALUES(?,?)").bind("version_unavailable_01","MISSING").run();
+    const before = ls.reserveCalls;
+    const response = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method:"POST",headers:headers("idem_download_unavailable"),body:JSON.stringify({version_id:"version_unavailable_01"}),
+    }),deps);
+    expect(response.status).toBe(409);
+    expect((await response.json() as {error:{code:string}}).error.code).toBe("NOT_DOWNLOADABLE");
+    expect(ls.reserveCalls).toBe(before);
+  });
+
   it("reconciles a committed License Server reservation into the D1 mirror on GET", async () => {
     const idem = "idem_download_terminal_commit";
     const create = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
       method:"POST",headers:headers(idem),body:JSON.stringify({version_id:versionId}),
     }),deps);
-    expect(create.status).toBe(200);
+    expect(create.status).toBe(201);
     const id = "res_" + idem;
     const reservation = [...ls.rows.values()].find(value => value.reservation_id === id)!;
     reservation.state = "COMMITTED";
@@ -243,7 +303,7 @@ describe("Direct R2 customer download lifecycle candidate — Miniflare D1 + moc
     const create = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
       method:"POST",headers:headers(idem),body:JSON.stringify({version_id:versionId}),
     }),deps);
-    expect(create.status).toBe(200);
+    expect(create.status).toBe(201);
     const id = "res_" + idem;
     const reservation = [...ls.rows.values()].find(value => value.reservation_id === id)!;
     reservation.state = "RELEASED";
@@ -264,7 +324,7 @@ describe("Direct R2 customer download lifecycle candidate — Miniflare D1 + moc
     const create = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
       method:"POST",headers:headers(idem),body:JSON.stringify({version_id:versionId}),
     }),deps);
-    expect(create.status).toBe(200);
+    expect(create.status).toBe(201);
     const id = "res_" + idem;
     const reservation = [...ls.rows.values()].find(value => value.reservation_id === id)!;
     reservation.state = "EXPIRED";

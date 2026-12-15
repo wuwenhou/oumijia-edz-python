@@ -49,7 +49,8 @@ export type DownloadLifecycleRow = {
   committed_size_bytes: number | null;
 };
 type DownloadableVersion = {
-  version_id: string; sha256: string; size_bytes: number; object_key: string; filename: string;
+  version_id: string; sha256: string; size_bytes: number; object_key: string | null; filename: string;
+  availability: "AVAILABLE" | "PENDING_CACHE" | "UNAVAILABLE";
 };
 export type DownloadLifecycleDeps = {
   db: CatalogD1Database;
@@ -192,19 +193,32 @@ async function authenticate(request: Request, deps: DownloadLifecycleDeps): Prom
   });
 }
 async function resolveVersion(db: CatalogD1Database, versionId: string): Promise<DownloadableVersion> {
+  // Searchability/eligibility is checked before cache availability. This keeps
+  // withdrawn/quarantined versions out and lets PENDING_CACHE reach its own error.
   const rows = await all<DownloadableVersion>(db, [
-    "SELECT av.version_id,av.sha256,av.size_bytes,b.object_key,ca.filename_original AS filename",
-    "FROM v_catalog_downloadable d",
-    "JOIN artifact_versions av ON av.version_id=d.version_id",
-    "JOIN catalog_artifacts ca ON ca.catalog_artifact_id=d.catalog_artifact_id",
-    "JOIN blob_objects b ON b.blob_id=av.blob_id AND b.sha256=av.sha256 AND b.size_bytes=av.size_bytes",
-    "WHERE d.version_id=? AND b.object_state='AVAILABLE' AND b.verified_sha256=av.sha256",
-    "AND b.verified_size_bytes=av.size_bytes ORDER BY d.product_id LIMIT 1",
-  ].join(" " ), versionId);
+    "SELECT av.version_id,av.sha256,av.size_bytes,b.object_key,ca.filename_original AS filename,",
+    "CASE",
+    "WHEN b.object_state='AVAILABLE' AND b.verified_sha256=av.sha256 AND b.verified_size_bytes=av.size_bytes THEN 'AVAILABLE'",
+    "WHEN EXISTS (SELECT 1 FROM source_locations sl WHERE sl.version_id=av.version_id AND sl.availability_state='AVAILABLE') THEN 'PENDING_CACHE'",
+    "ELSE 'UNAVAILABLE' END AS availability",
+    "FROM v_catalog_searchable s",
+    "JOIN artifact_versions av ON av.version_id=s.version_id",
+    "JOIN catalog_artifacts ca ON ca.catalog_artifact_id=s.catalog_artifact_id",
+    "LEFT JOIN blob_objects b ON b.blob_id=av.blob_id AND b.sha256=av.sha256 AND b.size_bytes=av.size_bytes",
+    "WHERE s.version_id=? ORDER BY s.product_id LIMIT 1",
+  ].join(" "), versionId);
   const row = rows[0];
-  if (!row) throw new LicenseServerError("NOT_DOWNLOADABLE", 409);
+  if (!row) {
+    const known = await all<{ version_id: string }>(db,
+      "SELECT version_id FROM artifact_versions WHERE version_id=? LIMIT 1", versionId);
+    if (!known[0]) throw new LicenseServerError("NOT_FOUND", 404);
+    throw new LicenseServerError("NOT_DOWNLOADABLE", 409);
+  }
+  if (row.availability === "PENDING_CACHE") throw new LicenseServerError("CACHE_PENDING", 503);
+  if (row.availability === "UNAVAILABLE") throw new LicenseServerError("NOT_DOWNLOADABLE", 409);
   if (!Number.isSafeInteger(row.size_bytes) || row.size_bytes <= 0 ||
       !/^[0-9a-f]{64}$/.test(row.sha256)) throw new LicenseServerError("CATALOG_OBJECT_INVALID", 503);
+  if (typeof row.object_key !== "string") throw new LicenseServerError("CATALOG_OBJECT_INVALID", 503);
   try { assertCanonicalBlobObjectKey(row.object_key, row.sha256); }
   catch { throw new LicenseServerError("CATALOG_OBJECT_INVALID", 503); }
   return row;
@@ -255,6 +269,9 @@ function mapLicenseError(error: LicenseServerError): { status: number; code: str
     RESERVATION_INVALID: { status: 502, code: "RESERVATION_INVALID", retryable: false },
     LICENSE_SERVER_UNAVAILABLE: { status: 503, code: "LICENSE_SERVER_UNAVAILABLE", retryable: true },
     LICENSE_SERVER_BAD_RESPONSE: { status: 502, code: "LICENSE_SERVER_BAD_RESPONSE", retryable: true },
+    NOT_FOUND: { status: 404, code: "NOT_FOUND", retryable: false },
+    NOT_DOWNLOADABLE: { status: 409, code: "NOT_DOWNLOADABLE", retryable: false },
+    CACHE_PENDING: { status: 503, code: "CACHE_PENDING", retryable: true },
   };
   return map[error.code] ?? { status: error.status >= 500 ? 503 : error.status, code: error.code, retryable: error.status >= 500 };
 }
@@ -307,7 +324,7 @@ async function persistReservation(db: CatalogD1Database, input: {
   return row;
 }
 async function issueUrl(
-  row: DownloadLifecycleRow, deps: DownloadLifecycleDeps,
+  row: DownloadLifecycleRow, deps: DownloadLifecycleDeps, successStatus = 200,
 ): Promise<Response> {
   const nowText = nowIso(deps);
   const now = Date.parse(nowText);
@@ -364,7 +381,7 @@ async function issueUrl(
   await all(deps.db,
     "UPDATE customer_download_reservations SET state='DOWNLOADING',updated_at=? WHERE download_id=? AND state='RESERVED'",
     nowText, row.download_id);
-  return json(200, {
+  return json(successStatus, {
     download_id: row.download_id, state: "DOWNLOADING", expires_at: row.expires_at,
     url: signed.url, url_expires_at: signed.expires_at,
     expected_sha256: row.expected_sha256, expected_size_bytes: row.expected_size_bytes,
@@ -412,7 +429,7 @@ export async function handleDownloadLifecycleCandidate(
       if (dto.state === "EXPIRED") return json(410, null, "RESERVATION_EXPIRED");
       if (dto.state === "RELEASED") return json(409, null, "RESERVATION_NOT_ACTIVE");
       if (dto.state === "COMMITTED") return json(200, { download_id: row.download_id, state: "COMMITTED", expires_at: row.expires_at });
-      return await issueUrl(row, deps);
+      return await issueUrl(row, deps, existing ? 200 : 201);
     }
     const downloadId = (commitMatch?.[1] ?? itemMatch?.[1]) as string;
     const row = await loadById(deps.db, downloadId);
