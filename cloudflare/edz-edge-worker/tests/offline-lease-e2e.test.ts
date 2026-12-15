@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { Miniflare } from "miniflare";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import worker from "../src/index";
 import { signInternalRequest } from "../src/auth/internal-hmac";
 import { canonicalJson, deviceProofMessage } from "../src/offline-lease/protocol";
@@ -80,13 +80,13 @@ describe("Offline Lease real local D1 + R2 route", () => {
   let sizeBytes = 0;
 
   beforeAll(async () => {
-    mf = new Miniflare({
+    mf = new Miniflare(convertV4MiniflareOptions({
       script: 'export default { async fetch() { return new Response("miniflare-ready"); } };',
       modules: true,
       compatibilityDate: "2026-12-15",
       d1Databases: { DB: "oumijia-offline-lease-e2e" },
       r2Buckets: { EDZ_BUCKET: "oumijia-offline-lease-e2e" },
-    });
+    }));
     db = await mf.getD1Database("DB");
     bucket = await mf.getR2Bucket("EDZ_BUCKET");
 
@@ -124,7 +124,7 @@ describe("Offline Lease real local D1 + R2 route", () => {
     devicePair = await makeKeyPair();
     env = {
       APP_ENV: "test",
-      DB,
+      DB: db,
       EDZ_BUCKET: bucket,
       OFFLINE_LEASE_PUBLIC_KEYS_JSON: JSON.stringify({ "local-e2e-kid": signedLease.publicKeyHex }),
       INTERNAL_HMAC_SECRET: secret,
@@ -160,7 +160,7 @@ describe("Offline Lease real local D1 + R2 route", () => {
       method: "POST", headers: syncHeaders, body: syncBody,
     }), env as never);
     expect(replayResponse.status).toBe(401);
-    expect((await replayResponse.json()).error.code).toBe("UNAUTHORIZED_REPLAY");
+    expect((await replayResponse.json() as { error: { code: string } }).error.code).toBe("UNAUTHORIZED_REPLAY");
 
     const download = async (downloadId: string) => {
       const proof = await makeProof(devicePair, downloadId, Math.floor(Date.now() / 1000));
