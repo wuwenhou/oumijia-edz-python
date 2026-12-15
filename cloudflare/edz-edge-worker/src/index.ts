@@ -1,16 +1,25 @@
 import type { CatalogD1Database,D1Statement } from "./catalog/repository";
 import { handleDeviceKeySyncRequest,handleOfflineDownloadRequest,type OfflineLeaseHttpEnv } from "./offline-lease/http";
 import { handleDeviceKeyEventsRequest } from "./device-keys/http";
+import {
+ createDownloadLifecycleDependencies,
+ handleDownloadLifecycleCandidate,
+ type DownloadLifecycleEnv,
+} from "./downloads/lifecycle";
 interface D1PreparedStatement extends D1Statement {first<T=Record<string,unknown>>():Promise<T|null>;}
 interface D1Database extends CatalogD1Database {prepare(query:string):D1PreparedStatement;}
-interface Env extends OfflineLeaseHttpEnv {APP_ENV?:string;ALLOWED_ORIGIN?:string;DB?:D1Database;EDZ_BUCKET?:OfflineLeaseHttpEnv["EDZ_BUCKET"];INTERNAL_HMAC_KEYS_JSON?:string;OFFLINE_LEASE_LOCAL_ENABLED?:string;}
+interface Env extends OfflineLeaseHttpEnv, DownloadLifecycleEnv {
+ APP_ENV?:string; ALLOWED_ORIGIN?:string; DB?:D1Database;
+ EDZ_BUCKET?:OfflineLeaseHttpEnv["EDZ_BUCKET"]; INTERNAL_HMAC_KEYS_JSON?:string;
+ OFFLINE_LEASE_LOCAL_ENABLED?:string; CUSTOMER_DOWNLOADS_LOCAL_ENABLED?:string;
+}
 type ApiError={code:string;message:string;retryable:boolean;details:Record<string,unknown>|null};
 function responseHeaders(requestId:string,origin:string|null,env:Env):Headers {
  const headers=new Headers({"content-type":"application/json; charset=utf-8","cache-control":"no-store",
   "x-content-type-options":"nosniff","referrer-policy":"no-referrer","x-request-id":requestId,vary:"Origin"});
  if(origin&&env.ALLOWED_ORIGIN&&origin===env.ALLOWED_ORIGIN) {
   headers.set("access-control-allow-origin",origin);
-  headers.set("access-control-allow-methods","GET, HEAD, POST, OPTIONS");
+  headers.set("access-control-allow-methods","GET, HEAD, POST, DELETE, OPTIONS");
   headers.set("access-control-allow-headers","Content-Type, X-OUMIJIA-Catalog-Client-Version, Idempotency-Key, Authorization, X-OUMIJIA-Offline-Lease, X-OUMIJIA-Device-Proof, X-OUMIJIA-Device-Nonce, X-OUMIJIA-Device-Timestamp, X-OUMIJIA-Timestamp, X-OUMIJIA-Nonce, X-OUMIJIA-Signature, X-OUMIJIA-Kid");
   headers.set("access-control-max-age","600");
  }
@@ -48,6 +57,22 @@ async function handleRequest(request:Request,env:Env):Promise<Response> {
   if(env.APP_ENV!=="local"||env.OFFLINE_LEASE_LOCAL_ENABLED!=="true")
    return errorResponse(request,env,503,"CANDIDATE_ROUTE_DISABLED","The Offline Lease stream-proxy experiment is local-only and disabled by default.",false);
   return handleOfflineDownloadRequest(request,env);
+ }
+ if(path==="/api/v1/downloads"||path.startsWith("/api/v1/downloads/")) {
+  if(env.APP_ENV!=="local"||env.CUSTOMER_DOWNLOADS_LOCAL_ENABLED!=="true")
+   return errorResponse(request,env,503,"CANDIDATE_ROUTE_DISABLED","Customer download lifecycle is a local-only candidate and is disabled by default.",false);
+  try {
+   const deps=createDownloadLifecycleDependencies(env);
+   const candidate=await handleDownloadLifecycleCandidate(request,deps);
+   const headers=new Headers(candidate.headers);
+   const cors=responseHeaders(candidate.headers.get("x-request-id")??crypto.randomUUID(),request.headers.get("origin"),env);
+   for(const [key,value] of cors.entries()) {
+    if(key.startsWith("access-control-")) headers.set(key,value);
+   }
+   return new Response(candidate.body,{status:candidate.status,statusText:candidate.statusText,headers});
+  } catch {
+   return errorResponse(request,env,503,"DOWNLOAD_DEPENDENCIES_UNAVAILABLE","The local download candidate dependencies are unavailable.",true);
+  }
  }
  if(request.method!=="GET"&&request.method!=="HEAD")
   return errorResponse(request,env,405,"METHOD_NOT_ALLOWED","This endpoint does not support the requested method.");

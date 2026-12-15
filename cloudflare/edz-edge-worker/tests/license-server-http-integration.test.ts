@@ -2,11 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import {
-  createDownloadLifecycleDependencies,
-  handleDownloadLifecycleCandidate,
-  type DownloadLifecycleDeps,
-} from "../src/downloads/lifecycle";
+import worker from "../src/index";
 
 const sha = "a".repeat(64);
 const sizeBytes = 1234;
@@ -106,7 +102,7 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
   let mf: Miniflare;
   let db: Awaited<ReturnType<Miniflare["getD1Database"]>>;
   let backend: BackendProcess;
-  let deps: DownloadLifecycleDeps;
+  let workerEnv: Record<string, unknown>;
 
   beforeAll(async () => {
     backend = await startPythonLicenseServer();
@@ -135,8 +131,11 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
     await db.prepare("INSERT INTO artifact_versions VALUES(?,?,?,?,?,?)")
       .bind(versionId, "artifact_http_e2e_01", "blob_http_e2e_01", sha, sizeBytes, "ACTIVE").run();
 
-    deps = createDownloadLifecycleDependencies({
-      DB: db as never,
+    workerEnv = {
+      APP_ENV: "local",
+      CUSTOMER_DOWNLOADS_LOCAL_ENABLED: "true",
+      ALLOWED_ORIGIN: "https://tool.test",
+      DB: db,
       SESSION_SIGNING_KEYS_JSON: JSON.stringify({ k1: "s".repeat(32) }),
       LICENSE_SERVER_BASE_URL: "http://127.0.0.1:" + backend.bootstrap.port,
       LICENSE_SERVER_HMAC_SECRET: "h".repeat(32),
@@ -144,7 +143,7 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
       R2_BUCKET_NAME: bucketName,
       R2_ACCESS_KEY_ID: "integration-test-access-key",
       R2_SECRET_ACCESS_KEY: "integration-test-secret-key-not-real",
-    });
+    };
   });
 
   afterAll(async () => {
@@ -168,11 +167,26 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
   }
 
   it("runs reserve → idempotent replay → direct-R2 URL → commit/replay → release → quota over real HTTP", async () => {
-    const created = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+    const productionDenied = await worker.fetch(new Request("https://edge.test/api/v1/downloads", {
+      method: "POST",
+      headers: headers("http-e2e-production-deny"),
+      body: JSON.stringify({ version_id: versionId }),
+    }), { ...workerEnv, APP_ENV: "production", CUSTOMER_DOWNLOADS_LOCAL_ENABLED: "true" } as never);
+    expect(productionDenied.status).toBe(503);
+    expect((await productionDenied.json() as { error: { code: string } }).error.code).toBe("CANDIDATE_ROUTE_DISABLED");
+
+    const preflight = await worker.fetch(new Request("https://edge.test/api/v1/downloads", {
+      method: "OPTIONS",
+      headers: { Origin: "https://tool.test", "Access-Control-Request-Method": "DELETE" },
+    }), workerEnv as never);
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("access-control-allow-methods")).toContain("DELETE");
+
+    const created = await worker.fetch(new Request("https://edge.test/api/v1/downloads", {
       method: "POST",
       headers: headers("http-e2e-reserve-0001"),
       body: JSON.stringify({ version_id: versionId }),
-    }), deps);
+    }), workerEnv as never);
     expect(created.status).toBe(201);
     const createdPayload = await created.json() as { data: Record<string, unknown>; error: unknown };
     expect(createdPayload.error).toBeNull();
@@ -185,82 +199,82 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
     expect(createdPayload.data.expected_sha256).toBe(sha);
     expect(createdPayload.data.expected_size_bytes).toBe(sizeBytes);
 
-    const replay = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+    const replay = await worker.fetch(new Request("https://edge.test/api/v1/downloads", {
       method: "POST",
       headers: headers("http-e2e-reserve-0001"),
       body: JSON.stringify({ version_id: versionId }),
-    }), deps);
+    }), workerEnv as never);
     expect(replay.status).toBe(200);
     expect((await replay.json() as { data: { download_id: string } }).data.download_id).toBe(firstId);
 
-    const refresh = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + firstId, {
+    const refresh = await worker.fetch(new Request("https://edge.test/api/v1/downloads/" + firstId, {
       method: "GET", headers: getHeaders(),
-    }), deps);
+    }), workerEnv as never);
     expect(refresh.status).toBe(200);
     expect((await refresh.json() as { data: { download_id: string } }).data.download_id).toBe(firstId);
 
     const commitBody = JSON.stringify({ sha256: sha, size_bytes: sizeBytes });
-    const commit = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + firstId + "/commit", {
+    const commit = await worker.fetch(new Request("https://edge.test/api/v1/downloads/" + firstId + "/commit", {
       method: "POST", headers: getHeaders(), body: commitBody,
-    }), deps);
+    }), workerEnv as never);
     expect(commit.status).toBe(200);
     expect((await commit.json() as { data: { state: string } }).data.state).toBe("COMMITTED");
 
-    const commitReplay = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + firstId + "/commit", {
+    const commitReplay = await worker.fetch(new Request("https://edge.test/api/v1/downloads/" + firstId + "/commit", {
       method: "POST", headers: getHeaders(), body: commitBody,
-    }), deps);
+    }), workerEnv as never);
     expect(commitReplay.status).toBe(200);
     expect((await commitReplay.json() as { data: { state: string } }).data.state).toBe("COMMITTED");
 
-    const releaseCommitted = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + firstId, {
+    const releaseCommitted = await worker.fetch(new Request("https://edge.test/api/v1/downloads/" + firstId, {
       method: "DELETE", headers: getHeaders(),
-    }), deps);
+    }), workerEnv as never);
     expect(releaseCommitted.status).toBe(409);
     expect((await releaseCommitted.json() as { error: { code: string } }).error.code).toBe("CANNOT_RELEASE_COMMITTED");
 
-    const second = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+    const second = await worker.fetch(new Request("https://edge.test/api/v1/downloads", {
       method: "POST",
       headers: headers("http-e2e-reserve-0002"),
       body: JSON.stringify({ version_id: versionId }),
-    }), deps);
+    }), workerEnv as never);
     expect(second.status).toBe(201);
     const secondId = String((await second.json() as { data: { download_id: string } }).data.download_id);
 
-    const release = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + secondId, {
+    const release = await worker.fetch(new Request("https://edge.test/api/v1/downloads/" + secondId, {
       method: "DELETE", headers: getHeaders(),
-    }), deps);
+    }), workerEnv as never);
     expect(release.status).toBe(200);
     expect((await release.json() as { data: { state: string } }).data.state).toBe("RELEASED");
 
-    const releaseReplay = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + secondId, {
+    const releaseReplay = await worker.fetch(new Request("https://edge.test/api/v1/downloads/" + secondId, {
       method: "DELETE", headers: getHeaders(),
-    }), deps);
+    }), workerEnv as never);
     expect(releaseReplay.status).toBe(200);
     expect((await releaseReplay.json() as { data: { state: string } }).data.state).toBe("RELEASED");
 
-    const commitReleased = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + secondId + "/commit", {
+    const commitReleased = await worker.fetch(new Request("https://edge.test/api/v1/downloads/" + secondId + "/commit", {
       method: "POST", headers: getHeaders(), body: commitBody,
-    }), deps);
+    }), workerEnv as never);
     expect(commitReleased.status).toBe(409);
     expect((await commitReleased.json() as { error: { code: string } }).error.code).toBe("RESERVATION_NOT_ACTIVE");
 
-    const third = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+    const third = await worker.fetch(new Request("https://edge.test/api/v1/downloads", {
       method: "POST",
       headers: headers("http-e2e-reserve-0003"),
       body: JSON.stringify({ version_id: versionId }),
-    }), deps);
+    }), workerEnv as never);
     expect(third.status).toBe(201);
     const thirdId = String((await third.json() as { data: { download_id: string } }).data.download_id);
 
     // Race the real Worker HTTP gateway against the real Python License Server.
     // The Backend SQLite transaction is the terminal-state authority.
     const [raceCommit, raceRelease] = await Promise.all([
-      handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + thirdId + "/commit", {
+      worker.fetch(new Request("https://edge.test/api/v1/downloads/" + thirdId + "/commit", {
         method: "POST", headers: getHeaders(), body: commitBody,
-      }), deps),
-      handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + thirdId, {
+      }), workerEnv as never),
+      worker.fetch(new Request("https://edge.test/api/v1/downloads/" + thirdId, {
         method: "DELETE", headers: getHeaders(),
-      }), deps),
+      }), workerEnv as never),
     ]);
     const commitWon = raceCommit.status === 200;
     const releaseWon = raceRelease.status === 200;
@@ -268,9 +282,9 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
     expect(raceCommit.status).toBe(commitWon ? 200 : 409);
     expect(raceRelease.status).toBe(releaseWon ? 200 : 409);
 
-    const terminal = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + thirdId, {
+    const terminal = await worker.fetch(new Request("https://edge.test/api/v1/downloads/" + thirdId, {
       method: "GET", headers: getHeaders(),
-    }), deps);
+    }), workerEnv as never);
     const terminalPayload = await terminal.json() as { data?: { state: string }; error?: { code: string } };
     if (commitWon) {
       expect(terminal.status).toBe(200);
@@ -291,24 +305,24 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
 
     // If RELEASED won, it consumed no quota; commit a separate authorization.
     if (releaseWon) {
-      const fourth = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      const fourth = await worker.fetch(new Request("https://edge.test/api/v1/downloads", {
         method: "POST",
         headers: headers("http-e2e-reserve-0004"),
         body: JSON.stringify({ version_id: versionId }),
-      }), deps);
+      }), workerEnv as never);
       expect(fourth.status).toBe(201);
       const fourthId = String((await fourth.json() as { data: { download_id: string } }).data.download_id);
-      const fourthCommit = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + fourthId + "/commit", {
+      const fourthCommit = await worker.fetch(new Request("https://edge.test/api/v1/downloads/" + fourthId + "/commit", {
         method: "POST", headers: getHeaders(), body: commitBody,
-      }), deps);
+      }), workerEnv as never);
       expect(fourthCommit.status).toBe(200);
     }
 
-    const overQuota = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+    const overQuota = await worker.fetch(new Request("https://edge.test/api/v1/downloads", {
       method: "POST",
       headers: headers("http-e2e-reserve-0005"),
       body: JSON.stringify({ version_id: versionId }),
-    }), deps);
+    }), workerEnv as never);
     expect(overQuota.status).toBe(429);
     expect((await overQuota.json() as { error: { code: string } }).error.code).toBe("LIMIT_REACHED");
 
