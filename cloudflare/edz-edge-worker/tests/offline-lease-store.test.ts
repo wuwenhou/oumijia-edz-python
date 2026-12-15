@@ -65,8 +65,12 @@ async function signedProof(now:number):Promise<{publicKey:string;signature:strin
   return {publicKey:[...pub].map(b=>b.toString(16).padStart(2,"0")).join(""),signature:base64url(sig)};
 }
 async function signedSequenceTwo():Promise<RevocationEvent>{
-  const seed=Uint8Array.from(rev.test_only_private_seed_hex.match(/.{2}/g)!,x=>parseInt(x,16));
-  const x=Uint8Array.from(rev.public_key_hex.match(/.{2}/g)!,x=>parseInt(x,16));
+  const seedHex=String(rev.test_only_private_seed_hex);
+  const publicHex=String(rev.public_key_hex);
+  const seedParts=seedHex.match(/.{2}/g) ?? [];
+  const publicParts=publicHex.match(/.{2}/g) ?? [];
+  const seed=new Uint8Array(seedParts.map((part:string)=>Number.parseInt(part,16)));
+  const x=new Uint8Array(publicParts.map((part:string)=>Number.parseInt(part,16)));
   const jwk={kty:"OKP",crv:"Ed25519",d:base64url(seed),x:base64url(x),ext:true,key_ops:["sign"]};
   const key=await crypto.subtle.importKey("jwk",jwk,{name:"Ed25519"},false,["sign"]);
   const e={...event,sequence:2};
