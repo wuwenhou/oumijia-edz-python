@@ -251,14 +251,62 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
     }), deps);
     expect(third.status).toBe(201);
     const thirdId = String((await third.json() as { data: { download_id: string } }).data.download_id);
-    const thirdCommit = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + thirdId + "/commit", {
-      method: "POST", headers: getHeaders(), body: commitBody,
+
+    // Race the real Worker HTTP gateway against the real Python License Server.
+    // The Backend SQLite transaction is the terminal-state authority.
+    const [raceCommit, raceRelease] = await Promise.all([
+      handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + thirdId + "/commit", {
+        method: "POST", headers: getHeaders(), body: commitBody,
+      }), deps),
+      handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + thirdId, {
+        method: "DELETE", headers: getHeaders(),
+      }), deps),
+    ]);
+    const commitWon = raceCommit.status === 200;
+    const releaseWon = raceRelease.status === 200;
+    expect(Number(commitWon) + Number(releaseWon)).toBe(1);
+    expect(raceCommit.status).toBe(commitWon ? 200 : 409);
+    expect(raceRelease.status).toBe(releaseWon ? 200 : 409);
+
+    const terminal = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + thirdId, {
+      method: "GET", headers: getHeaders(),
     }), deps);
-    expect(thirdCommit.status).toBe(200);
+    const terminalPayload = await terminal.json() as { data?: { state: string }; error?: { code: string } };
+    if (commitWon) {
+      expect(terminal.status).toBe(200);
+      expect(terminalPayload.data?.state).toBe("COMMITTED");
+    } else {
+      expect(terminal.status).toBe(409);
+      expect(terminalPayload.error?.code).toBe("RESERVATION_NOT_ACTIVE");
+    }
+
+    const thirdMirror = await db.prepare(
+      "SELECT state,committed_sha256,committed_size_bytes FROM customer_download_reservations WHERE download_id=?",
+    ).bind(thirdId).first<{ state: string; committed_sha256: string | null; committed_size_bytes: number | null }>();
+    if (commitWon) {
+      expect(thirdMirror).toEqual({ state: "COMMITTED", committed_sha256: sha, committed_size_bytes: sizeBytes });
+    } else {
+      expect(thirdMirror?.state).toBe("RELEASED");
+    }
+
+    // If RELEASED won, it consumed no quota; commit a separate authorization.
+    if (releaseWon) {
+      const fourth = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+        method: "POST",
+        headers: headers("http-e2e-reserve-0004"),
+        body: JSON.stringify({ version_id: versionId }),
+      }), deps);
+      expect(fourth.status).toBe(201);
+      const fourthId = String((await fourth.json() as { data: { download_id: string } }).data.download_id);
+      const fourthCommit = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + fourthId + "/commit", {
+        method: "POST", headers: getHeaders(), body: commitBody,
+      }), deps);
+      expect(fourthCommit.status).toBe(200);
+    }
 
     const overQuota = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
       method: "POST",
-      headers: headers("http-e2e-reserve-0004"),
+      headers: headers("http-e2e-reserve-0005"),
       body: JSON.stringify({ version_id: versionId }),
     }), deps);
     expect(overQuota.status).toBe(429);
