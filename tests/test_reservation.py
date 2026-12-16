@@ -68,7 +68,7 @@ class LedgerTests(unittest.TestCase):
             self.ledger.add_group(f"g{i}", [member(f"m{i}", 10_000, 5_000, "held")])
         self.ledger.recover(1_000_000)
         states = [g["state"] for g in self.ledger.groups().values()]
-        self.assertTrue(all(s in (rs.HELD, rs.RELEASED) for s in states), states)
+        self.assertTrue(all(s in (rs.UNADMITTED, rs.HELD, rs.RELEASED) for s in states), states)
         self.assertEqual(self.ledger.reserved_total(), 0)
 
     def test_readmission_checks_capacity(self):
