@@ -44,7 +44,9 @@ if (!canonical.equals(workerCopy)) {
     !snapshotV3Migration.includes("ADD COLUMN generation INTEGER") ||
     !snapshotV3Migration.includes("ADD COLUMN payload_ref TEXT") ||
     !snapshotV3Migration.includes("trg_snapshot_ready_requires_v3_identity") ||
-    !snapshotV3Migration.includes("trg_snapshot_generation_state_update")
+    !snapshotV3Migration.includes("trg_snapshot_generation_state_update") ||
+    !snapshotV3Migration.includes("trg_snapshot_shard_insert_requires_payload_ref") ||
+    !snapshotV3Migration.includes("trg_snapshot_shard_payload_ref_immutable")
   ) {
     console.error("M3 device-key event, customer-download or additive snapshot-v3 migration is incomplete.");
     process.exitCode = 1;
