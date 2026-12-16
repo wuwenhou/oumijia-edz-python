@@ -31,10 +31,15 @@ const lease: SnapshotBuildLease = {
 class FakeSnapshotDb implements SnapshotD1Database {
   snapshot: Record<string, unknown> | null = null;
   shards: Array<Record<string, unknown>> = [];
+  lastGeneration = 0;
   liveLease: SnapshotBuildLease | null = { ...lease };
 
   prepare(sql: string): SnapshotD1Statement {
     return new FakeStatement(sql, (query, values) => {
+      if (query.startsWith("UPDATE catalog_snapshot_generation_state")) {
+        this.lastGeneration += 1;
+        return [{ last_generation: this.lastGeneration }];
+      }
       if (query.startsWith("SELECT build_id FROM catalog_snapshot_build_lock")) {
         return this.liveLease &&
           this.liveLease.build_id === values[0] &&
@@ -60,26 +65,38 @@ class FakeSnapshotDb implements SnapshotD1Database {
       if (query.startsWith("INSERT OR IGNORE INTO catalog_snapshots")) {
         if (!this.snapshot) {
           this.snapshot = {
-            snapshot_id: values[0], schema_version: values[1], generated_at: values[2],
-            record_count: values[3], previous_snapshot_id: values[4], data_watermark_seq: values[5],
-            total_bytes: values[6], manifest_sha256: values[7], minimum_client_version: values[8],
+            snapshot_id: values[0], generation: values[1], schema_version: values[2], generated_at: values[3],
+            record_count: values[4], previous_snapshot_id: values[5], data_watermark_seq: values[6],
+            total_bytes: values[7], manifest_sha256: values[8], minimum_client_version: values[9],
             snapshot_state: "BUILDING",
           };
         }
         return [];
       }
-      if (query.startsWith("SELECT snapshot_id, schema_version")) {
+      if (query.startsWith("UPDATE catalog_snapshots SET generation")) {
+        if (this.snapshot && this.snapshot.snapshot_state === "BUILDING" && this.snapshot.generation == null) {
+          this.snapshot.generation = values[0];
+          return [{ generation: values[0] }];
+        }
+        return [];
+      }
+      if (query.startsWith("SELECT snapshot_id, generation")) {
         return this.snapshot ? [this.snapshot] : [];
       }
       if (query.startsWith("INSERT OR IGNORE INTO catalog_snapshot_shards")) {
         const row = {
-          snapshot_id: values[0], shard_number: values[1], object_key: values[2],
-          sha256: values[3], size_bytes: values[4], row_count: values[5],
+          snapshot_id: values[0], shard_number: values[1], payload_ref: values[2], object_key: values[3],
+          sha256: values[4], size_bytes: values[5], row_count: values[6],
         };
         if (!this.shards.some((shard) => shard.shard_number === row.shard_number)) this.shards.push(row);
         return [];
       }
-      if (query.startsWith("SELECT shard_number, object_key")) {
+      if (query.startsWith("UPDATE catalog_snapshot_shards SET payload_ref")) {
+        const row = this.shards.find((shard) => shard.snapshot_id === values[1] && shard.shard_number === values[2]);
+        if (row && row.payload_ref == null) row.payload_ref = values[0];
+        return [];
+      }
+      if (query.startsWith("SELECT shard_number, payload_ref")) {
         return [...this.shards].sort((a, b) => Number(a.shard_number) - Number(b.shard_number));
       }
       if (query.startsWith("UPDATE catalog_snapshots SET snapshot_state = 'READY'")) {
