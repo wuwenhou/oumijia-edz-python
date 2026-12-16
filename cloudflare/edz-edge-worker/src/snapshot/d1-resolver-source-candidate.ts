@@ -49,7 +49,7 @@ SELECT snapshot_id, schema_version, generation, generated_at, record_count,
        minimum_client_version, snapshot_state
 FROM catalog_snapshots
 WHERE snapshot_state = 'READY' AND generation IS NOT NULL
-ORDER BY generated_at DESC, generation DESC, snapshot_id DESC
+ORDER BY generation DESC, snapshot_id DESC
 LIMIT 1
 `;
 const SHARDS_BY_SNAPSHOT_SQL = `
@@ -142,6 +142,12 @@ async function asSnapshot(
   shards: readonly SnapshotShardReadRow[],
   watermarkKey: CryptoKey,
 ): Promise<SnapshotRegistryReadRow> {
+  if (!Number.isSafeInteger(row.generation) || (row.generation ?? 0) < 1) {
+    throw new SnapshotResolverRepositoryError(
+      "SNAPSHOT_GENERATION_MISSING",
+      "Only snapshots with a positive persisted v3 generation are eligible for serving.",
+    );
+  }
   let watermark: string;
   try {
     watermark = await createSnapshotWatermarkToken(
@@ -158,7 +164,7 @@ async function asSnapshot(
   return {
     snapshot_id: row.snapshot_id,
     schema_version: row.schema_version,
-    generation: row.generation ?? 0,
+    generation: row.generation!,
     generated_at: row.generated_at,
     record_count: row.record_count,
     previous_snapshot_id: row.previous_snapshot_id,
@@ -174,9 +180,9 @@ async function asSnapshot(
 /**
  * D1 repository candidate for SnapshotRouteCandidateDependencies.
  *
- * It expects the separately approved v3 columns generation and payload_ref.
- * It is not imported by src/index.ts, and the current M1 migration does not
- * satisfy these queries. Compression is accepted only when every private
+ * It expects the additive v3 columns generation and payload_ref from migration
+ * 0007. Legacy READY rows retain NULL generation and are deliberately excluded.
+ * Compression is accepted only when every private
  * object_key exactly matches snapshotShardObjectKey() for one encoding.
  */
 export function createD1SnapshotResolverSourceCandidate(input: {
