@@ -1,8 +1,14 @@
 # Stability hardening deployment and rollback (2026-12-16)
 
-## Image
-`oumijia/edz-production-v2:stability-hardening-v22-20261216`
-digest `sha256:4947abd9814d053d61c826c17160b180c75a520542d52a8b4c0196e9c5dc7f88`
+## Image (final)
+`oumijia/edz-production-v2:stability-hardening-v23-20261216`
+digest `sha256:b4b07b468c70f8ae9dfd4d08f8f60a801ce378e506d52803573f9582db4eb3f4`
+
+v22 digest `sha256:4947abd9814d053d61c826c17160b180c75a520542d52a8b4c0196e9c5dc7f88`
+was superseded by v23 after finding the same full-size reservation formula a
+third time in `Processor._download_reserved()` (it produced a false
+`Insufficient processing headroom` and stalled the processor). v23 fixes that
+by using the live active `reserved_bytes` only.
 
 Built from `reservation-fix-20261216` (which already carried the disk-admission
 reservation fix) with these overlays:
@@ -50,7 +56,11 @@ ignored by the old runtime.
 * `download_available_bytes` changed from negative to **+33.09 GiB**;
   `download_budget_exhausted=false`.
 * `posted` grew `70 744 -> 70 863` in ~4 min (~123 sends/5 min).
-* 3 downloads active, 808 queued; queue drains itself without manual archive.
+* 3 downloads active, 817 queued; queue drains itself without manual archive.
+* Processor resumed (1 active) after v23 removed the false headroom block;
+  `posted` grew `70 886 -> 71 001` in ~4 min (119 sends/5 min).
+* Automatic retirement also caught 2 more stranded tokens after v23
+  (`retired` 235 -> 237); effective queue stays ~12 slots.
 * Heal script (`/home/oumijia/edz-tools/edz-heal.sh`) now calls the retire module
   and requeues `FileReferenceExpiredError` downloads after clearing only the
   stale `document_id`: held downloads fell `14 -> 4`.

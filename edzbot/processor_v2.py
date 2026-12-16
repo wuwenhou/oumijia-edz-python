@@ -10,7 +10,9 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 import subprocess
+import time
 import uuid
 from pathlib import Path
 
@@ -19,6 +21,7 @@ from .destination_inventory import verified_manifest_keys, validate_keys
 from .download_manager import GIB, MAX_GROUP, RESERVE, VOLUME, _fsync_dir
 from .state_v2 import StateV2, StateError
 from .limits_v2 import PROCESS_HEADROOM
+from .disk_admission_v18 import note_blocked
 from .filename_inventory_v2 import file_key, has_name
 
 
@@ -27,6 +30,19 @@ LOG=logging.getLogger(__name__)
 
 class ProcessingHeld(StateError):
     pass
+
+
+class ProcessingDeferred(ProcessingHeld):
+    """Temporary disk admission failure, never a data corruption hold."""
+
+
+SPACE_REASONS=("ProcessingHeld: Insufficient processing headroom",
+               "ProcessingDeferred: Insufficient processing headroom")
+
+
+DIRECT_BATCH_PARTS=20
+DIRECT_BATCH_BYTES=256*1024**2
+DIRECT_BATCH_SECONDS=30.0
 
 
 class ArchiveBackend:
@@ -80,7 +96,8 @@ class ArchiveBackend:
 
 class Processor:
     def __init__(self, db: StateV2, incoming: Path, work: Path, *, backend=None,
-                 free_bytes=None, reserve_bytes=RESERVE, budget_bytes=PROCESS_HEADROOM, preserve_archive=False, destination_id=None):
+                 free_bytes=None, reserve_bytes=RESERVE, budget_bytes=PROCESS_HEADROOM, preserve_archive=False, destination_id=None,
+                 direct_drain=False):
         self.db=db
         self.incoming=Path(incoming).resolve(strict=True)
         work=Path(work)
@@ -94,15 +111,17 @@ class Processor:
         self.free_bytes=free_bytes or (lambda:shutil.disk_usage(self.work).free)
         self.reserve,self.budget=reserve_bytes,budget_bytes
         self.preserve_archive,self.destination_id=preserve_archive,destination_id
+        self.direct_drain=direct_drain
 
     def _download_reserved(self):
-        active=self.db.conn.execute("""SELECT COALESCE(SUM(d.reserved_bytes),0)
+        # v22: admitted volume groups are paced one member at a time. The active
+        # members' reserved_bytes already equal max(0, size-durable) and shrink
+        # as bytes are written, so they are the live reservation. Adding the full
+        # declared size of every queued/held member double-counts the same space
+        # and produces a false "Insufficient processing headroom" that stalls
+        # the processor while the disk is actually healthy.
+        return self.db.conn.execute("""SELECT COALESCE(SUM(d.reserved_bytes),0)
             FROM download_state d JOIN jobs j ON j.id=d.job_id WHERE j.state='active'""").fetchone()[0]
-        groups=self.db.conn.execute("""SELECT COALESCE(SUM(f.size_bytes),0)
-            FROM volume_plan_members m JOIN volume_plan v USING(chat_id,group_name)
-            JOIN jobs j ON j.id=m.job_id JOIN source_files f ON f.chat_id=j.chat_id AND f.message_id=j.message_id
-            WHERE v.admitted=1 AND j.state IN ('queued','held')""").fetchone()[0]
-        return active+groups
 
     def enqueue_groups(self):
         """Only admitted, fully downloaded and unchanged planned groups."""
@@ -140,8 +159,32 @@ class Processor:
                 return None
             if self.db.conn.execute("SELECT 1 FROM jobs WHERE stage='process' AND state='active'").fetchone():
                 return None
-            if self.free_bytes()-self.reserve-self._download_reserved()<self.budget:
+            available=self.free_bytes()-self.reserve-self._download_reserved()
+            if available<self.budget:
+                note_blocked("process",available,self.budget)
                 return None
+            # Recover only known disk-space holds after the normal admission
+            # gate opens. No generic held-job retry, no output/receipt changes.
+            self.db.conn.execute("""UPDATE jobs SET state='queued'
+                WHERE stage='process' AND state='held'
+                AND EXISTS(SELECT 1 FROM sources s WHERE s.chat_id=jobs.chat_id AND s.enabled=1)
+                AND EXISTS(SELECT 1 FROM process_members m WHERE m.job_id=jobs.id
+                    AND m.state='held' AND m.reason IN (?,?))
+                AND NOT EXISTS(SELECT 1 FROM process_members m WHERE m.job_id=jobs.id
+                    AND m.state='held' AND (m.reason IS NULL OR m.reason NOT IN (?,?)))
+                AND EXISTS(SELECT 1 FROM jobs d JOIN download_state ds ON ds.job_id=d.id
+                    JOIN source_files f USING(chat_id,message_id)
+                    WHERE d.chat_id=jobs.chat_id AND d.message_id=jobs.message_id
+                    AND d.stage='download' AND d.state='done' AND ds.final_sha IS NOT NULL
+                    AND ds.durable_bytes=f.size_bytes)
+                """,(*SPACE_REASONS,*SPACE_REASONS))
+            self.db.conn.execute("""UPDATE process_members SET state='queued'
+                WHERE state='held' AND reason IN (?,?)
+                AND job_id IN (SELECT id FROM jobs WHERE stage='process' AND state='queued')
+                AND NOT EXISTS(SELECT 1 FROM process_members other
+                    WHERE other.job_id=process_members.job_id AND other.state='held'
+                    AND (other.reason IS NULL OR other.reason NOT IN (?,?)))""",
+                (*SPACE_REASONS,*SPACE_REASONS))
             row=self.db.conn.execute("""SELECT j.*,f.kind,f.name FROM jobs j
                 JOIN source_files f USING(chat_id,message_id) JOIN sources s USING(chat_id)
                 WHERE j.stage='process' AND j.state='queued' AND s.enabled=1
@@ -149,7 +192,17 @@ class Processor:
                     SELECT 1 FROM member_parts mp
                     WHERE mp.job_id=j.id AND mp.part_key LIKE '@edz-file:%'
                     AND NOT EXISTS(SELECT 1 FROM receipts r WHERE r.destination_id=? AND r.part_key=mp.part_key)
-                )) ORDER BY j.id LIMIT 1""",(int(self.preserve_archive),self.destination_id)).fetchone()
+                ))
+                AND (?=0 OR f.kind<>'edz' OR NOT EXISTS(
+                    SELECT 1 FROM member_parts mp JOIN outputs o ON o.id=mp.output_id
+                    WHERE mp.job_id=j.id
+                    AND NOT EXISTS(SELECT 1 FROM jobs d WHERE d.stage='download'
+                        AND d.chat_id=j.chat_id AND d.message_id=j.message_id AND d.path=o.path)
+                    AND NOT EXISTS(SELECT 1 FROM cleanup_journal c
+                        WHERE c.path=o.path AND c.sha256=o.sha256 AND c.state='cleaned')
+                ))
+                ORDER BY j.id LIMIT 1""",(int(self.preserve_archive),self.destination_id,
+                                          int(self.direct_drain))).fetchone()
             if row is None:
                 return None
             token=uuid.uuid4().hex
@@ -239,7 +292,7 @@ class Processor:
 
     def _space(self,needed=0):
         if self.free_bytes()-self.reserve-self._download_reserved()<needed:
-            raise ProcessingHeld("Insufficient processing headroom")
+            raise ProcessingDeferred("Insufficient processing headroom")
 
     def _durable_output(self,path,root):
         p=self._regular(path,root)
@@ -326,9 +379,20 @@ class Processor:
         completed={r[0] for r in self.db.conn.execute("SELECT part_key FROM member_parts WHERE job_id=? AND ordinal=?",(job["id"],member["ordinal"]))}
         if not completed.issubset(keys):
             raise ProcessingHeld("Manifest changed during recovery")
+        batch_parts=0
+        batch_bytes=0
+        started=time.monotonic()
         for i,key in enumerate(keys):
             if key in completed:
                 continue
+            # A direct EDZ is one member but potentially thousands of Parts.
+            # Yield only between durable registrations, never interrupt a splitter.
+            if direct and batch_parts and (batch_parts>=DIRECT_BATCH_PARTS
+                    or batch_bytes>=DIRECT_BATCH_BYTES
+                    or time.monotonic()-started>=DIRECT_BATCH_SECONDS):
+                LOG.warning("PROCESS_DIRECT_BATCH_YIELD job=%s parts=%s bytes=%s remaining=%s",
+                            job["id"],batch_parts,batch_bytes,len(keys)-len(completed)-batch_parts)
+                return False
             self._space()
             output=edz if len(packages)==1 else self.backend.split_one(edz,key,attempt/("split-"+str(i)))
             root=self.incoming if direct and len(packages)==1 else self.work
@@ -338,6 +402,8 @@ class Processor:
                 raise ProcessingHeld("Split output Part mismatch")
             path,sha=self._durable_output(output,root)
             self._register(job,member,key,path,sha,len(packages)>1)
+            batch_parts+=1
+            batch_bytes+=path.stat().st_size
         with self.db.tx():
             self._assert_claim(job)
             self.db.conn.execute("UPDATE process_members SET state='done',reason=NULL WHERE job_id=? AND ordinal=?",(job["id"],member["ordinal"]))
@@ -362,7 +428,18 @@ class Processor:
                 ORDER BY ordinal LIMIT 20""",(job["id"],)).fetchall()
             for member in batch:
                 try:
-                    self._member(job,member,source,folder)
+                    if self._member(job,member,source,folder) is False:
+                        break
+                except ProcessingDeferred as exc:
+                    reason=(type(exc).__name__+": "+str(exc))[:1200]
+                    LOG.warning("PROCESS_MEMBER_DEFERRED_SPACE job=%s member=%s reason=%r",
+                                job["id"],member["ordinal"],reason)
+                    with self.db.tx():
+                        self._assert_claim(job)
+                        self.db.conn.execute("UPDATE process_members SET state='queued',reason=? WHERE job_id=? AND ordinal=?",
+                                             (reason,job["id"],member["ordinal"]))
+                    self._release(job,"queued")
+                    return "queued"
                 except (ValueError, OSError, StateError, subprocess.SubprocessError) as exc:
                     reason=(type(exc).__name__+": "+str(exc))[:1200]
                     LOG.warning("PROCESS_MEMBER_HELD job=%s source=%s message=%s member=%s reason=%r",
@@ -375,7 +452,7 @@ class Processor:
             state="queued" if "queued" in states else "held" if "held" in states else "done"
             self._release(job,state)
             return state
-        except (ValueError,OSError,StateError,subprocess.SubprocessError) as exc:
+        except (ValueError,OSError,StateError,subprocess.SubprocessError,sqlite3.Error) as exc:
             LOG.warning("PROCESS_JOB_HELD job=%s source=%s message=%s reason=%r",
                 job["id"],job["chat_id"],job["message_id"],(type(exc).__name__+": "+str(exc))[:1200])
             self._release(job,"held")

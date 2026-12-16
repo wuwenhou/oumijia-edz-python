@@ -57,6 +57,10 @@ reversible and with zero durable-data deletion.
   `reserved_bytes`. An admitted group is paced one member at a time; the active
   member's `reserved_bytes` already equals `max(0, size - durable)` and shrinks
   as bytes are written. Whole-group fit is still checked at admission time.
+* `Processor._download_reserved()` had the same full-size group formula a third
+  time, producing `DISK_ADMISSION_V18_BLOCKED stage=process available~5.8 GiB
+  required=8 GiB` and stalling the processor. It now uses only the live active
+  `reserved_bytes` (v23), so processing resumes whenever the real headroom fits.
 * `DownloadManager._fail()` clears only `document_id` on
   `FileReferenceExpiredError`, so the retry re-resolves a fresh Telegram file
   reference while keeping `durable_bytes`/`prefix_sha` (partial data preserved).
