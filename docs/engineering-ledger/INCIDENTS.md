@@ -65,3 +65,13 @@ _This register began on 2026-12-16. The initial statement that no incidents had 
 - Verification: [Actions 49775542132 — SUCCESS](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49775542132), HEAD `940e44e428eefe681f4f3868d36bd4663119c24f`, 30 test files / 246 tests passed / 1 opt-in real-R2 test skipped.
 - Remaining risk: intermittent CI timeout may recur; monitor runtime and test stability. Real non-production R2 E2E remains unverified.
 - Related Issue / PR: [Issue #10](https://github.com/wuwenhou/oumijia-edz-python/issues/10) · [PR #12](https://github.com/wuwenhou/oumijia-edz-python/pull/12)
+
+
+### 2026-12-16 — Append-only correction to incident baseline SHA references
+
+The two incident entries above used a mistyped last-known-good baseline SHA. This correction supersedes those references:
+
+- Incorrect SHA: `9f175b3ac217c492c9748d36bd4663119c24f`
+- Correct verified Worker baseline: `9f175b3ac217c492c9748d3118feedf8309fe427` — branch `agent/m3-cloudflare-d1-workers-r2`, the parent/base used for the snapshot-v3 candidate.
+- Applies to: `INC-20261216-01` and `INC-20261216-02`.
+- The incident descriptions, failing commit SHAs, recovery evidence and severity remain unchanged.
