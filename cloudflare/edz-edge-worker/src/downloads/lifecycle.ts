@@ -504,18 +504,19 @@ export async function handleDownloadLifecycleCandidate(
         session_token: request.headers.get("authorization")!.slice(7),
         sha256: body.sha256, size_bytes: body.size_bytes,
       });
-      await all(deps.db,
-        "UPDATE customer_download_reservations SET state=?,committed_sha256=?,committed_size_bytes=?,updated_at=? WHERE download_id=?",
-        dto.state, body.sha256, body.size_bytes, nowIso(deps), downloadId);
+      // The License Server owns reservation terminal state. Reconcile monotonically so
+      // a stale/late response cannot downgrade RELEASED/EXPIRED/COMMITTED in the D1 mirror.
+      await reconcileTerminalReservation(deps.db, row, dto, nowIso(deps));
       return json(200, { download_id: downloadId, state: dto.state });
     }
     if (request.method === "DELETE") {
       const dto = await deps.licenseServer.release(downloadId, {
         session_token: request.headers.get("authorization")!.slice(7), reason: "CLIENT_CANCELLED",
       });
-      await all(deps.db,
-        "UPDATE customer_download_reservations SET state=?,updated_at=? WHERE download_id=?",
-        dto.state, nowIso(deps), downloadId);
+      // COMMITTED release is an Owner-approved no-op. Reconcile using the same
+      // guarded transition as GET so COMMITTED remains terminal and its verified
+      // SHA/size evidence is retained even when the D1 mirror was stale.
+      await reconcileTerminalReservation(deps.db, row, dto, nowIso(deps));
       return json(200, { download_id: downloadId, state: dto.state });
     }
     if (row.state === "COMMITTED") return json(200, { download_id: downloadId, state: "COMMITTED", expires_at: row.expires_at });
