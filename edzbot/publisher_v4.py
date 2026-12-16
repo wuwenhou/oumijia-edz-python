@@ -30,6 +30,12 @@ class AckQueue:
                 size_bytes INTEGER NOT NULL CHECK(size_bytes>0),
                 ack_at REAL, next_verify_at REAL NOT NULL DEFAULT 0,
                 failures INTEGER NOT NULL DEFAULT 0 CHECK(failures>=0))""")
+            # v21: reversible retirement marker for provably unproven ambiguous
+            # tokens. It excludes them from capacity and retry without deleting
+            # any claim row (so they can never be resent). See retire_unproven_v1.
+            db.conn.execute("""CREATE TABLE IF NOT EXISTS retired_unproven(
+                token TEXT PRIMARY KEY, retired_at REAL NOT NULL,
+                reason TEXT, journal_sha TEXT NOT NULL)""")
             db.conn.execute("CREATE INDEX IF NOT EXISTS publisher_v4_due ON publisher_v4_queue(next_verify_at,ack_at)")
             # Ordinary indexed materialization, not an expression index: plain
             # SQLite backup/integrity_check does not register our Python UDF.
@@ -100,7 +106,11 @@ class AckQueue:
         self._max_value("v5_proof_until",max(deadline,self.clock()+min(3600,300*2**(streak-1))))
 
     def _usage(self):
-        row=self.db.conn.execute("SELECT count(*),COALESCE(sum(size_bytes),0) FROM publisher_v4_queue").fetchone()
+        # v21: retired-unproven tokens do not occupy capacity. The claim rows
+        # stay intact, so the output remains fenced against a duplicate send.
+        row=self.db.conn.execute("""SELECT count(*),COALESCE(sum(size_bytes),0)
+            FROM publisher_v4_queue q
+            WHERE NOT EXISTS(SELECT 1 FROM retired_unproven r WHERE r.token=q.token)""").fetchone()
         return int(row[0]),int(row[1])
 
     def pressure(self):
@@ -163,6 +173,8 @@ class AckQueue:
             SELECT token,size_bytes,ack_at,? FROM publisher_v4_queue WHERE token=?
             ON CONFLICT(token) DO NOTHING""",(self.clock(),token))
         self.db.conn.execute("DELETE FROM publisher_v4_queue WHERE token=?",(token,))
+        # If a token was retired and later positively confirmed, clear the marker.
+        self.db.conn.execute("DELETE FROM retired_unproven WHERE token=?",(token,))
         self.db.conn.execute("""INSERT INTO scanner_control VALUES('v5_proof_streak',0)
             ON CONFLICT(key) DO UPDATE SET value=0""")
         self.wake.set()
@@ -181,6 +193,7 @@ class AckQueue:
         return self.db.conn.execute("""SELECT q.token,a.slot,q.failures FROM publisher_v4_queue q
             JOIN publish_attempts a USING(token) WHERE q.ack_at IS NOT NULL
             AND q.next_verify_at<=? AND a.stage='ambiguous' AND a.candidate_message_id IS NOT NULL
+            AND NOT EXISTS(SELECT 1 FROM retired_unproven r WHERE r.token=q.token)
             AND (? IS NULL OR a.slot=?)"""+skip+
             " ORDER BY q.next_verify_at,q.ack_at,q.token LIMIT 1",(self.clock(),slot,slot,*exclude)).fetchone()
 
@@ -215,6 +228,7 @@ class AckQueue:
         return self.db.conn.execute("""SELECT q.token,a.slot,q.failures FROM publisher_v4_queue q
             JOIN publish_attempts a USING(token) WHERE q.ack_at IS NULL
             AND q.next_verify_at<=? AND a.stage='ambiguous'
+            AND NOT EXISTS(SELECT 1 FROM retired_unproven r WHERE r.token=q.token)
             AND (? IS NULL OR a.slot=?)"""+skip+
             " ORDER BY q.next_verify_at,a.started_at,q.token LIMIT 1",(self.clock(),slot,slot,*exclude)).fetchone()
 
@@ -228,6 +242,7 @@ class AckQueue:
         return self.db.conn.execute("""SELECT a.token,a.slot,q.failures FROM publish_attempts a
             JOIN publish p USING(token) LEFT JOIN publisher_v4_queue q USING(token)
             WHERE a.stage='ambiguous' AND p.state='ambiguous'
+            AND NOT EXISTS(SELECT 1 FROM retired_unproven r WHERE r.token=a.token)
             AND (q.token IS NULL OR (q.next_verify_at<=? AND
                 (q.ack_at IS NULL OR a.candidate_message_id IS NULL OR q.failures>0
                  OR COALESCE(a.reason,'')<>'ACK_PENDING_VERIFY')))"""+skip+
@@ -277,7 +292,8 @@ class AckQueue:
             COALESCE(sum(CASE WHEN size_bytes>=1048576 AND size_bytes<=10485760 THEN 1 ELSE 0 END),0),
             COALESCE(sum(CASE WHEN size_bytes>10485760 THEN 1 ELSE 0 END),0)
             FROM publisher_v4_queue WHERE ack_at IS NOT NULL""").fetchone()
-        return {**self.recovery_stats(),"v17_sliced":self.sliced,
+        retired=self.db.conn.execute("SELECT count(*) FROM retired_unproven").fetchone()[0]
+        return {**self.recovery_stats(),"v21_retired_unproven":int(retired),"v17_sliced":self.sliced,
             "v17_ack_small":int(bands[0]),"v17_ack_medium":int(bands[1]),"v17_ack_large":int(bands[2]),
             "v16_flow_control":self.flow_control,
             "v16_pressure_hold":self.pressure() if self.flow_control else False,

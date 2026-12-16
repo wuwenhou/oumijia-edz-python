@@ -21,18 +21,28 @@ from .download_manager import DownloadManager
 from .processor_v2 import Processor
 from .publisher_v2 import Publisher, set_publish_enabled, _inventory_ready, publication_in_flight
 from .publisher_v4 import AckQueue, VerificationWorker, Dispatcher, PublisherLane, RecoveryWorker
+from .retire_unproven_v1 import retire_once
 from .rate_v4 import RatePolicy, SlotGap
+from .adaptive_rate_v23 import AdaptiveRatePolicy
+from .upload_timing_v24 import PersonalGap, AckRatePolicy
+from .ack_commit_v24 import initialize as initialize_ack, stats as ack_stats
 from .proof_checkpoint_v12 import ProofCheckpoints
 from .receipt_writer_v14 import ReceiptWriter
 from .update_publisher import UpdatePublisher
-from .cleanup_v2 import Cleanup
+from .cleanup_v2 import Cleanup, CleanupCursor
+from .scratch_cleanup import ScratchCleaner, ScratchCursor
 from .control_v2 import Control
 from .control_dashboard_v2 import Dashboard, ControlUI
+from .control_report_v26 import PeriodicControlReport
 from .held_export import HeldExporter
+from .held_policy_v20 import configuration as held_configuration, describe as describe_held
 from .telegram_publish_transport_v2 import TelegramPublisherTransport, SendPacer
 from .bot_api_runtime_v2 import BotAPIPublisher, BotAPI
 from .volume_runtime_v2 import plan_observed
-from .limits_v2 import GIB
+from .limits_v2 import GIB, RESERVE, PROCESS_HEADROOM
+from .disk_admission_v18 import snapshot as disk_admission_snapshot
+from .performance_v18 import Profiler
+from .shutdown_v18 import Shutdown, supervise_startup, drain_workers
 from .filename_inventory_v2 import index_filenames, name_ready, reuse_part_inventory, record_name
 
 def log(**fields):
@@ -43,6 +53,7 @@ def cooldown(db):
     return max(0,r[0]-time.time()) if r else 0
 
 def stat(db,dest):
+    free=__import__("shutil").disk_usage("/data").free
     return {"queue":{f"{r[0]}:{r[1]}":r[2] for r in db.conn.execute("SELECT stage,state,count(*) FROM jobs GROUP BY stage,state")},
         "parts":db.conn.execute("SELECT count(DISTINCT part_key) FROM receipts WHERE destination_id=? AND part_key NOT LIKE '@edz-file:%'",(dest,)).fetchone()[0],
         "filenames":db.conn.execute("SELECT count(DISTINCT part_key) FROM receipts WHERE destination_id=? AND part_key LIKE '@edz-file:%'",(dest,)).fetchone()[0],
@@ -53,7 +64,8 @@ def stat(db,dest):
             AND NOT EXISTS(SELECT 1 FROM receipts r WHERE r.destination_id=q.destination_id AND r.message_id=q.message_id AND r.part_key LIKE '@edz-file:%')""",(dest,)).fetchone()[0],
         "paused":bool(db.conn.execute("SELECT paused FROM runtime_control").fetchone()[0]),
         "upload":bool(db.conn.execute("SELECT enabled FROM publish_policy").fetchone()[0]),
-        "free_gib":round(__import__("shutil").disk_usage("/data").free/GIB,2)}
+        "free_gib":round(free/GIB,2),
+        "disk_admission_v18":disk_admission_snapshot(db,free)}
 
 def local_backup(data):
     root=data/"backups"
@@ -80,7 +92,8 @@ def local_backup(data):
     finally:
         if tmp.exists(): tmp.unlink()
 
-async def run(db,data,owner):
+async def run(db,data,owner,stop=None):
+    stop=stop if stop is not None else Shutdown()
     log(stage="configuration")
     sources,dest=chats()
     tokens,bot_dest,control_chat,admins=bot_config(os.environ)
@@ -116,13 +129,25 @@ async def run(db,data,owner):
         if int(os.environ["READER_USER_ID_1"])==int(os.environ["READER_USER_ID_2"]):
             raise StateError("Reader identities must differ")
         _,api_id,api_hash=configuration(1)
-        slot_gap=SlotGap(float(os.getenv("EDZ_BOT_INTERVAL_SECONDS","0.5")))
-        rate=RatePolicy(db,default=float(os.getenv('EDZ_SEND_INTERVAL_SECONDS','12')),minimum=float(os.getenv('EDZ_MIN_SEND_INTERVAL_SECONDS','12')),slot_gap=slot_gap)
-        log(stage="slot_gap_v11",seconds=slot_gap.interval,shared_destination_guard=True)
+        ack_mode=os.getenv("EDZ_ACK_COMMIT_V24","false").lower()=="true"
+        if ack_mode:
+            initialize_ack(db)
+        slot_gap=(PersonalGap(db,os.getenv("EDZ_BOT_INTERVAL_SECONDS","0.5")) if ack_mode
+                  else SlotGap(float(os.getenv("EDZ_BOT_INTERVAL_SECONDS","0.5"))))
+        adaptive_rate=not ack_mode and os.getenv("EDZ_UPLOAD_ADAPTIVE_V23","false").lower()=="true"
+        configured_min=float(os.getenv("EDZ_MIN_SEND_INTERVAL_SECONDS","12"))
+        rate_class=AckRatePolicy if ack_mode else (AdaptiveRatePolicy if adaptive_rate else RatePolicy)
+        rate=rate_class(db,default=float(os.getenv("EDZ_SEND_INTERVAL_SECONDS","12")),
+            minimum=configured_min,slot_gap=slot_gap)
+        log(stage="adaptive_rate_v23",enabled=adaptive_rate,minimum=rate.minimum,
+            shared_destination_guard=not ack_mode,
+            interval=rate.interval if not ack_mode else None)
+        log(stage="slot_gap_v11",seconds=slot_gap.interval,shared_destination_guard=not ack_mode)
         buffered=os.getenv('EDZ_BUFFERED_PUBLISH','false').lower()=='true'
         flow_control=os.getenv("EDZ_FLOW_CONTROL_V16","true").lower()=="true"
         # At the actual post admission gate also honor local proof hold.
-        pacer=SendPacer(db,rate.interval,destination=dest,policy=rate,buffered=buffered and not flow_control)
+        pacer=SendPacer(db,rate.interval,destination=dest,policy=rate,
+            buffered=buffered and not flow_control,independent_slots=ack_mode)
         fast_path=os.getenv('EDZ_FAST_PATH','false').lower()=='true'
         hash_proof=os.getenv('EDZ_HASH_PROOF','false').lower()=='true'
         log(stage="hash_proof_v6",enabled=hash_proof)
@@ -132,8 +157,12 @@ async def run(db,data,owner):
         independent=os.getenv("EDZ_INDEPENDENT_PIPELINE_V13","true").lower()=="true"
         recovery=independent and os.getenv("EDZ_RECOVERY_QUEUE_V15","true").lower()=="true"
         sliced=recovery and proof_checkpoints is not None and os.getenv("EDZ_SLICED_PROOF_V17","true").lower()=="true"
-        queue=AckQueue(db,max_files=64 if buffered else 8,
-                       max_bytes=(4 if buffered else 2)*GIB,buffered=buffered,dispatcher=dispatch,recovery=recovery,flow_control=flow_control,sliced=sliced)
+        queue_files=int(os.getenv('EDZ_ACK_QUEUE_MAX_FILES','64' if buffered else '8'))
+        queue_gib=float(os.getenv('EDZ_ACK_QUEUE_MAX_GB','4' if buffered else '2'))
+        if not 1<=queue_files<=1024 or not 0.1<=queue_gib<=64:
+            raise StateError('Invalid ACK queue limits')
+        queue=AckQueue(db,max_files=queue_files,
+                       max_bytes=int(queue_gib*GIB),buffered=buffered,dispatcher=dispatch,recovery=recovery,flow_control=flow_control,sliced=sliced)
         log(stage="sliced_proof_v17",enabled=sliced,hash_rpc_budget=8,
             small_mib=1,large_above_mib=10,weights=[2,1,1])
         log(stage="flow_control_v16",enabled=flow_control,high_water=0.75,low_water=0.5,
@@ -141,7 +170,9 @@ async def run(db,data,owner):
         log(stage="recovery_queue_v15",enabled=recovery,interval=300,
             shared_capacity=True,shared_rate_guard=True,**queue.recovery_stats())
         log(stage="buffered_publish_v7",enabled=buffered,max_files=queue.max_files,max_bytes=queue.max_bytes)
-        log(stage='publisher_v4',interval=pacer.interval,verify_max_files=queue.max_files,verify_max_bytes=queue.max_bytes)
+        log(stage='publisher_v4',shared_interval_enabled=not ack_mode,
+            interval=pacer.interval if not ack_mode else None,
+            verify_max_files=queue.max_files,verify_max_bytes=queue.max_bytes)
         adapters=[]
         for slot,token in enumerate(tokens,1):
             log(stage="publisher_connect",slot=slot)
@@ -182,11 +213,12 @@ async def run(db,data,owner):
         publishers=[Publisher(db,adapter,
             slot=i,account_id=ids[i-1],destination_id=dest,roots=(incoming,work),
             max_upload_bytes=min(cap,int(float(os.getenv("MAX_UPLOAD_GB","2"))*GIB)),
-            structural_auto=structural,preserve_archive=True,filename_only=True,ack_queue=queue) for i,(adapter,cap) in enumerate(adapters,1)]
+            structural_auto=structural,preserve_archive=True,filename_only=True,ack_queue=queue,ack_commit=ack_mode) for i,(adapter,cap) in enumerate(adapters,1)]
+        log(stage='ack_commit_v24',enabled=ack_mode,shared_destination_guard=not ack_mode,personal_gap=slot_gap.interval)
         updates=[UpdatePublisher(p) for p in publishers]
         verifier=VerificationWorker(queue,publishers)
         log(stage="independent_pipeline_v13",enabled=independent,slots=4,
-            shared_destination_guard=True,shared_reader_proof_lock=True,
+            shared_destination_guard=not ack_mode,shared_reader_proof_lock=True,
             targeted_cleanup=True,maintenance_cleanup=True)
         dispatcher=Dispatcher(queue,publishers) if dispatch else None
         log(stage="dispatch_v10",enabled=dispatch,depth_per_slot=4)
@@ -278,6 +310,7 @@ async def run(db,data,owner):
         control_api=BotAPI(tokens[3])
         dashboard=Dashboard(control,data,started_at=time.time(),send_interval=pacer.interval,structural_auto=structural,rate_policy=rate)
         control_ui=ControlUI(control,dashboard,control_api)
+        control_report=PeriodicControlReport(db,control_ui.show,lambda:cooldown(db))
         log(stage="control",transport="bot_api",interface="control_center_v1")
         async def control_poll():
             if cooldown(db):
@@ -287,6 +320,7 @@ async def run(db,data,owner):
             updates=await asyncio.to_thread(control_api.call,"getUpdates",offset=offset,timeout=20,
                 allowed_updates=json.dumps(["message","callback_query"]))
             for item in updates:
+                if stop.requested: break
                 await control_ui.handle_update(item)
                 with db.tx():
                     db.conn.execute("INSERT INTO scanner_control VALUES('control_update_offset',?) ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)",(item["update_id"]+1,))
@@ -299,13 +333,15 @@ async def run(db,data,owner):
         with db.tx():
             db.conn.execute("INSERT OR IGNORE INTO scanner_control VALUES('production_started',1)")
         log(state="started",structural_auto=structural,caption_duplicate_cleanup=caption_duplicates,**stat(db,dest))
+        profiler=Profiler(os.getenv("EDZ_PERFORMANCE_V18","false").lower()=="true")
+        log(stage="performance_v18",enabled=profiler.enabled)
         async def worker(name,operation,idle):
             supervisor.expect(name,86400)
-            while True:
+            while not stop.requested:
                 result=None
                 try:
                     supervisor.heartbeat(name)
-                    result=await operation()
+                    result=await profiler.run(name,operation)
                     supervisor.heartbeat(name,"idle")
                     if result not in (None,False,{},[]):
                         log(worker=name,result=str(result)[:300])
@@ -322,8 +358,9 @@ async def run(db,data,owner):
                         record_flood(db,exc)
                     except sqlite3.Error as write_error:
                         log(worker=name,error="FLOOD_STATE_WRITE_FAILED",sqlite_error=getattr(write_error,"sqlite_errorname","UNKNOWN"))
-                    await asyncio.sleep(15)
-                if name.startswith('publisher') and result=='awaiting_verification' and not cooldown(db):
+                    await stop.sleep(15)
+                if stop.requested: break
+                if name.startswith('publisher') and result in ('awaiting_verification','posted_ack') and not cooldown(db):
                     # Yield fairly but do not impose another three-second delay after ACK.
                     await asyncio.sleep(0)
                 elif name.startswith('verifier') and result in ('posted','buffered','proof_yield') and not cooldown(db):
@@ -334,25 +371,46 @@ async def run(db,data,owner):
                         try: await asyncio.wait_for(queue.wake.wait(),1)
                         except TimeoutError: pass
                 else:
-                    await asyncio.sleep(max(idle,cooldown(db)) if name.startswith(('reader','publisher','verifier','reconciler')) else idle)
-        local_lock=asyncio.Lock()
+                    await stop.sleep(max(idle,cooldown(db)) if name.startswith(('reader','publisher','verifier','reconciler')) else idle)
+        local_lock=profiler.lock("local")
+        sliced_cleanup=os.getenv("EDZ_CLEANUP_SLICE_V19","false").lower()=="true"
+        cleanup_cursor=CleanupCursor()
+        scratch_cursor=ScratchCursor()
+        log(stage="cleanup_slice_v19",enabled=sliced_cleanup,scan_limit=64,
+            scratch_scan_limit=16,soft_seconds=2.0,scratch_cleaned_only=sliced_cleanup)
         async def process():
             if not name_ready(db,dest):
                 return None
             def job():
                 own=StateV2(data/"state-v2.sqlite3")
-                try: return Processor(own,incoming,work,preserve_archive=True,destination_id=dest).run_once()
+                try: return Processor(own,incoming,work,preserve_archive=True,destination_id=dest,direct_drain=True).run_once()
                 finally: own.close()
             async with local_lock:
+                if stop.requested: return None
                 return await asyncio.to_thread(job)
         async def clean():
             if not name_ready(db,dest):
                 return None
             def job():
                 own=StateV2(data/"state-v2.sqlite3")
-                try: return Cleanup(own,incoming,work,dest,enabled=True,caption_duplicates=caption_duplicates,filename_only=True).run_once()
+                try:
+                    cleaner=Cleanup(own,incoming,work,dest,enabled=True,caption_duplicates=caption_duplicates,filename_only=True)
+                    return cleaner.run_slice(cleanup_cursor) if sliced_cleanup else cleaner.run_once()
                 finally: own.close()
             async with local_lock:
+                if stop.requested: return None
+                result=await asyncio.to_thread(job)
+            return len(result) or None
+        async def clean_scratch():
+            if not name_ready(db,dest):
+                return None
+            def job():
+                own=StateV2(data/"state-v2.sqlite3")
+                try:
+                    return ScratchCleaner(own,work,enabled=True,cleaned_only=True).sweep_slice(scratch_cursor)
+                finally: own.close()
+            async with local_lock:
+                if stop.requested: return None
                 result=await asyncio.to_thread(job)
             return len(result) or None
         async def clean_owned(slot,path):
@@ -376,6 +434,7 @@ async def run(db,data,owner):
                 finally:
                     own.close()
             async with local_lock:
+                if stop.requested: return None
                 result=await asyncio.to_thread(job)
             log(worker=f"cleanup{slot}",result=result)
         # Receipt writer owns only final positive confirmation commits.
@@ -387,6 +446,9 @@ async def run(db,data,owner):
                 cleanup_queues[slot].put_nowait(path)
             except asyncio.QueueFull:
                 log(worker=f"cleanup{slot}",result="maintenance_fallback")
+        if ack_mode:
+            for p in publishers:
+                p.on_ack=notify_cleanup
         async def clean_committed(slot):
             try:
                 path=await asyncio.wait_for(cleanup_queues[slot].get(),1)
@@ -398,7 +460,14 @@ async def run(db,data,owner):
         log(stage="receipt_writer_v14",enabled=receipt_writer is not None,
             capacity=256,batch_size=20,flush_seconds=0.5,scope="verified_receipts",
             pending=len(receipt_writer.pending) if receipt_writer else 0)
+        held_mode,held_quota=held_configuration()
+        log(stage="held_policy_v20",mode=held_mode,quota_bytes=held_quota)
         async def export_held():
+            if held_mode=="off":
+                return None
+            if held_mode=="metadata":
+                log(stage="held_metadata_v20",**describe_held(db))
+                return None
             if not name_ready(db,dest):
                 return None
             if not db.conn.execute("SELECT 1 FROM jobs WHERE state='held'").fetchone() and not unsettled():
@@ -407,21 +476,23 @@ async def run(db,data,owner):
                 supervisor.pause()
             try:
                 for _ in range(60):
+                    if stop.requested: return None
                     if not (db.conn.execute("SELECT 1 FROM jobs WHERE state='active'").fetchone()
                         or db.conn.execute("SELECT 1 FROM publish_attempts WHERE stage IN ('preparing','sending')").fetchone()
                         or db.conn.execute("SELECT 1 FROM update_requests WHERE state IN ('preparing','sending')").fetchone()):
                         break
-                    await asyncio.sleep(5)
+                    await stop.sleep(5)
                 else:
                     return "held_export_deferred_active_work"
                 def export():
                     own=StateV2(data/"state-v2.sqlite3")
-                    try: return len(HeldExporter(own,incoming,work,held).run_once())
+                    try: return len(HeldExporter(own,incoming,work,held,reserve_bytes=max(20*GIB,RESERVE),quota_bytes=held_quota).run_once())
                     finally: own.close()
                 async with local_lock:
+                    if stop.requested: return None
                     return await asyncio.to_thread(export)
             finally:
-                if not wanted("operator_paused") and not db.conn.execute("SELECT 1 FROM incidents WHERE resolved=0").fetchone():
+                if not stop.requested and not wanted("operator_paused") and not db.conn.execute("SELECT 1 FROM incidents WHERE resolved=0").fetchone():
                     supervisor.resume()
         inventory_busy=False
         async def filename_index():
@@ -485,7 +556,7 @@ async def run(db,data,owner):
         # Serialize the two ordinary remote proof workers; manual updates retain
         # their original conservative synchronous path.
         next_reconcile={slot:time.monotonic()+(slot-1)*75 for slot in range(1,5)}
-        verify_lock=asyncio.Lock()
+        verify_lock=profiler.lock("verify")
         async def verify_pending():
             if cooldown(db) or queue.proof_delay():
                 return None
@@ -493,7 +564,24 @@ async def run(db,data,owner):
                 if cooldown(db) or queue.proof_delay():
                     return None
                 return await verifier.run_once()
+        async def reconcile_updates():
+            # Independent of the V4 ACK queue: update_requests must not starve.
+            for p,u in zip(publishers,updates):
+                if time.monotonic()<next_reconcile[p.slot]:
+                    continue
+                next_reconcile[p.slot]=time.monotonic()+300
+                async with verify_lock:
+                    if cooldown(db) or queue.proof_delay():
+                        return None
+                    row=db.conn.execute("SELECT token FROM update_requests WHERE slot=? AND state='ambiguous' ORDER BY token LIMIT 1",(p.slot,)).fetchone()
+                    if row:
+                        before=queue._value("flood_until")
+                        await u.reconcile(row[0])
+                        after=queue._value("flood_until")
+                        if after>before:
+                            with db.tx(): queue.note_proof_flood(after)
         async def reconcile_pending():
+            await reconcile_updates()
             if cooldown(db) or queue.proof_delay():
                 return None
             # Drain durable V4 work first, including interrupted pre-ACK sends.
@@ -509,7 +597,7 @@ async def run(db,data,owner):
                     return outcome
                 if queue._usage()[0]:
                     return None
-            for p,u in zip(publishers,updates):
+            for p in publishers:
                 if time.monotonic()<next_reconcile[p.slot]:
                     continue
                 next_reconcile[p.slot]=time.monotonic()+300
@@ -519,17 +607,19 @@ async def run(db,data,owner):
                     row=None if recovery else db.conn.execute("""SELECT a.token FROM publish_attempts a JOIN publish p USING(token)
                         WHERE a.slot=? AND a.stage='ambiguous'
                         AND NOT EXISTS(SELECT 1 FROM publisher_v4_queue q WHERE q.token=a.token)
+                        AND NOT EXISTS(SELECT 1 FROM retired_unproven r WHERE r.token=a.token)
                         ORDER BY p.updated_at,a.token LIMIT 1""",(p.slot,)).fetchone()
                     if row:
                         outcome=await p.reconcile(row[0])
                         log(worker="reconcile",slot=p.slot,result=outcome)
-                    row=db.conn.execute("SELECT token FROM update_requests WHERE slot=? AND state='ambiguous' ORDER BY token LIMIT 1",(p.slot,)).fetchone()
-                    if row and not cooldown(db) and not queue.proof_delay():
-                        before=queue._value("flood_until")
-                        await u.reconcile(row[0])
-                        after=queue._value("flood_until")
-                        if after>before:
-                            with db.tx(): queue.note_proof_flood(after)
+        # v21: retire provably unproven ambiguous tokens so they stop occupying
+        # ACK-queue capacity. Reversible marker; never deletes or resends.
+        async def retire_unproven():
+            if cooldown(db) or queue.proof_delay():
+                return None
+            n=retire_once(db, min_age=1800, max_per_tick=32,
+                journal_path=str(data/'backups'/'retired-unproven.jsonl'))
+            return {'retired':n} if n else None
         async def send(p,u):
             return await slot_gap.run(p.slot,lambda:send_once(p,u))
         async def send_once(p,u):
@@ -566,9 +656,15 @@ async def run(db,data,owner):
             if stale: log(worker="watchdog",stale=stale)
             status=stat(db,dest)
             log(worker="status",v11_bot_gap_seconds=slot_gap.interval,**status,**queue.stats())
+            if ack_mode:
+                n,b=ack_stats(db,time.time())
+                log(worker="ack_commit_v24",ack_posted_1h=n,ack_bytes_1h=b,personal_gap=slot_gap.interval)
+            if adaptive_rate:
+                log(worker="adaptive_rate_v23",decision=rate.last_decision,interval=rate.interval,
+                    target=rate._bound(rate._get("v4_target")),**{"sample":rate.last_sample})
             log(worker="caption_fill_status",counts={r[0]:r[1] for r in db.conn.execute("SELECT state,count(*) FROM caption_fill_queue GROUP BY state")})
-            if not cooldown(db):
-                await control_ui.show("home")
+        async def performance_report():
+            log(worker="performance_v18",**profiler.snapshot())
         async def backup():
             await asyncio.to_thread(local_backup,data)
         # Source event only wakes the metadata scanner; no cursor updates from events.
@@ -576,7 +672,8 @@ async def run(db,data,owner):
         async def wake(event):
             if event.chat_id in readers[0].source_chats:
                 scanner.notify()
-        tasks.append(asyncio.create_task(scanner.run(poll_seconds=86400),name="scanner"))
+        scanner_task=asyncio.create_task(scanner.run(poll_seconds=86400),name="scanner")
+        tasks.append(scanner_task)
         for i,m in enumerate(managers,1):
             tasks.append(asyncio.create_task(worker(f"reader{i}",lambda m=m:download(m),2)))
         tasks.append(asyncio.create_task(worker("processor",process,1)))
@@ -586,7 +683,7 @@ async def run(db,data,owner):
             for p in publishers:
                 lane=PublisherLane(queue,p,verify_lock,clean_owned,writer=receipt_writer)
                 tasks.append(asyncio.create_task(worker(f"verifier{p.slot}",lane.run_once,1)))
-                if receipt_writer is not None:
+                if receipt_writer is not None or ack_mode:
                     tasks.append(asyncio.create_task(worker(f"cleanup_lane{p.slot}",lambda slot=p.slot:clean_committed(slot),0)))
             if receipt_writer is not None:
                 tasks.append(asyncio.create_task(worker("receipt_writer",receipt_writer.run_once,0)))
@@ -597,22 +694,50 @@ async def run(db,data,owner):
             tasks.append(asyncio.create_task(worker("verifier",verify_pending,1)))
         tasks.extend([asyncio.create_task(worker("dispatcher",dispatch_tick,1)),
             asyncio.create_task(worker("rate",rate_tick,5)),
+            asyncio.create_task(worker("retire_unproven",retire_unproven,60)),
             asyncio.create_task(worker("reconciler",reconcile_pending,5)),
-            asyncio.create_task(worker("cleanup",clean,10)),
+            asyncio.create_task(worker("cleanup",clean,1 if sliced_cleanup else 10)),
             asyncio.create_task(worker("volumes",volumes,300)),
             asyncio.create_task(worker("status",report,900)),
+            asyncio.create_task(worker("control_report",control_report.run_once,60)),
             asyncio.create_task(worker("backup",backup,3600)),
             asyncio.create_task(worker("held_export",export_held,3600)),
             asyncio.create_task(worker("caption_fill",fill_caption,10)),
             asyncio.create_task(worker("filename_index",filename_index,60)),
             asyncio.create_task(worker("control",control_poll,1))])
-        await asyncio.gather(*tasks)
+        if sliced_cleanup:
+            tasks.append(asyncio.create_task(worker("scratch_cleanup",clean_scratch,5)))
+        if profiler.enabled:
+            tasks.append(asyncio.create_task(worker("performance_report",performance_report,60)))
+        stop.ready=True
+        await drain_workers(stop,tasks,scanner_task,receipt_writer,supervisor.pause,log)
     finally:
         for task in tasks: task.cancel()
         if tasks: await asyncio.gather(*tasks,return_exceptions=True)
         for c in reversed(clients):
-            try: await c.disconnect()
+            try: await asyncio.wait_for(c.disconnect(),2 if stop.requested else 30)
             except Exception: pass
+
+async def run_service(db,data,owner):
+    stop=Shutdown()
+    with stop.signals():
+        try:
+            delay=cooldown(db)
+            if delay:
+                log(state="cooldown",seconds=round(delay))
+                await stop.sleep(delay)
+            if not stop.requested:
+                if os.getenv("EDZ_CLEANUP_SLICE_V19","false").lower()=="true":
+                    from .cleanup_indexes_v19 import install
+                    log(stage="cleanup_indexes_v19",**install(db,data,reserve_bytes=RESERVE))
+                await supervise_startup(stop,run(db,data,owner,stop))
+        except Exception as exc:
+            record_flood(db,exc)
+            log(state="stopped",error=diagnostic_reason(exc),frames=[
+                {"file":Path(f.filename).name,"line":f.lineno,"function":f.name}
+                for f in traceback.extract_tb(exc.__traceback__)[-6:]])
+            await stop.sleep(max(30,min(3600,cooldown(db))))
+            raise SystemExit(1) from None
 
 def main():
     os.umask(0o077)
@@ -621,19 +746,8 @@ def main():
     data,_,_=configuration(1)
     with InstanceLock(data/"edzbot.lock"),InstanceLock(data/"runtime.lock") as owner:
         db=StateV2(data/"state-v2.sqlite3")
-        try:
-            if cooldown(db):
-                log(state="cooldown",seconds=round(cooldown(db)))
-                time.sleep(cooldown(db))
-            asyncio.run(run(db,data,owner))
+        try: asyncio.run(run_service(db,data,owner))
         except KeyboardInterrupt: pass
-        except Exception as exc:
-            record_flood(db,exc)
-            log(state="stopped",error=diagnostic_reason(exc),frames=[
-                {"file":Path(f.filename).name,"line":f.lineno,"function":f.name}
-                for f in traceback.extract_tb(exc.__traceback__)[-6:]])
-            time.sleep(max(30,min(3600,cooldown(db))))
-            raise SystemExit(1) from None
         finally: db.close()
 
 if __name__=="__main__":
