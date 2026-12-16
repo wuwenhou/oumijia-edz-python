@@ -159,14 +159,17 @@ async function registerShardRows(
   db: SnapshotD1Database,
   manifest: SnapshotManifest,
 ): Promise<void> {
-  const statements = manifest.shards.map((shard) => {
-    const objectKey = snapshotShardObjectKey(
+  const planned = manifest.shards.map((shard) => ({
+    shard,
+    payloadRef: createSnapshotPayloadRef(),
+    objectKey: snapshotShardObjectKey(
       manifest.snapshot_id,
       shard.shard_number,
       manifest.compression,
-    );
-    const payloadRef = createSnapshotPayloadRef();
-    return db.prepare(
+    ),
+  }));
+  const statements = planned.map(({ shard, payloadRef, objectKey }) =>
+    db.prepare(
       "INSERT OR IGNORE INTO catalog_snapshot_shards " +
         "(snapshot_id, shard_number, payload_ref, object_key, sha256, size_bytes, row_count) " +
       "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -178,14 +181,31 @@ async function registerShardRows(
       shard.sha256,
       shard.size_bytes,
       shard.row_count,
-    );
-  });
+    ),
+  );
 
   for (let offset = 0; offset < statements.length; offset += MAX_SHARD_INSERT_BATCH) {
     const chunk = statements.slice(offset, offset + MAX_SHARD_INSERT_BATCH);
     const results = await db.batch(chunk);
     if (results.length !== chunk.length || results.some((result) => !result.success)) {
       throw new SnapshotRegistryError("SNAPSHOT_SHARD_REGISTER_FAILED", "One or more shard records could not be registered.");
+    }
+  }
+
+  // A BUILDING shard row created before migration 0007 may still have NULL
+  // payload_ref. Assign a fresh opaque reference once; never derive it from
+  // object_key. Retries preserve any reference already stored on that row.
+  const fillMissingRefs = planned.map(({ shard, payloadRef }) =>
+    db.prepare(
+      "UPDATE catalog_snapshot_shards SET payload_ref = ? " +
+      "WHERE snapshot_id = ? AND shard_number = ? AND payload_ref IS NULL",
+    ).bind(payloadRef, manifest.snapshot_id, shard.shard_number),
+  );
+  for (let offset = 0; offset < fillMissingRefs.length; offset += MAX_SHARD_INSERT_BATCH) {
+    const chunk = fillMissingRefs.slice(offset, offset + MAX_SHARD_INSERT_BATCH);
+    const results = await db.batch(chunk);
+    if (results.length !== chunk.length || results.some((result) => !result.success)) {
+      throw new SnapshotRegistryError("SNAPSHOT_SHARD_REF_ASSIGN_FAILED", "One or more BUILDING shards could not receive an opaque payload reference.");
     }
   }
 
@@ -218,7 +238,6 @@ async function registerShardRows(
     }
   }
 }
-
 async function markReady(
   db: SnapshotD1Database,
   manifest: SnapshotManifest,
