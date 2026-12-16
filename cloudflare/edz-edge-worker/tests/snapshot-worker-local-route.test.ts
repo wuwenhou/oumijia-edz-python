@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
 import { snapshotShardObjectKey } from "../src/storage/object-key";
 import type { SessionClaims } from "../src/auth/session";
