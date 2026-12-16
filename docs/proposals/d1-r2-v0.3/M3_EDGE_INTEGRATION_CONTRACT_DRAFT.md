@@ -5,7 +5,7 @@
 **Related issues:** Backend #5 (ChatGPT), Backend #6 (AGENT-02), Windows #9 (AGENT-01)  
 **Baseline:** M1 owner decisions D-01..D-10 approved; M2 final local validation. No production API/resource is deployed.
 
-This document remains a coordination proposal. The Owner has approved the specific release-after-COMMITTED behavior recorded in section 12; that approval does not freeze the full API/SQL contract. AGENT-01 must complete its client-side ACK and all three agents must consume the same golden fixtures before the shared contract is frozen or any customer integration ships.
+This document remains a coordination proposal. The Owner has approved the specific release-after-COMMITTED behavior recorded in §3; that approval does not freeze the full API/SQL contract. AGENT-01 must complete its client-side ACK and all three agents must consume the same golden fixtures before the shared contract is frozen or any customer integration ships.
 
 ## 1. Product and trust boundaries
 
@@ -171,7 +171,7 @@ Same idempotency key returns the same download reservation; it must never double
 - No arbitrary object keys from the customer. Customer downloads reference opaque `version_id` only.
 - D1 stores metadata and opaque object references, not EDZ binaries.
 - R2 stays private; no public ACL/custom domain.
-- The overall API/SQL contract remains DRAFT / NOT FROZEN. The release-after-COMMITTED behavior in section 12 is the sole lifecycle row explicitly Owner-approved so far; other rows must follow the approved matrix and shared fixture review.
+- The overall API/SQL contract remains DRAFT / NOT FROZEN. The release-after-COMMITTED behavior in §3 is the sole lifecycle row explicitly Owner-approved so far; other rows must follow the approved matrix and shared fixture review.
 - Quota tiers/window, device re-binding and License Key issuance are owner decisions; a configurable prototype setting is not a commercial approval.
 - No Cloudflare resource creation, bucket activation, remote D1, Worker deployment, Paid plan change or billing operation is authorized by this document.
 
