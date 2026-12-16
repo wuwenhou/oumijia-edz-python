@@ -32,3 +32,24 @@ Snapshot v3 is not yet reachable through the Worker entrypoint. The D1 resolver 
 - CI: [49575861365 SUCCESS](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49575861365)
 - Evidence: 242 passed, 1 skipped; local Miniflare D1 0001–0006, activation/download HTTP integration and Offline Lease E2E pass.
 - Limitation: no real R2 test, no customer route registration, no production deploy.
+
+
+### 2026-12-16 — Snapshot v3 bootstrap implementation started
+
+- Status: `IN_PROGRESS`; exact-head CI is still being repaired/verified.
+- Feature branch: `agent/m3-worker-snapshot-v3-bootstrap`
+- Base SHA: `9f175b3ac217c492c9748d3118feedf8309fe427`
+- Latest known feature HEAD at this ledger update: `940e44e428eefe681f4f3868d36bd4663119c24f`
+- PR: [#12 — local-only snapshot wire v3 bootstrap](https://github.com/wuwenhou/oumijia-edz-python/pull/12), draft, targets the AGENT-03 baseline branch, not main.
+- New additive migration: `0007_snapshot_wire_v3_identity.sql`; migrations 0001–0006 were not rewritten.
+- Adds lease-guarded positive monotonic generation allocation, unique cryptographically random `pr1_` refs, one-time payload-ref assignment for resumed BUILDING shards, READY guards and write-once payload-ref triggers.
+- Registers snapshot manifest/shard routes through the Worker entrypoint only when APP_ENV=local, explicit local feature flag and required local dependencies are present. Production stays disabled.
+- Adds snapshot R2 URL signing guarded by a confirmed non-production bucket name, canonical ZIP key and 30–300 second TTL.
+- New Worker entrypoint, R2 signer, registry, migration and local-route tests added. README and migration verification scripts updated.
+- CI observations:
+  - [49775036961](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49775036961) failed because the first new local-route test incorrectly asserted the object path would not appear inside the signed R2 URL. The test was corrected to require the canonical path inside the time-limited URL, forbid a separate `object_key` DTO field, and forbid session-token leakage.
+  - [49775410401](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49775410401) reached all tests but one pre-existing Offline Lease D1/R2 E2E hit its 5-second test timeout; 245 passed, 1 failed, 1 skipped. This is an observed timeout, not proof of a code regression; awaiting exact-head rerun.
+  - CI for the current exact HEAD is running; record its final outcome in a superseding entry/comment.
+- No Cloudflare account resource, production D1/R2, secret, route, Worker deployment or customer activation changed.
+- Last-known-good base: `9f175b3ac217c492c9748d3118feedf8309fe427`.
+- Rollback: close/revert PR #12 on a new corrective commit; no deployed data plane was touched.
