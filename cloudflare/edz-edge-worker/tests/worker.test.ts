@@ -72,7 +72,7 @@ describe("Worker foundation routes", () => {
     );
     const latestBody = await latest.json() as { error: { code: string } };
     expect(latest.status).toBe(503);
-    expect(latestBody.error.code).toBe("SESSION_AUTH_NOT_CONFIGURED");
+    expect(latestBody.error.code).toBe("CANDIDATE_ROUTE_DISABLED");
 
     const shard = await worker.fetch(
       request("/api/v1/catalog/snapshot/shards/pr1_AAAAAAAAAAAAAAAAAAAAAA"),
@@ -80,7 +80,7 @@ describe("Worker foundation routes", () => {
     );
     const shardBody = await shard.json() as { error: { code: string } };
     expect(shard.status).toBe(503);
-    expect(shardBody.error.code).toBe("SESSION_AUTH_NOT_CONFIGURED");
+    expect(shardBody.error.code).toBe("CANDIDATE_ROUTE_DISABLED");
   });
 
   it("keeps customer activation and download routes disabled", async () => {
