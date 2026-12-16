@@ -11,6 +11,9 @@ const objectKey = "edz/sha256/aa/" + sha + ".edz";
 const accountId = "0123456789abcdef0123456789abcdef";
 const bucketName = "oumijia-http-test";
 const clientVersion = "1.2.3.4";
+// The default CI pin is the pre-Owner-decision Backend baseline. Turn this on
+// only after the workflow checks out the Backend commit that implements row 5.
+const committedReleaseContractEnabled = process.env.OUMIJIA_BACKEND_COMMITTED_RELEASE_V1 === "true";
 
 type BackendBootstrap = { port: number; license_ref: string; license_key: string; device_id: string };
 type BackendProcess = {
@@ -355,16 +358,25 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
     const releaseCommitted = await worker.fetch(new Request("https://edge.test/api/v1/downloads/" + firstId, {
       method: "DELETE", headers: getHeaders(),
     }), workerEnv as never);
-    expect(releaseCommitted.status).toBe(200);
-    expect((await releaseCommitted.json() as { data: { download_id: string; state: string } }).data)
-      .toMatchObject({ download_id: firstId, state: "COMMITTED" });
+    if (committedReleaseContractEnabled) {
+      expect(releaseCommitted.status).toBe(200);
+      expect((await releaseCommitted.json() as { data: { download_id: string; state: string } }).data)
+        .toMatchObject({ download_id: firstId, state: "COMMITTED" });
 
-    const releaseCommittedReplay = await worker.fetch(new Request("https://edge.test/api/v1/downloads/" + firstId, {
-      method: "DELETE", headers: getHeaders(),
-    }), workerEnv as never);
-    expect(releaseCommittedReplay.status).toBe(200);
-    expect((await releaseCommittedReplay.json() as { data: { download_id: string; state: string } }).data)
-      .toMatchObject({ download_id: firstId, state: "COMMITTED" });
+      const releaseCommittedReplay = await worker.fetch(new Request("https://edge.test/api/v1/downloads/" + firstId, {
+        method: "DELETE", headers: getHeaders(),
+      }), workerEnv as never);
+      expect(releaseCommittedReplay.status).toBe(200);
+      expect((await releaseCommittedReplay.json() as { data: { download_id: string; state: string } }).data)
+        .toMatchObject({ download_id: firstId, state: "COMMITTED" });
+    } else {
+      // e40f80d is intentionally pinned until AGENT-02 publishes its contract
+      // commit. The Worker must reject this legacy response rather than invent
+      // a success DTO or misreport the reservation as RELEASED.
+      expect(releaseCommitted.status).toBe(502);
+      expect((await releaseCommitted.json() as { error: { code: string } }).error.code)
+        .toBe("LICENSE_SERVER_CONTRACT_MISMATCH");
+    }
 
     const committedMirrorAfterRelease = await db.prepare(
       "SELECT state,committed_sha256,committed_size_bytes FROM customer_download_reservations WHERE download_id=?",
@@ -423,8 +435,13 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
     // no-op too. If release wins, commit is rejected and release remains RELEASED.
     expect(Number(commitWon) + Number(releaseWon)).toBe(1);
     if (commitWon) {
-      expect(raceRelease.status).toBe(200);
-      expect(raceReleasePayload.data?.state).toBe("COMMITTED");
+      if (committedReleaseContractEnabled) {
+        expect(raceRelease.status).toBe(200);
+        expect(raceReleasePayload.data?.state).toBe("COMMITTED");
+      } else {
+        expect(raceRelease.status).toBe(502);
+        expect(raceReleasePayload.error?.code).toBe("LICENSE_SERVER_CONTRACT_MISMATCH");
+      }
     } else {
       expect(raceCommit.status).toBe(409);
       expect(raceCommitPayload.error?.code).toBe("RESERVATION_NOT_ACTIVE");
