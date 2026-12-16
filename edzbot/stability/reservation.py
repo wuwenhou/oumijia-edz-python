@@ -192,14 +192,18 @@ class ReservationLedger:
             groups = self.groups()
             # 1. release admissions whose members cannot run any more
             for group_id, group in groups.items():
-                state = evaluate_state(group["members"], group["state"])
+                current = group["state"]
+                natural = evaluate_state(group["members"], current)
                 runnable = any(m["job_state"] in RUNNABLE for m in group["members"])
-                if group["state"] in (ADMITTED, ACTIVE, PARTIALLY_HELD, HELD):
-                    # Only an already-admitted group can move to HELD; a mixed
-                    # UNADMITTED group must stay admissible.
-                    if not runnable:
-                        state = HELD if state != COMPLETED else COMPLETED
-                if state != group["state"]:
+                if current == rs.UNADMITTED:
+                    # Never mark a never-admitted group as partially held: it must
+                    # remain admissible.
+                    state = rs.COMPLETED if natural == rs.COMPLETED else rs.UNADMITTED
+                elif current in (rs.ADMITTED, rs.ACTIVE, rs.PARTIALLY_HELD, rs.HELD):
+                    state = rs.HELD if (not runnable and natural != rs.COMPLETED) else natural
+                else:
+                    state = natural
+                if state != current:
                     db.execute("UPDATE reservation_groups SET state=?,updated_at=? WHERE group_id=?",
                                (state, self.clock(), group_id))
                     db.execute("INSERT INTO reservation_journal(at,group_id,action,detail_json) VALUES(?,?,?,?)",
