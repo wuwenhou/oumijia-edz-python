@@ -355,8 +355,21 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
     const releaseCommitted = await worker.fetch(new Request("https://edge.test/api/v1/downloads/" + firstId, {
       method: "DELETE", headers: getHeaders(),
     }), workerEnv as never);
-    expect(releaseCommitted.status).toBe(409);
-    expect((await releaseCommitted.json() as { error: { code: string } }).error.code).toBe("CANNOT_RELEASE_COMMITTED");
+    expect(releaseCommitted.status).toBe(200);
+    expect((await releaseCommitted.json() as { data: { download_id: string; state: string } }).data)
+      .toMatchObject({ download_id: firstId, state: "COMMITTED" });
+
+    const releaseCommittedReplay = await worker.fetch(new Request("https://edge.test/api/v1/downloads/" + firstId, {
+      method: "DELETE", headers: getHeaders(),
+    }), workerEnv as never);
+    expect(releaseCommittedReplay.status).toBe(200);
+    expect((await releaseCommittedReplay.json() as { data: { download_id: string; state: string } }).data)
+      .toMatchObject({ download_id: firstId, state: "COMMITTED" });
+
+    const committedMirrorAfterRelease = await db.prepare(
+      "SELECT state,committed_sha256,committed_size_bytes FROM customer_download_reservations WHERE download_id=?",
+    ).bind(firstId).first<{ state: string; committed_sha256: string | null; committed_size_bytes: number | null }>();
+    expect(committedMirrorAfterRelease).toEqual({ state: "COMMITTED", committed_sha256: sha, committed_size_bytes: sizeBytes });
 
     const second = await worker.fetch(new Request("https://edge.test/api/v1/downloads", {
       method: "POST",
@@ -402,11 +415,22 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
         method: "DELETE", headers: getHeaders(),
       }), workerEnv as never),
     ]);
-    const commitWon = raceCommit.status === 200;
-    const releaseWon = raceRelease.status === 200;
+    const raceCommitPayload = await raceCommit.json() as { data?: { state: string }; error?: { code: string } };
+    const raceReleasePayload = await raceRelease.json() as { data?: { state: string }; error?: { code: string } };
+    const commitWon = raceCommit.status === 200 && raceCommitPayload.data?.state === "COMMITTED";
+    const releaseWon = raceRelease.status === 200 && raceReleasePayload.data?.state === "RELEASED";
+    // If commit wins, a concurrent/subsequent release is a successful COMMITTED
+    // no-op too. If release wins, commit is rejected and release remains RELEASED.
     expect(Number(commitWon) + Number(releaseWon)).toBe(1);
-    expect(raceCommit.status).toBe(commitWon ? 200 : 409);
-    expect(raceRelease.status).toBe(releaseWon ? 200 : 409);
+    if (commitWon) {
+      expect(raceRelease.status).toBe(200);
+      expect(raceReleasePayload.data?.state).toBe("COMMITTED");
+    } else {
+      expect(raceCommit.status).toBe(409);
+      expect(raceCommitPayload.error?.code).toBe("RESERVATION_NOT_ACTIVE");
+      expect(raceRelease.status).toBe(200);
+      expect(raceReleasePayload.data?.state).toBe("RELEASED");
+    }
 
     const terminal = await worker.fetch(new Request("https://edge.test/api/v1/downloads/" + thirdId, {
       method: "GET", headers: getHeaders(),
