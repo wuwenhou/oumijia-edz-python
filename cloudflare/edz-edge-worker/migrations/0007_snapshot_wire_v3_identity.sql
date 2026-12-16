@@ -125,3 +125,20 @@ WHEN NEW.snapshot_state = 'READY'
 BEGIN
   SELECT RAISE(ABORT, 'snapshot READY requires generation and opaque shard payload refs');
 END;
+
+-- New shard rows must carry their opaque public reference from the first insert.
+-- Pre-existing BUILDING rows with NULL refs may be assigned once after migration.
+CREATE TRIGGER trg_snapshot_shard_insert_requires_payload_ref
+BEFORE INSERT ON catalog_snapshot_shards
+WHEN NEW.payload_ref IS NULL
+BEGIN
+  SELECT RAISE(ABORT, 'new snapshot shard requires opaque payload_ref');
+END;
+
+CREATE TRIGGER trg_snapshot_shard_payload_ref_immutable
+BEFORE UPDATE OF payload_ref ON catalog_snapshot_shards
+WHEN NEW.payload_ref IS NULL
+  OR (OLD.payload_ref IS NOT NULL AND NEW.payload_ref IS NOT OLD.payload_ref)
+BEGIN
+  SELECT RAISE(ABORT, 'snapshot shard payload_ref is write-once');
+END;
