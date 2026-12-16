@@ -321,7 +321,10 @@ function mapLicenseError(error: LicenseServerError): { status: number; code: str
     IDEMPOTENCY_CONFLICT: { status: 409, code: "IDEMPOTENCY_CONFLICT", retryable: false },
     HASH_MISMATCH: { status: 422, code: "HASH_MISMATCH", retryable: false },
     COMMIT_CONFLICT: { status: 409, code: "COMMIT_CONFLICT", retryable: false },
-    CANNOT_RELEASE_COMMITTED: { status: 409, code: "CANNOT_RELEASE_COMMITTED", retryable: false },
+    // The Owner-approved contract requires a COMMITTED DTO/200 no-op.
+    // Treat a legacy Backend rejection as an upstream contract mismatch, not as
+    // a public release outcome and never synthesize success without its DTO.
+    CANNOT_RELEASE_COMMITTED: { status: 502, code: "LICENSE_SERVER_CONTRACT_MISMATCH", retryable: false },
     RESERVATION_NOT_ACTIVE: { status: 409, code: "RESERVATION_NOT_ACTIVE", retryable: false },
     RESERVATION_EXPIRED: { status: 410, code: "RESERVATION_EXPIRED", retryable: false },
     RESERVATION_EXPIRING: { status: 409, code: "RESERVATION_EXPIRING", retryable: false },
