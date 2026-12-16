@@ -194,8 +194,11 @@ class ReservationLedger:
             for group_id, group in groups.items():
                 state = evaluate_state(group["members"], group["state"])
                 runnable = any(m["job_state"] in RUNNABLE for m in group["members"])
-                if not runnable and state != COMPLETED:
-                    state = HELD
+                if group["state"] in (ADMITTED, ACTIVE, PARTIALLY_HELD, HELD):
+                    # Only an already-admitted group can move to HELD; a mixed
+                    # UNADMITTED group must stay admissible.
+                    if not runnable:
+                        state = HELD if state != COMPLETED else COMPLETED
                 if state != group["state"]:
                     db.execute("UPDATE reservation_groups SET state=?,updated_at=? WHERE group_id=?",
                                (state, self.clock(), group_id))

@@ -98,19 +98,31 @@ class LedgerTests(unittest.TestCase):
     def test_concurrent_workers_do_not_oversubscribe(self):
         for i in range(6):
             self.ledger.add_group(f"g{i}", [member(f"m{i}", 20_000)])
-        ledgers = [rs.ReservationLedger(self.path, floor_bytes=20_000, clock=self.clock) for _ in range(4)]
-        barrier = threading.Barrier(len(ledgers))
+        barrier = threading.Barrier(4)
+        errors, admitted_counts = [], []
 
-        def worker(ledger):
-            barrier.wait()
-            ledger.recover(80_000)  # 60k usable -> at most 3 groups of 20k
-        threads = [threading.Thread(target=worker, args=(l,)) for l in ledgers]
+        def worker():
+            try:
+                ledger = rs.ReservationLedger(self.path, floor_bytes=20_000, clock=self.clock)
+                try:
+                    barrier.wait()
+                    ledger.recover(80_000)  # 60k usable -> at most 3 groups of 20k
+                finally:
+                    ledger.close()
+            except Exception as exc:  # every exception is a test failure
+                errors.append(repr(exc))
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
         for t in threads: t.start()
         for t in threads: t.join()
-        for l in ledgers: l.close()
-        self.ledger.close()
-        self.ledger = rs.ReservationLedger(self.path, floor_bytes=20_000, clock=self.clock)
+        self.assertEqual(errors, [])
         self.assertLessEqual(self.ledger.reserved_total(), 60_000)
+
+    def test_mixed_group_is_admitted(self):
+        self.ledger.add_group("mixed", [member("h", 10_000, 5_000, "held"), member("q", 10_000, 0, "queued")])
+        self.ledger.recover(1_000_000)
+        self.assertEqual(self.ledger.groups()["mixed"]["state"], rs.ADMITTED)
+        self.assertEqual(self.ledger.reserved_total(), 10_000)
 
     def test_journal_records_changes(self):
         self.ledger.add_group("g1", [member("m1", 50_000)])
