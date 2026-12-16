@@ -72,7 +72,7 @@ describe("Worker foundation routes", () => {
     );
     const latestBody = await latest.json() as { error: { code: string } };
     expect(latest.status).toBe(503);
-    expect(latestBody.error.code).toBe("SESSION_AUTH_NOT_CONFIGURED");
+    expect(latestBody.error.code).toBe("CANDIDATE_ROUTE_DISABLED");
 
     const shard = await worker.fetch(
       request("/api/v1/catalog/snapshot/shards/pr1_AAAAAAAAAAAAAAAAAAAAAA"),
@@ -80,7 +80,23 @@ describe("Worker foundation routes", () => {
     );
     const shardBody = await shard.json() as { error: { code: string } };
     expect(shard.status).toBe(503);
-    expect(shardBody.error.code).toBe("SESSION_AUTH_NOT_CONFIGURED");
+    expect(shardBody.error.code).toBe("CANDIDATE_ROUTE_DISABLED");
+
+    const productionEvenWithFlag = await worker.fetch(
+      request("/api/v1/catalog/snapshot/latest"),
+      { APP_ENV: "production", CUSTOMER_CATALOG_SNAPSHOT_LOCAL_ENABLED: "true" } as TestEnv as never,
+    );
+    const productionBody = await productionEvenWithFlag.json() as { error: { code: string } };
+    expect(productionEvenWithFlag.status).toBe(503);
+    expect(productionBody.error.code).toBe("CANDIDATE_ROUTE_DISABLED");
+
+    const localWithoutDependencies = await worker.fetch(
+      request("/api/v1/catalog/snapshot/latest"),
+      { APP_ENV: "local", CUSTOMER_CATALOG_SNAPSHOT_LOCAL_ENABLED: "true" } as TestEnv as never,
+    );
+    const localBody = await localWithoutDependencies.json() as { error: { code: string } };
+    expect(localWithoutDependencies.status).toBe(503);
+    expect(localBody.error.code).toBe("SNAPSHOT_DEPENDENCIES_UNAVAILABLE");
   });
 
   it("keeps customer activation and download routes disabled", async () => {

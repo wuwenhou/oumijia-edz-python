@@ -1,5 +1,6 @@
 import type { D1Result, D1Statement } from "../catalog/repository";
 import { snapshotShardObjectKey } from "../storage/object-key";
+import { createSnapshotPayloadRef, isSnapshotPayloadRef } from "./payload-ref";
 import { verifyStoredObject, type R2BucketReader } from "../storage/r2";
 import {
   verifySnapshotManifest,
@@ -32,6 +33,7 @@ export class SnapshotRegistryError extends Error {
 
 type SnapshotRow = {
   snapshot_id: string;
+  generation: number | null;
   schema_version: number;
   generated_at: string;
   record_count: number;
@@ -44,6 +46,7 @@ type SnapshotRow = {
 };
 type ShardRow = {
   shard_number: number;
+  payload_ref: string | null;
   object_key: string;
   sha256: string;
   size_bytes: number;
@@ -56,6 +59,23 @@ function assertWatermark(value: number): void {
   if (!Number.isSafeInteger(value) || value < 0) {
     throw new SnapshotRegistryError("INVALID_WATERMARK", "The internal D1 watermark must be a non-negative safe integer.");
   }
+}
+
+async function allocateSnapshotGeneration(db: SnapshotD1Database): Promise<number> {
+  const result = await db.prepare(
+    "UPDATE catalog_snapshot_generation_state " +
+    "SET last_generation = last_generation + 1 WHERE id = 1 " +
+    "RETURNING last_generation",
+  ).all<{ last_generation: number }>();
+  const generation = result.results[0]?.last_generation;
+  if (!result.success || result.results.length !== 1 ||
+      !Number.isSafeInteger(generation) || generation! < 1) {
+    throw new SnapshotRegistryError(
+      "SNAPSHOT_GENERATION_ALLOCATION_FAILED",
+      "A positive monotonic snapshot generation could not be allocated under the current build lease.",
+    );
+  }
+  return generation!;
 }
 
 function sameSnapshot(row: SnapshotRow, manifest: SnapshotManifest, watermark: number): boolean {
@@ -75,13 +95,17 @@ async function createOrResumeBuilding(
   manifest: SnapshotManifest,
   dataWatermarkSequence: number,
 ): Promise<SnapshotRow> {
+  // Allocate before INSERT so the database trigger can prove that the row uses
+  // the current global sequence. A retry may leave a harmless generation gap.
+  const generation = await allocateSnapshotGeneration(db);
   const insert = db.prepare(
     "INSERT OR IGNORE INTO catalog_snapshots (" +
-      "snapshot_id, schema_version, generated_at, record_count, previous_snapshot_id, " +
+      "snapshot_id, generation, schema_version, generated_at, record_count, previous_snapshot_id, " +
       "data_watermark_seq, total_bytes, manifest_sha256, minimum_client_version, snapshot_state" +
-    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'BUILDING')",
+    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'BUILDING')",
   ).bind(
     manifest.snapshot_id,
+    generation,
     manifest.catalog_schema_version,
     manifest.generated_at,
     manifest.record_count,
@@ -97,8 +121,19 @@ async function createOrResumeBuilding(
     throw new SnapshotRegistryError("SNAPSHOT_CREATE_FAILED", "The snapshot BUILDING record could not be created.");
   }
 
+  // A BUILDING row created before migration 0007 can be resumed by assigning a
+  // fresh generation once. Existing READY/terminal rows are never backfilled.
+  const assignLegacyBuilding = await db.prepare(
+    "UPDATE catalog_snapshots SET generation = ? " +
+    "WHERE snapshot_id = ? AND snapshot_state = 'BUILDING' AND generation IS NULL " +
+    "RETURNING generation",
+  ).bind(generation, manifest.snapshot_id).all<{ generation: number }>();
+  if (!assignLegacyBuilding.success) {
+    throw new SnapshotRegistryError("SNAPSHOT_GENERATION_ASSIGN_FAILED", "The BUILDING snapshot generation could not be assigned.");
+  }
+
   const query = await db.prepare(
-    "SELECT snapshot_id, schema_version, generated_at, record_count, previous_snapshot_id, " +
+    "SELECT snapshot_id, generation, schema_version, generated_at, record_count, previous_snapshot_id, " +
       "data_watermark_seq, total_bytes, manifest_sha256, minimum_client_version, snapshot_state " +
     "FROM catalog_snapshots WHERE snapshot_id = ? LIMIT 1",
   ).bind(manifest.snapshot_id).all<SnapshotRow>();
@@ -114,6 +149,9 @@ async function createOrResumeBuilding(
   if (row.snapshot_state === "FAILED" || row.snapshot_state === "RETIRED") {
     throw new SnapshotRegistryError("SNAPSHOT_TERMINAL", "A FAILED or RETIRED snapshot cannot be resumed.");
   }
+  if (!Number.isSafeInteger(row.generation) || (row.generation ?? 0) < 1) {
+    throw new SnapshotRegistryError("SNAPSHOT_GENERATION_MISSING", "The BUILDING snapshot has no positive generation.");
+  }
   return row;
 }
 
@@ -121,25 +159,30 @@ async function registerShardRows(
   db: SnapshotD1Database,
   manifest: SnapshotManifest,
 ): Promise<void> {
-  const statements = manifest.shards.map((shard) => {
-    const objectKey = snapshotShardObjectKey(
+  const planned = manifest.shards.map((shard) => ({
+    shard,
+    payloadRef: createSnapshotPayloadRef(),
+    objectKey: snapshotShardObjectKey(
       manifest.snapshot_id,
       shard.shard_number,
       manifest.compression,
-    );
-    return db.prepare(
+    ),
+  }));
+  const statements = planned.map(({ shard, payloadRef, objectKey }) =>
+    db.prepare(
       "INSERT OR IGNORE INTO catalog_snapshot_shards " +
-        "(snapshot_id, shard_number, object_key, sha256, size_bytes, row_count) " +
-      "VALUES (?, ?, ?, ?, ?, ?)",
+        "(snapshot_id, shard_number, payload_ref, object_key, sha256, size_bytes, row_count) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?)",
     ).bind(
       manifest.snapshot_id,
       shard.shard_number,
+      payloadRef,
       objectKey,
       shard.sha256,
       shard.size_bytes,
       shard.row_count,
-    );
-  });
+    ),
+  );
 
   for (let offset = 0; offset < statements.length; offset += MAX_SHARD_INSERT_BATCH) {
     const chunk = statements.slice(offset, offset + MAX_SHARD_INSERT_BATCH);
@@ -149,8 +192,25 @@ async function registerShardRows(
     }
   }
 
+  // A BUILDING shard row created before migration 0007 may still have NULL
+  // payload_ref. Assign a fresh opaque reference once; never derive it from
+  // object_key. Retries preserve any reference already stored on that row.
+  const fillMissingRefs = planned.map(({ shard, payloadRef }) =>
+    db.prepare(
+      "UPDATE catalog_snapshot_shards SET payload_ref = ? " +
+      "WHERE snapshot_id = ? AND shard_number = ? AND payload_ref IS NULL",
+    ).bind(payloadRef, manifest.snapshot_id, shard.shard_number),
+  );
+  for (let offset = 0; offset < fillMissingRefs.length; offset += MAX_SHARD_INSERT_BATCH) {
+    const chunk = fillMissingRefs.slice(offset, offset + MAX_SHARD_INSERT_BATCH);
+    const results = await db.batch(chunk);
+    if (results.length !== chunk.length || results.some((result) => !result.success)) {
+      throw new SnapshotRegistryError("SNAPSHOT_SHARD_REF_ASSIGN_FAILED", "One or more BUILDING shards could not receive an opaque payload reference.");
+    }
+  }
+
   const stored = await db.prepare(
-    "SELECT shard_number, object_key, sha256, size_bytes, row_count " +
+    "SELECT shard_number, payload_ref, object_key, sha256, size_bytes, row_count " +
     "FROM catalog_snapshot_shards WHERE snapshot_id = ? ORDER BY shard_number",
   ).bind(manifest.snapshot_id).all<ShardRow>();
 
@@ -168,6 +228,7 @@ async function registerShardRows(
     );
     if (
       actual.shard_number !== expected.shard_number ||
+      !isSnapshotPayloadRef(actual.payload_ref) ||
       actual.object_key !== expectedKey ||
       actual.sha256 !== expected.sha256 ||
       actual.size_bytes !== expected.size_bytes ||
@@ -177,7 +238,6 @@ async function registerShardRows(
     }
   }
 }
-
 async function markReady(
   db: SnapshotD1Database,
   manifest: SnapshotManifest,

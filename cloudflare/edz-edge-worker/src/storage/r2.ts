@@ -126,6 +126,73 @@ export async function createBlobPresignedUrl(
   };
 }
 
+export interface SnapshotR2SigningEnv extends R2SigningEnv {
+  R2_NONPROD_SIGNING_ENABLED?: string;
+  R2_NONPROD_BUCKET_CONFIRMATION?: string;
+}
+
+/**
+ * Presign a snapshot shard only when the caller explicitly confirms a
+ * non-production bucket. This endpoint must remain behind the Worker local-only
+ * route gate; the additional bucket-name and confirmation checks reduce the
+ * chance of accidentally using production R2 credentials during local tests.
+ */
+export async function createSnapshotShardPresignedUrl(
+  env: SnapshotR2SigningEnv,
+  objectKey: string,
+  expiresInSeconds = 120,
+): Promise<SignedR2Url> {
+  const expectedBucket = env.R2_BUCKET_NAME;
+  if (
+    env.R2_NONPROD_SIGNING_ENABLED !== "true" ||
+    !expectedBucket ||
+    env.R2_NONPROD_BUCKET_CONFIRMATION !== expectedBucket ||
+    !/(?:^|[-_])(local|dev|staging|sandbox|nonprod)(?:[-_]|$)/i.test(expectedBucket)
+  ) {
+    throw new R2ConfigurationError("Snapshot signing requires an explicitly confirmed non-production R2 bucket.");
+  }
+  if (
+    typeof objectKey !== "string" ||
+    !/^catalog-snapshots\/v3\/[A-Za-z0-9_-]{8,80}\/shard-[0-9]{5}\.sqlite\.zip$/.test(objectKey)
+  ) {
+    throw new R2ConfigurationError("The snapshot object key is not a canonical ZIP shard locator.");
+  }
+  const { accountId, bucketName, accessKeyId, secretAccessKey } = getR2Config(env);
+  if (!Number.isInteger(expiresInSeconds) || expiresInSeconds < 30 || expiresInSeconds > 300) {
+    throw new R2ConfigurationError("Snapshot URL lifetime must be between 30 and 300 seconds.");
+  }
+
+  const path = objectKey.split("/").map(encodeURIComponent).join("/");
+  const endpoint = `https://${accountId}.r2.cloudflarestorage.com/${encodeURIComponent(bucketName)}/${path}`;
+  const signer = new AwsClient({
+    accessKeyId,
+    secretAccessKey,
+    service: "s3",
+    region: "auto",
+    retries: 0,
+  });
+  const request = new Request(`${endpoint}?X-Amz-Expires=${expiresInSeconds}`, {
+    method: "GET",
+  });
+  const signed = await signer.sign(request, {
+    aws: { signQuery: true, allHeaders: false },
+  });
+  const signedUrl = new URL(signed.url);
+  if (
+    signedUrl.protocol !== "https:" ||
+    signedUrl.hostname !== `${accountId}.r2.cloudflarestorage.com`
+  ) {
+    throw new R2ConfigurationError("Generated URL did not match the expected HTTPS R2 endpoint.");
+  }
+  return {
+    url: signedUrl.toString(),
+    method: "GET",
+    expires_at: new Date(Date.now() + expiresInSeconds * 1000).toISOString(),
+    required_headers: {},
+  };
+}
+
+
 /**
  * D1 may mark a blob AVAILABLE only after the object metadata returns both
  * the expected size and a provider-validated SHA-256. ETag/customMetadata alone

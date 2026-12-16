@@ -33,21 +33,26 @@ function executeFailsWith(sql, marker, description) {
   }
 }
 
-// The approved M1 schema intentionally does not yet contain the v3 customer
-// snapshot fields. Prove the actual local Miniflare database still fails closed;
-// change these assertions only after a separately approved migration is added.
-executeFailsWith(
+// Migration 0007 adds the v3 wire identity columns without modifying the
+// accepted M1/M2 history. Legacy READY rows keep NULL values and are excluded
+// by the customer resolver; no generation or public ref is fabricated.
+execute(
   "SELECT generation FROM catalog_snapshots LIMIT 1",
-  "no such column",
-  "keep v3 snapshot generation proposal-only on the current M1 schema",
+  true,
+  "migration 0007 adds snapshot generation",
+);
+execute(
+  "SELECT payload_ref FROM catalog_snapshot_shards LIMIT 1",
+  true,
+  "migration 0007 adds shard payload_ref",
 );
 executeFailsWith(
-  "SELECT payload_ref FROM catalog_snapshot_shards LIMIT 1",
-  "no such column",
-  "keep v3 shard payload_ref proposal-only on the current M1 schema",
+  "UPDATE catalog_snapshot_generation_state SET last_generation = last_generation + 1 WHERE id = 1",
+  "snapshot generation requires active build lease",
+  "reject snapshot generation allocation without an active build lease",
 );
 
-console.log("M1 schema gate: PASS (generation and payload_ref columns remain absent pending approved v3 migration).");
+console.log("Snapshot v3 schema gate: PASS (additive generation/payload_ref columns exist; legacy rows remain NULL and unservable).");
 
 function cleanup() {
   execute(
@@ -90,6 +95,11 @@ execute(
     "'2026-12-12T00:00:00.000Z', '2099-12-12T00:00:00.000Z' FROM catalog_snapshot_build_fence WHERE id = 1",
   true,
   "acquire local snapshot write barrier",
+);
+execute(
+  "UPDATE catalog_snapshot_generation_state SET last_generation = last_generation + 1 WHERE id = 1",
+  true,
+  "allocate v3 snapshot generation while the snapshot lease is active",
 );
 execute(
   "INSERT INTO products(product_id, eplan_part_key, manufacturer_id, created_at, updated_at) " +
