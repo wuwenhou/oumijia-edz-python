@@ -1,11 +1,11 @@
 # M3 Edge Integration Contract — Draft for cross-agent review
 
-**Status:** DRAFT / NOT FROZEN  
+**Status:** DRAFT / PARTIALLY OWNER-DECIDED — release-after-COMMITTED row 5 approved 2026-12-16; remaining shared contract NOT FROZEN  
 **Owner:** ChatGPT (D1 + Cloudflare Workers + R2)  
 **Related issues:** Backend #5 (ChatGPT), Backend #6 (AGENT-02), Windows #9 (AGENT-01)  
 **Baseline:** M1 owner decisions D-01..D-10 approved; M2 final local validation. No production API/resource is deployed.
 
-This document is a coordination proposal. AGENT-02 and AGENT-01 must review it and propose corrections before either side freezes DTOs or ships an integration.
+This document remains a coordination proposal. The Owner has approved the specific release-after-COMMITTED behavior recorded in section 12; that approval does not freeze the full API/SQL contract. AGENT-01 must complete its client-side ACK and all three agents must consume the same golden fixtures before the shared contract is frozen or any customer integration ships.
 
 ## 1. Product and trust boundaries
 
@@ -91,6 +91,32 @@ The License Server commits quota only for a live reservation and an exact expect
 
 **Open for AGENT-02:** exact route/body/error DTOs, signing and key rotation, idempotency persistence, reservation TTL, quota-window semantics and concurrent reservation rules. Existing commercial quota values must be read from approved owner decisions; do not infer an unspecified rolling interval.
 
+
+### Reservation terminal-state contract — Owner decision recorded 2026-12-16
+
+The Owner explicitly approved **Option A** for release after a reservation has already reached COMMITTED:
+
+- A release request for COMMITTED returns **HTTP 200** with the existing persisted `COMMITTED` DTO and the same `download_id`.
+- It is an idempotent no-op. It MUST NOT undo the commit, transition the reservation to RELEASED, refund/decrement quota, create a compensating quota event, or charge again.
+- Repeated release calls after COMMITTED continue to return the same COMMITTED result.
+- If a commit/release race resolves to COMMITTED, COMMITTED remains terminal and authoritative.
+
+The cross-agent lifecycle mapping is:
+
+| Case | Public HTTP | Public code/state | Required semantics |
+|---|---:|---|---|
+| Quota exhausted | 429 | `LIMIT_REACHED` | Distinct from invalid license; `details.retry_after` may be seconds until the current entitlement period ends when Backend can calculate it. |
+| Exact commit replay | 200 | `COMMITTED` | Return the stored result; no second quota charge. |
+| Changed SHA-256 or size after commit | 409 | `COMMIT_CONFLICT` | Never charge again or overwrite the committed evidence. |
+| Commit after RELEASED | 409 | `RESERVATION_NOT_ACTIVE` | Terminal; no charge. |
+| Commit after EXPIRED | 410 | `RESERVATION_EXPIRED` | Terminal; no charge. Backend HTTP adapter must map the service error to 410. |
+| Release after COMMITTED | 200 | `COMMITTED` | **Owner-approved idempotent no-op; no refund or state transition.** |
+| Repeated release after RELEASED/EXPIRED | 200 | Same terminal state | Idempotent replay of the persisted terminal DTO. |
+| Commit vs release race | One terminal result | `COMMITTED` or `RELEASED` | Exactly one winner; quota is charged iff COMMITTED wins. |
+| Signed URL deferred | 202 | `RESERVED`, `url:null` | Worker returns only when explicitly deferred; Windows polls GET for the same `download_id`, never creates a replacement reservation. |
+
+This is an approved row-level decision, **not** a full API freeze. Numeric FREE/VIP tier quotas, any quota-window length not already settled by prior Owner decisions, device policy and the remaining customer DTO details are not changed by this decision. Backend may compute `retry_after` from the current entitlement-period end, but must not invent plan limits. The overall public API remains DRAFT until AGENT-01 ACKs the client mapping and the three agents validate the same golden fixtures.
+
 ## 4. Telegram Sync Agent ↔ Worker internal ingestion — proposal
 
 AGENT-02 owns the Sync Agent; ChatGPT owns the Worker/D1 side. The Agent must not connect directly to a production D1 database.
@@ -145,7 +171,7 @@ Same idempotency key returns the same download reservation; it must never double
 - No arbitrary object keys from the customer. Customer downloads reference opaque `version_id` only.
 - D1 stores metadata and opaque object references, not EDZ binaries.
 - R2 stays private; no public ACL/custom domain.
-- No API/SQL contract is frozen by this draft.
+- The overall API/SQL contract remains DRAFT / NOT FROZEN. The release-after-COMMITTED behavior in section 12 is the sole lifecycle row explicitly Owner-approved so far; other rows must follow the approved matrix and shared fixture review.
 - Quota tiers/window, device re-binding and License Key issuance are owner decisions; a configurable prototype setting is not a commercial approval.
 - No Cloudflare resource creation, bucket activation, remote D1, Worker deployment, Paid plan change or billing operation is authorized by this document.
 
