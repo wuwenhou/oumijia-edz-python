@@ -97,6 +97,11 @@ execute(
   "acquire local snapshot write barrier",
 );
 execute(
+  "UPDATE catalog_snapshot_generation_state SET last_generation = last_generation + 1 WHERE id = 1",
+  true,
+  "allocate v3 snapshot generation while the snapshot lease is active",
+);
+execute(
   "INSERT INTO products(product_id, eplan_part_key, manufacturer_id, created_at, updated_at) " +
     "VALUES ('ci-snapshot-product-0001', 'CI.SNAPSHOT.TEST', 'ci-snapshot-manufacturer-0001', " +
     "'2026-12-12T00:00:00.000Z', '2026-12-12T00:00:00.000Z')",
