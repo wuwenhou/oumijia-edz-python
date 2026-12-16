@@ -22,6 +22,7 @@ from pathlib import Path
 from .state_v2 import StateError, StateV2
 
 from .limits_v2 import GIB, MAX_GROUP, RESERVE, PROCESS_HEADROOM
+from .disk_admission_v18 import note_blocked
 MAX_CHUNK = 4*1024**2
 VOLUME = re.compile(r"(.+\.7z)\.(\d{3,})$",re.I)
 BRANDS = (
@@ -128,12 +129,15 @@ class DownloadManager:
                 return None
             reserved=self.db.conn.execute("""SELECT COALESCE(SUM(d.reserved_bytes),0) FROM download_state d
                 JOIN jobs j ON j.id=d.job_id WHERE j.state='active'""").fetchone()[0]
-            # Hold capacity for not-yet-active members of admitted groups,
-            # including held members; do not silently abandon an incomplete group.
-            group_reserved=self.db.conn.execute("""SELECT COALESCE(SUM(f.size_bytes),0)
-                FROM volume_plan_members m JOIN volume_plan v USING(chat_id,group_name)
-                JOIN jobs j ON j.id=m.job_id JOIN source_files f ON f.chat_id=j.chat_id AND f.message_id=j.message_id
-                WHERE v.admitted=1 AND j.state IN ('queued','held')""").fetchone()[0]
+            # v22: an admitted volume group is paced ONE MEMBER AT A TIME. The
+            # active member's `reserved_bytes` already equals
+            # max(0, size - durable) and SHRINKS as bytes are written (see
+            # _checkpoint), so it is the group's live reservation. Reserving the
+            # full remaining bytes of EVERY queued member up front double-counts
+            # the same space and overcommits capacity (a 35 GiB group with 33.5
+            # GiB free could not start any member). Admission still checks the
+            # whole group once; afterwards only the claimed member is reserved.
+            group_reserved=0
             process_reserved=self.db.conn.execute("SELECT COALESCE(SUM(p.bytes),0) FROM process_reservation p JOIN jobs j ON j.id=p.job_id WHERE j.state='active'").fetchone()[0]
             available=self.free_bytes()-self.reserve-reserved-group_reserved-max(PROCESS_HEADROOM,process_reserved)
             rows=self.db.conn.execute("""SELECT j.*,f.name,f.kind,f.size_bytes
@@ -141,6 +145,7 @@ class DownloadManager:
                 LEFT JOIN download_state d ON d.job_id=j.id
                 WHERE j.stage='download' AND j.state='queued' AND s.enabled=1
                 AND COALESCE(d.retry_at,0)<=?""",(now,)).fetchall()
+            disk_required=None
             for row in sorted(rows,key=lambda r:(priority(r["name"]),r["size_bytes"],r["id"])):
                 if row["size_bytes"]>MAX_GROUP:
                     self.db.conn.execute("UPDATE jobs SET state='held' WHERE id=?",(row["id"],))
@@ -152,11 +157,13 @@ class DownloadManager:
                         JOIN volume_plan v USING(chat_id,group_name) WHERE m.job_id=?""",(row["id"],)).fetchone()
                     if not group["admitted"]:
                         if group["total_bytes"]>available:
+                            disk_required=group["total_bytes"] if disk_required is None else min(disk_required,group["total_bytes"])
                             continue
                         self.db.conn.execute("UPDATE volume_plan SET admitted=1 WHERE chat_id=? AND group_name=?",(group["chat_id"],group["group_name"]))
-                    elif available<0:
-                        continue
-                elif row["size_bytes"]>available:
+                # For an admitted group the member's own reserved_bytes is the
+                # reservation; only require that this single member fits.
+                if row["size_bytes"]>available:
+                    disk_required=row["size_bytes"] if disk_required is None else min(disk_required,row["size_bytes"])
                     continue
                 # Reserve full file size conservatively even if a partial exists.
                 token=uuid.uuid4().hex
@@ -164,6 +171,8 @@ class DownloadManager:
                 self.db.conn.execute("""INSERT INTO download_state(job_id,reserved_bytes) VALUES(?,?)
                     ON CONFLICT(job_id) DO UPDATE SET reserved_bytes=excluded.reserved_bytes""",(row["id"],row["size_bytes"]))
                 return dict(row,token=token,state="active")
+            if disk_required is not None:
+                note_blocked("download",available,disk_required)
             return None
 
     def _assert_claim(self, job):
@@ -198,7 +207,14 @@ class DownloadManager:
             delay=max(1,seconds) if flood else min(3600,30*2**min(count,7))
             held=isinstance(exc,DownloadHeld) or (not flood and count>=5)
             self.db.conn.execute("UPDATE jobs SET state=?,token=NULL WHERE id=?",("held" if held else "queued",job["id"]))
-            self.db.conn.execute("UPDATE download_state SET attempts=?,retry_at=?,reason=?,reserved_bytes=0 WHERE job_id=?",(count,self.clock()+delay,type(exc).__name__,job["id"]))
+            reason=type(exc).__name__
+            self.db.conn.execute("UPDATE download_state SET attempts=?,retry_at=?,reason=?,reserved_bytes=0 WHERE job_id=?",(count,self.clock()+delay,reason,job["id"]))
+            if reason=='FileReferenceExpiredError':
+                # Telegram file references expire. A fresh inspect() of the
+                # source message yields a new document_id for the SAME bytes.
+                # Clear only the stale handle so the retry re-resolves it;
+                # durable_bytes/prefix_sha (partial data) are untouched.
+                self.db.conn.execute("UPDATE download_state SET document_id=NULL WHERE job_id=?",(job["id"],))
             if flood:
                 from .rate_v4 import record_read_flood
                 record_read_flood(self.db,self.clock()+delay)
