@@ -195,12 +195,12 @@ class ReservationLedger:
                 current = group["state"]
                 natural = evaluate_state(group["members"], current)
                 runnable = any(m["job_state"] in RUNNABLE for m in group["members"])
-                if current == rs.UNADMITTED:
+                if current == UNADMITTED:
                     # Never mark a never-admitted group as partially held: it must
                     # remain admissible.
-                    state = rs.COMPLETED if natural == rs.COMPLETED else rs.UNADMITTED
-                elif current in (rs.ADMITTED, rs.ACTIVE, rs.PARTIALLY_HELD, rs.HELD):
-                    state = rs.HELD if (not runnable and natural != rs.COMPLETED) else natural
+                    state = COMPLETED if natural == COMPLETED else UNADMITTED
+                elif current in (ADMITTED, ACTIVE, PARTIALLY_HELD, HELD):
+                    state = HELD if (not runnable and natural != COMPLETED) else natural
                 else:
                     state = natural
                 if state != current:
