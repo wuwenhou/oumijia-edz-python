@@ -10,6 +10,7 @@ const internalNoncePath = resolve(projectDir, "../migrations/0003_internal_reque
 const offlineLeasePath = resolve(projectDir, "../migrations/0004_offline_lease.sql");
 const deviceKeyEventsPath = resolve(projectDir, "../migrations/0005_device_key_events.sql");
 const customerDownloadsPath = resolve(projectDir, "../migrations/0006_customer_download_reservations.sql");
+const snapshotV3Path = resolve(projectDir, "../migrations/0007_snapshot_wire_v3_identity.sql");
 
 const canonical = readFileSync(canonicalPath);
 const workerCopy = readFileSync(workerCopyPath);
@@ -18,6 +19,7 @@ const internalNonceMigration = readFileSync(internalNoncePath, "utf8");
 const offlineLeaseMigration = readFileSync(offlineLeasePath, "utf8");
 const deviceKeyEventsMigration = readFileSync(deviceKeyEventsPath, "utf8");
 const customerDownloadsMigration = readFileSync(customerDownloadsPath, "utf8");
+const snapshotV3Migration = readFileSync(snapshotV3Path, "utf8");
 
 if (!canonical.equals(workerCopy)) {
   console.error("Worker migration copy differs from the accepted M2 D1-safe migration.");
@@ -38,11 +40,15 @@ if (!canonical.equals(workerCopy)) {
     !deviceKeyEventsMigration.includes("CREATE TABLE IF NOT EXISTS offline_device_key_sync_events") ||
     !deviceKeyEventsMigration.includes("ALTER TABLE offline_device_keys ADD COLUMN revision") ||
     !customerDownloadsMigration.includes("CREATE TABLE IF NOT EXISTS customer_download_reservations") ||
-    !customerDownloadsMigration.includes("UNIQUE(license_ref,idempotency_key)")
+    !customerDownloadsMigration.includes("UNIQUE(license_ref,idempotency_key)") ||
+    !snapshotV3Migration.includes("ADD COLUMN generation INTEGER") ||
+    !snapshotV3Migration.includes("ADD COLUMN payload_ref TEXT") ||
+    !snapshotV3Migration.includes("trg_snapshot_ready_requires_v3_identity") ||
+    !snapshotV3Migration.includes("trg_snapshot_generation_state_update")
   ) {
-    console.error("M3 device-key event inbox migration is incomplete.");
+    console.error("M3 device-key event, customer-download or additive snapshot-v3 migration is incomplete.");
     process.exitCode = 1;
   } else {
-    console.log("M2 base migration copy is byte-identical; M3 snapshot lock has 69 write-gate triggers; internal replay protection, Offline Lease, device-key event and customer-download migrations are present.");
+    console.log("M2 base migration copy is byte-identical; M3 snapshot lock has 69 write-gate triggers; internal replay protection, Offline Lease, device-key event, customer-download and additive snapshot-v3 identity migrations are present.");
   }
 }
