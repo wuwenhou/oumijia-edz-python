@@ -67,3 +67,24 @@ Snapshot v3 is not yet reachable through the Worker entrypoint. The D1 resolver 
 - The skipped real-R2 test still requires a dedicated non-production bucket/credentials. This CI does not prove real R2 PUT/GET/Range/SHA/cleanup.
 - Routes remain local-only/default-deny; no Cloudflare resources, production D1/R2, secrets, production deployment or customer activation changed.
 - Remaining gates: AGENT-02 public reservation contract ACK; real non-production R2 E2E; cross-agent staging integration; AGENT-01 Tool runtime/MSI/EPLAN work; Owner approval before any production action.
+
+
+### 2026-12-16 — Snapshot v3 incident register correction and Worker lifecycle integration
+
+- Agent: AGENT-03
+- Status: `CI_PASS` for isolated Worker candidates; overall M3 product integration remains `BLOCKED`.
+- Repository: `wuwenhou/oumijia-edz-python`
+- Ledger branch: `ops/engineering-change-ledger`
+- Snapshot branch / exact HEAD: `agent/m3-worker-snapshot-v3-bootstrap` @ `940e44e428eefe681f4f3868d36bd4663119c24f`
+- Worker lifecycle branch / exact HEAD: `agent/m3-worker-snapshot-integration` @ `f079196fa88cbeb2e6f78f90bf62ca7a3aab6735`
+- PRs: [#12 snapshot v3 bootstrap](https://github.com/wuwenhou/oumijia-edz-python/pull/12) and [#14 Worker reservation lifecycle alignment](https://github.com/wuwenhou/oumijia-edz-python/pull/14), both draft and unmerged.
+- Owner decision: [Issue #5 comment 7770508507](https://github.com/wuwenhou/oumijia-edz-python/issues/5#issuecomment-7770508507) — release after COMMITTED returns the stored COMMITTED DTO as HTTP 200 idempotent no-op; no quota refund or state downgrade.
+- Worker behavior: guarded D1 terminal reconciliation; preserves COMMITTED plus verified SHA/size; maps EXPIRED to public 410; rejects an incompatible legacy Backend response with 502 instead of fabricating COMMITTED.
+- Snapshot behavior: additive migration 0007; monotonic generation and opaque write-once `pr1_` refs; snapshot manifest/shard routes remain local-only/default-deny and require explicit local dependencies plus confirmed non-production R2 signing configuration.
+- Changed-path summaries: PR #12 changes Worker snapshot/D1/R2 candidate, migration, tests and README; PR #14 changes `cloudflare/edz-edge-worker/src/downloads/lifecycle.ts`, lifecycle and real-HTTP integration tests, plus the Worker contract draft.
+- Tests / CI: snapshot exact-head [49775542132 SUCCESS](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49775542132), 30 test files / 246 passed / 1 opt-in real-R2 skipped. Worker lifecycle exact-head [49797860872 SUCCESS](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49797860872), including typecheck, Vitest, local Miniflare D1 migrations and snapshot write-barrier checks.
+- Incident register: appended [INC-20261216-01](./INCIDENTS.md#inc-20261216-01) for the over-broad signed-URL privacy assertion and [INC-20261216-02](./INCIDENTS.md#inc-20261216-02) for the Offline Lease 5-second CI timeout. Both are SEV-4 CI-only incidents with no production/customer impact. Prior statement that no incidents were registered is superseded, not deleted.
+- Known limitations / NOT DONE: no shared Backend-generated reservation fixtures yet; Worker HTTP integration still pins legacy Backend `e40f80dbac484553abf7dc6265176df1c50998b2` and therefore tests fail-closed compatibility, not the new 200 COMMITTED round trip against the final Backend implementation. AGENT-02 follow-on branch and AGENT-01 runtime-adapter harness branch were not present at latest check. Dedicated real non-production R2 credentials/bucket are not configured. No cross-agent staging E2E, production deploy, customer activation, main merge, MSI or EPLAN integration.
+- Last-known-good SHA: snapshot baseline `9f175b3ac217c492c9748d36bd4663119c24f`; Worker lifecycle parent `940e44e428eefe681f4f3868d36bd4663119c24f`.
+- Rollback: keep all candidate branches isolated; close/revert PR #14 to its parent candidate and PR #12 to the known Worker baseline using new corrective commits; never force-push. No production rollback is required because no deployment occurred.
+- Owner approval: contract semantics only; no production route, merge or deployment approval.
