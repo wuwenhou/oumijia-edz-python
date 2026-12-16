@@ -164,7 +164,10 @@ describe("Worker entrypoint local-only snapshot v3 routes", () => {
       required_headers: {},
     });
     expect(Date.parse(shardEnvelope.data.url_expires_at)).toBeGreaterThan(Date.now());
-    expect(JSON.stringify(shardEnvelope)).not.toContain(shard.object_key);
+    // The object locator is necessarily present inside the time-limited presigned URL.
+    // It must not be returned as a separate DTO field, and the session token must never leak.
+    expect(shardEnvelope.data.url).toContain(shard.object_key);
+    expect(shardEnvelope.data).not.toHaveProperty("object_key");
     expect(JSON.stringify(shardEnvelope)).not.toContain(token);
   });
 
