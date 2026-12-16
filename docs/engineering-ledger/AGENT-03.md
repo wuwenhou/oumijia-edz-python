@@ -53,3 +53,17 @@ Snapshot v3 is not yet reachable through the Worker entrypoint. The D1 resolver 
 - No Cloudflare account resource, production D1/R2, secret, route, Worker deployment or customer activation changed.
 - Last-known-good base: `9f175b3ac217c492c9748d3118feedf8309fe427`.
 - Rollback: close/revert PR #12 on a new corrective commit; no deployed data plane was touched.
+
+
+### 2026-12-16 — Snapshot v3 bootstrap exact-head CI verified
+
+- Status: `CI_PASS` on exact feature HEAD.
+- Feature branch: `agent/m3-worker-snapshot-v3-bootstrap`
+- Exact HEAD: `940e44e428eefe681f4f3868d36bd4663119c24f`
+- Draft PR: [#12](https://github.com/wuwenhou/oumijia-edz-python/pull/12), based on `agent/m3-cloudflare-d1-workers-r2` @ `9f175b3ac217c492c9748d3118feedf8309fe427`; not merged.
+- Exact-head CI: [49775542132 SUCCESS](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49775542132).
+- Test result: **30 test files passed, 246 tests passed, 1 opt-in real-R2 test skipped**.
+- TypeScript typecheck passed; additive migration 0007 verification passed; local Miniflare D1 migrations passed; snapshot v3 schema gate passed; snapshot write-barrier and internal nonce conformance passed.
+- The skipped real-R2 test still requires a dedicated non-production bucket/credentials. This CI does not prove real R2 PUT/GET/Range/SHA/cleanup.
+- Routes remain local-only/default-deny; no Cloudflare resources, production D1/R2, secrets, production deployment or customer activation changed.
+- Remaining gates: AGENT-02 public reservation contract ACK; real non-production R2 E2E; cross-agent staging integration; AGENT-01 Tool runtime/MSI/EPLAN work; Owner approval before any production action.
