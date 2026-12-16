@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
-import { handleDownloadLifecycleCandidate, type DownloadLifecycleDeps, type ReservationDto, type ReservationRequest } from "../src/downloads/lifecycle";
+import { handleDownloadLifecycleCandidate, LicenseServerError, type DownloadLifecycleDeps, type ReservationDto, type ReservationRequest } from "../src/downloads/lifecycle";
 import { signInternalRequest } from "../src/auth/internal-hmac";
 
 const encoder = new TextEncoder();
@@ -269,6 +269,57 @@ describe("Direct R2 customer download lifecycle candidate — Miniflare D1 + moc
       "SELECT state,committed_sha256,committed_size_bytes FROM customer_download_reservations WHERE download_id=?",
     ).bind(id).first<{state:string;committed_sha256:string|null;committed_size_bytes:number|null}>();
     expect(mirror).toEqual({state:"COMMITTED",committed_sha256:sha,committed_size_bytes:1234});
+  });
+
+  it("maps Backend RESERVATION_EXPIRED to public HTTP 410 even when its adapter reports 409", async () => {
+    const idem = "idem_download_commit_expired_mapping";
+    const create = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method:"POST",headers:headers(idem),body:JSON.stringify({version_id:versionId}),
+    }),deps);
+    expect(create.status).toBe(201);
+    const id = "res_" + idem;
+
+    const originalCommit = ls.commit.bind(ls);
+    ls.commit = async () => { throw new LicenseServerError("RESERVATION_EXPIRED", 409); };
+    try {
+      const response = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + id + "/commit", {
+        method:"POST",
+        headers:{Authorization:"Bearer "+token,"X-OUMIJIA-Catalog-Client-Version":"1.2.3.4","Content-Type":"application/json"},
+        body:JSON.stringify({sha256:sha,size_bytes:1234}),
+      }),deps);
+      expect(response.status).toBe(410);
+      expect((await response.json() as {error:{code:string}}).error.code).toBe("RESERVATION_EXPIRED");
+    } finally {
+      ls.commit = originalCommit;
+    }
+  });
+
+  it("fails closed when a legacy Backend rejects release after COMMITTED", async () => {
+    const idem = "idem_download_legacy_committed_release";
+    const create = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method:"POST",headers:headers(idem),body:JSON.stringify({version_id:versionId}),
+    }),deps);
+    expect(create.status).toBe(201);
+    const id = "res_" + idem;
+
+    const commit = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + id + "/commit", {
+      method:"POST",
+      headers:{Authorization:"Bearer "+token,"X-OUMIJIA-Catalog-Client-Version":"1.2.3.4","Content-Type":"application/json"},
+      body:JSON.stringify({sha256:sha,size_bytes:1234}),
+    }),deps);
+    expect(commit.status).toBe(200);
+
+    const originalRelease = ls.release.bind(ls);
+    ls.release = async () => { throw new LicenseServerError("CANNOT_RELEASE_COMMITTED", 409); };
+    try {
+      const response = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + id, {
+        method:"DELETE",headers:{Authorization:"Bearer "+token,"X-OUMIJIA-Catalog-Client-Version":"1.2.3.4"},
+      }),deps);
+      expect(response.status).toBe(502);
+      expect((await response.json() as {error:{code:string}}).error.code).toBe("LICENSE_SERVER_CONTRACT_MISMATCH");
+    } finally {
+      ls.release = originalRelease;
+    }
   });
 
   it("shortens URL TTL to remain strictly inside reservation expiry", async () => {
