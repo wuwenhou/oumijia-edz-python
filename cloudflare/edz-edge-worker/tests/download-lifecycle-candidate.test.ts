@@ -52,7 +52,11 @@ class FakeLicenseServer {
   }
   async release(id: string, input: { session_token:string;reason:string }): Promise<ReservationDto> {
     this.releaseCalls++;
-    const row = [...this.rows.values()].find(value => value.reservation_id === id)!; row.state = "RELEASED"; return { ...row };
+    const row = [...this.rows.values()].find(value => value.reservation_id === id)!;
+    // Match the Owner-approved Backend contract: terminal states are immutable.
+    // Releasing COMMITTED is a successful no-op and never refunds quota.
+    if (row.state === "RESERVED") row.state = "RELEASED";
+    return { ...row };
   }
 }
 async function apply(db: { prepare(sql:string):{run():Promise<unknown>} }, sql: string) {
@@ -224,6 +228,49 @@ describe("Direct R2 customer download lifecycle candidate — Miniflare D1 + moc
     expect((await response.json() as {data:{state:string}}).data.state).toBe("COMMITTED");
     expect(ls.commitCalls).toBe(1);
   });
+  it("release after COMMITTED is an idempotent 200 no-op and repairs a stale D1 mirror", async () => {
+    const idem = "idem_download_release_committed";
+    const create = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
+      method:"POST",headers:headers(idem),body:JSON.stringify({version_id:versionId}),
+    }),deps);
+    expect(create.status).toBe(201);
+    const id = "res_" + idem;
+
+    const commit = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + id + "/commit", {
+      method:"POST",
+      headers:{Authorization:"Bearer "+token,"X-OUMIJIA-Catalog-Client-Version":"1.2.3.4","Content-Type":"application/json"},
+      body:JSON.stringify({sha256:sha,size_bytes:1234}),
+    }),deps);
+    expect(commit.status).toBe(200);
+    expect((await commit.json() as {data:{state:string}}).data.state).toBe("COMMITTED");
+
+    // Simulate the Worker having received the Backend commit but failing before
+    // its D1 mirror update. A later release response must repair, not downgrade,
+    // the local mirror using the License Server's authoritative terminal DTO.
+    await db.prepare(
+      "UPDATE customer_download_reservations SET state='DOWNLOADING',committed_sha256=NULL,committed_size_bytes=NULL WHERE download_id=?",
+    ).bind(id).run();
+
+    const releaseCallsBefore = ls.releaseCalls;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const release = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + id, {
+        method:"DELETE",headers:{Authorization:"Bearer "+token,"X-OUMIJIA-Catalog-Client-Version":"1.2.3.4"},
+      }),deps);
+      const payload = await release.json() as {data:{download_id:string;state:string};error:unknown};
+      expect(release.status).toBe(200);
+      expect(payload.error).toBeNull();
+      expect(payload.data).toMatchObject({download_id:id,state:"COMMITTED"});
+    }
+    expect(ls.releaseCalls).toBe(releaseCallsBefore + 2);
+
+    const backendRow = [...ls.rows.values()].find(value => value.reservation_id === id);
+    expect(backendRow?.state).toBe("COMMITTED");
+    const mirror = await db.prepare(
+      "SELECT state,committed_sha256,committed_size_bytes FROM customer_download_reservations WHERE download_id=?",
+    ).bind(id).first<{state:string;committed_sha256:string|null;committed_size_bytes:number|null}>();
+    expect(mirror).toEqual({state:"COMMITTED",committed_sha256:sha,committed_size_bytes:1234});
+  });
+
   it("shortens URL TTL to remain strictly inside reservation expiry", async () => {
     ls.reservationLifetimeSeconds = 90;
     const response = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads", {
