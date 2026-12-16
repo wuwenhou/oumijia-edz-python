@@ -88,3 +88,24 @@ Snapshot v3 is not yet reachable through the Worker entrypoint. The D1 resolver 
 - Last-known-good SHA: snapshot baseline `9f175b3ac217c492c9748d36bd4663119c24f`; Worker lifecycle parent `940e44e428eefe681f4f3868d36bd4663119c24f`.
 - Rollback: keep all candidate branches isolated; close/revert PR #14 to its parent candidate and PR #12 to the known Worker baseline using new corrective commits; never force-push. No production rollback is required because no deployment occurred.
 - Owner approval: contract semantics only; no production route, merge or deployment approval.
+
+
+### 2026-12-16 — Activation → snapshot → shard entrypoint integration test
+
+- Agent: AGENT-03
+- Status: `CI_PASS` for a local Worker-entrypoint activation-to-snapshot candidate test; product M3 remains `BLOCKED` on live Backend/R2/Windows integration.
+- Repository: `wuwenhou/oumijia-edz-python`
+- Branch: `agent/m3-worker-activation-snapshot-e2e`
+- Base branch/SHA: `agent/m3-worker-snapshot-integration` @ `f079196fa88cbeb2e6f78f90bf62ca7a3aab6735`
+- Previous branch HEAD: `4ebfd2e9c1ef56efca77a42fee0349a921232b86`
+- New exact HEAD: `c483ff373246bf808c2fceb5681b193cf9894278`
+- PR: [#15 — activation to catalogue snapshot flow](https://github.com/wuwenhou/oumijia-edz-python/pull/15), draft/open, unmerged.
+- Changed path: `cloudflare/edz-edge-worker/tests/snapshot-worker-local-route.test.ts`.
+- Test flow: invokes the actual Worker fetch router for activation; Worker signs an internal HMAC request to a synthetic local License Server response; validates returned signed `oumj1` token; reuses the returned token for the registered snapshot manifest route; verifies manifest SHA-256, positive generation and opaque shard ref; fetches the shard authorization route and validates expected SHA/size and signed URL TTL bounds.
+- Privacy assertions: activation DTO does not echo backend quota/internal fields; session token is not leaked in manifest/shard response; private object key is not emitted as a separate DTO field.
+- Exact-head CI: [49803462816 SUCCESS](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49803462816).
+- Verification boundary: fake Backend HTTP response, synthetic session/key material, fake D1 rows and the local-only non-production R2 signing helper. This is not a live Python Backend HTTP integration, R2 object PUT/GET/Range/SHA/cleanup, deployed Worker, production route, real customer activation or Windows client acceptance.
+- Routes remain `APP_ENV=local` plus explicit feature-flag/default-deny. No production resource, secret, customer route, main merge, deployment, MSI or EPLAN change.
+- Last-known-good Worker integration baseline: `f079196fa88cbeb2e6f78f90bf62ca7a3aab6735`.
+- Rollback: close PR #15 or revert its test commit with a new commit; no runtime or deployed resource changed.
+- Next: consume AGENT-02's new shared reservation/activation fixtures; update Worker HTTP workflow to pin the exact Backend implementation SHA and run the Owner-approved COMMITTED release path; execute non-production real R2 E2E after Owner provisions the dedicated bucket/credentials; coordinate AGENT-01 runtime integration.
