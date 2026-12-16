@@ -225,9 +225,10 @@ class LicenseService:
             with self.tx():
                 self._audit("ACTIVATION_REJECTED", detail={"reason": reason})
             raise LicenseError(reason)
-        return {"license_ref": row["license_id"], "session_token": token, "expires_at": self._iso(expires),
-                "plan": row["plan"], "quota_limit": plan["quota_limit"],
-                "quota_window_seconds": plan["quota_window_seconds"]}
+        # Public activation DTO only: internal plan quota fields are never
+        # returned to a customer (they remain server-side policy).
+        return {"license_ref": row["license_id"], "session_token": token,
+                "expires_at": self._iso(expires), "plan": row["plan"]}
 
     def verify_session(self, token):
         try:
@@ -300,7 +301,12 @@ class LicenseService:
                                    (license_id, self._iso(now))).fetchone()[0]
             quota_detail = None
             if committed + live >= plan["quota_limit"]:
-                quota_detail = {"committed": committed, "live": live, "limit": plan["quota_limit"]}
+                # Owner decision (Issue #5 comment 7770508507): quota exhaustion
+                # is LIMIT_REACHED / HTTP 429 and retry_after counts down to the
+                # END of the current entitlement period, not a fixed backoff.
+                quota_detail = {"committed": committed, "live": live, "limit": plan["quota_limit"],
+                                "period_end": self._iso(period_end),
+                                "retry_after": max(0, int(period_end - now))}
             else:
                 reservation_id = keys.new_id("res")
                 expires = now + RESERVATION_TTL_SECONDS
@@ -313,8 +319,8 @@ class LicenseService:
                             detail={"version_id": version_id})
                 return dict(self.db.execute("SELECT * FROM reservations WHERE reservation_id=?", (reservation_id,)).fetchone())
         with self.tx():
-            self._audit("RESERVE_REJECTED", license_id=license_id, detail={"reason": "QUOTA_EXHAUSTED", **(quota_detail or {})})
-        raise LicenseError("QUOTA_EXHAUSTED", quota_detail)
+            self._audit("RESERVE_REJECTED", license_id=license_id, detail={"reason": "LIMIT_REACHED", **(quota_detail or {})})
+        raise LicenseError("LIMIT_REACHED", quota_detail)
 
     def commit(self, reservation_id, device_hash, reported_sha256, reported_size_bytes):
         if type(reported_size_bytes) is not int or not 1 <= reported_size_bytes <= MAX_SAFE_JSON_INTEGER:
@@ -364,7 +370,13 @@ class LicenseService:
             if row["device_hash"] != device_hash:
                 raise LicenseError("DEVICE_MISMATCH")
             if row["state"] == "COMMITTED":
-                raise LicenseError("CANNOT_RELEASE_COMMITTED")
+                # Owner decision (row 5): a release for an already COMMITTED
+                # reservation returns the persisted COMMITTED DTO with HTTP 200.
+                # It is an idempotent no-op: no refund, no usage decrement, no
+                # second quota event, no state change, COMMITTED stays terminal.
+                self._audit("RELEASE_NOOP_COMMITTED", license_id=row["license_id"],
+                            device_hash=device_hash, reservation_id=reservation_id)
+                return dict(row)
             if row["state"] in ("RELEASED", "EXPIRED"):
                 return dict(row)  # idempotent terminal replay
             now = self._now()
@@ -377,6 +389,20 @@ class LicenseService:
                             (self._iso(now), reason, reservation_id))
             self._audit("RELEASED", license_id=row["license_id"], reservation_id=reservation_id, detail={"reason": reason})
             return dict(self.db.execute("SELECT * FROM reservations WHERE reservation_id=?", (reservation_id,)).fetchone())
+
+    def get_reservation(self, reservation_id, device_hash):
+        """Read-only lookup for the deferred-URL poll (GET by download_id).
+
+        Never mutates state: a stale RESERVED row is reported as RESERVED here;
+        the reserve replay/commit paths perform the authoritative EXPIRED
+        transition. No URL is stored or returned by the License Server.
+        """
+        row = self.db.execute("SELECT * FROM reservations WHERE reservation_id=?", (reservation_id,)).fetchone()
+        if row is None:
+            raise LicenseError("UNKNOWN_RESERVATION")
+        if row["device_hash"] != device_hash:
+            raise LicenseError("DEVICE_MISMATCH")
+        return dict(row)
 
     def expire_stale(self):
         now = self._iso(self._now())

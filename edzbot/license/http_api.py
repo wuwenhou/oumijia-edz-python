@@ -43,10 +43,14 @@ STATUS = {
     "INVALID_SHA256": 400, "INVALID_SIZE": 400, "INVALID_IDEMPOTENCY_KEY": 400,
     "INVALID_REASON": 400, "UNKNOWN_PLAN": 409,
     "UNKNOWN_RESERVATION": 404,
-    "IDEMPOTENCY_CONFLICT": 409, "COMMIT_CONFLICT": 409, "CANNOT_RELEASE_COMMITTED": 409,
-    "RESERVATION_NOT_ACTIVE": 409, "RESERVATION_EXPIRED": 409,
+    "IDEMPOTENCY_CONFLICT": 409, "COMMIT_CONFLICT": 409,
+    # Owner decision (Issue #5 comment 7770508507): EXPIRED is 410 at the
+    # internal HTTP boundary as well, not a generic 409.
+    "RESERVATION_NOT_ACTIVE": 409, "RESERVATION_EXPIRED": 410,
     "HASH_MISMATCH": 422,
-    "QUOTA_EXHAUSTED": 429,
+    "LIMIT_REACHED": 429,
+    # Legacy codes are kept only so an older caller still gets a safe status.
+    "CANNOT_RELEASE_COMMITTED": 409, "QUOTA_EXHAUSTED": 429,
 }
 
 
@@ -87,6 +91,17 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _error(self, exc):
+        """Stable error envelope; structured details (e.g. retry_after) are
+        exposed as top-level `details`, never inside headers or logs."""
+        payload = {"error": {"code": exc.code, "detail": exc.detail}}
+        if isinstance(exc.detail, dict):
+            payload["details"] = exc.detail
+        # Every token/signature failure is an auth failure, including the
+        # claim-level codes (UNAUTHORIZED_TTL, UNAUTHORIZED_CLAIMS, ...).
+        status = 401 if exc.code.startswith("UNAUTHORIZED") else STATUS.get(exc.code, 400)
+        self._send(status, payload)
+
     def _verify(self, body):
         timestamp = self.headers.get("X-OUMIJIA-Timestamp", "")
         nonce = self.headers.get("X-OUMIJIA-Nonce", "")
@@ -123,8 +138,27 @@ class _Handler(BaseHTTPRequestHandler):
             status, response = self._dispatch(payload)
             self._send(status, response)
         except LicenseError as exc:
-            self._send(STATUS.get(exc.code, 400), {"error": {"code": exc.code, "detail": exc.detail}})
-        except Exception as exc:  # never leak internals
+            self._error(exc)
+        except Exception:  # never leak internals
+            self._send(500, {"error": {"code": "INTERNAL"}})
+
+    def do_GET(self):
+        """Deferred-URL poll: GET /internal/v1/reservations/{download_id}.
+
+        The session token travels in X-OUMIJIA-Session-Token (never in the URL);
+        the request itself is HMAC-signed over the empty body and raw path.
+        """
+        try:
+            self._verify(b"")
+            match = re.fullmatch(r"/internal/v1/reservations/([A-Za-z0-9_]+)", self.path)
+            if not match:
+                raise LicenseError("NOT_FOUND")
+            claims = self.service.verify_session(self.headers.get("X-OUMIJIA-Session-Token", ""))
+            row = self.service.get_reservation(match.group(1), claims["dev"])
+            self._send(200, _reservation_dto(row))
+        except LicenseError as exc:
+            self._error(exc)
+        except Exception:
             self._send(500, {"error": {"code": "INTERNAL"}})
 
     def _dispatch(self, payload):
@@ -150,9 +184,18 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def _reservation_dto(row):
+    """Public reservation DTO.
+
+    `download_id` is the client-facing alias of `reservation_id`; the License
+    Server never issues an R2 URL, so `url` is always null here. The Worker
+    fills the URL when ready and Windows polls GET by the same download_id.
+    """
     row = dict(row)
-    return {k: row[k] for k in ("reservation_id", "state", "expires_at", "expected_sha256",
-                               "expected_size_bytes", "created_at", "committed_at")}
+    dto = {k: row[k] for k in ("reservation_id", "state", "expires_at", "expected_sha256",
+                               "expected_size_bytes", "created_at", "committed_at", "released_at")}
+    dto["download_id"] = row["reservation_id"]
+    dto["url"] = None
+    return dto
 
 
 def start_server(service, secret: bytes, *, host="127.0.0.1", port=0, clock=time.time):

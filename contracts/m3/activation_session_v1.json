@@ -1,0 +1,53 @@
+{
+  "fixture_version": 1,
+  "name": "activation_session_v1",
+  "status": "CANDIDATE — Backend implementation complete; AGENT-01/AGENT-03 consumption required before FREEZE",
+  "public_test_vectors_only": true,
+  "token": {
+    "format": "oumj1.<base64url(payload)>.<base64url(HMAC-SHA256)>",
+    "signing_input": "ASCII bytes of the literal 'oumj1.' followed by the exact encoded Base64URL payload segment",
+    "algorithm": "HMAC-SHA256",
+    "encoding": "canonical unpadded Base64URL segments only",
+    "audience": "edz-catalog",
+    "max_ttl_seconds": 3600,
+    "future_iat_skew_seconds": 300,
+    "required_claims": ["sub", "dev", "aud", "iat", "exp", "jti", "plan", "kid"]
+  },
+  "request": {
+    "method": "POST",
+    "path": "/internal/v1/licenses/activate",
+    "body": {"license_key": "OUMJ-TEST-TEST-TEST-TEST", "device_id": "dev-00000001", "client_version": "0.8.0.8"}
+  },
+  "success_response": {
+    "status": 200,
+    "fields": ["license_ref", "session_token", "expires_at", "plan"],
+    "note": "No quota_limit, quota_window_seconds, pepper, secret, private key, raw key or device hash is returned."
+  },
+  "forbidden_response_fields": [
+    "quota_limit", "quota_window_seconds", "pepper", "secret", "private_key",
+    "key_hash", "device_hash", "device_id", "raw_license_key", "license_key"
+  ],
+  "forbidden_token_claims": ["quota_limit", "quota_window_seconds", "pepper", "secret", "private_key"],
+  "claims_example_public_test_only": {
+    "sub": "lic_test0000000000001",
+    "dev": "<domain-separated HMAC-SHA256 of device id; never the raw device id>",
+    "aud": "edz-catalog",
+    "iat": 1800000000,
+    "exp": 1800003600,
+    "jti": "ses_test0000000000001",
+    "plan": "basic",
+    "kid": "k1"
+  },
+  "negative_vectors": [
+    {"id": "audience_mismatch", "expect": {"status": 401, "error_code": "UNAUTHORIZED_AUDIENCE"}},
+    {"id": "expired", "expect": {"status": 401, "error_code": "UNAUTHORIZED_EXPIRED"}},
+    {"id": "tampered_signature", "expect": {"status": 401, "error_code": "UNAUTHORIZED"}},
+    {"id": "unknown_kid", "expect": {"status": 401, "error_code": "UNAUTHORIZED_UNKNOWN_KID"}},
+    {"id": "ttl_too_long", "expect": {"status": 401, "error_code": "UNAUTHORIZED_TTL"}}
+  ],
+  "customer_compatibility": {
+    "customer_visible_credential": "one License Key only; post-activation bearer is the session token",
+    "token_in_url": false,
+    "session_ttl_seconds": 3600
+  }
+}

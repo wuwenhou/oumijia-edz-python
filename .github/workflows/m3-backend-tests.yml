@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - agent/m3-license-server-telegram-sync
+      - agent/m3-backend-reservation-contract
 
 permissions:
   contents: read
@@ -46,4 +47,5 @@ jobs:
             tests/test_session_token_golden.py \
             tests/test_session_token_contract.py \
             tests/test_offline_lease.py \
-            tests/test_m3_integration.py
+            tests/test_m3_integration.py \
+            tests/test_reservation_http_contract.py

@@ -80,11 +80,11 @@ class Integration(unittest.TestCase):
                                    {"session_token": token, "sha256": SHA, "size_bytes": 1000})
         self.assertEqual(status, 200)
         self.assertEqual(body["state"], "COMMITTED")
-        # Commit then release is rejected.
+        # Owner decision row 5: release after COMMITTED is a 200 no-op.
         status, body, _ = self.post(f"/internal/v1/reservations/{reservation}/release",
                                    {"session_token": token, "reason": "cancel"})
-        self.assertEqual(status, 409)
-        self.assertEqual(body["error"]["code"], "CANNOT_RELEASE_COMMITTED")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["state"], "COMMITTED")
 
     def test_leading_zero_timestamp_rejected_even_when_signature_is_valid(self):
         path = "/internal/v1/licenses/activate"
@@ -156,7 +156,7 @@ class Integration(unittest.TestCase):
             f"/internal/v1/reservations/{reservation_id}/commit",
             {"session_token": token, "sha256": SHA, "size_bytes": 1000},
         )
-        self.assertEqual(status, 409)
+        self.assertEqual(status, 410)
         self.assertEqual(expired_error["error"]["code"], "RESERVATION_EXPIRED")
 
         new_base = dict(base, version_id="ver-released", idempotency_key="idem-released-02")
@@ -187,7 +187,9 @@ class Integration(unittest.TestCase):
                                     {"session_token": token, "version_id": "ver-9", "idempotency_key": "quota-0009",
                                      "expected_sha256": SHA, "expected_size_bytes": 1000})
         self.assertEqual(status, 429)
-        self.assertEqual(body["error"]["code"], "QUOTA_EXHAUSTED")
+        self.assertEqual(body["error"]["code"], "LIMIT_REACHED")
+        self.assertGreater(body["details"]["retry_after"], 0)
+        self.assertIn("period_end", body["details"])
 
     def test_server_outage_does_not_charge(self):
         self.httpd.shutdown()

@@ -1,0 +1,97 @@
+{
+  "fixture_version": 1,
+  "name": "reservation_lifecycle_v1",
+  "status": "CANDIDATE — Owner decision APPROVED (Issue #5 comment 7770508507); cross-agent consumption by AGENT-01 and AGENT-03 still required before FREEZE",
+  "public_test_vectors_only": true,
+  "owner_decision": "https://github.com/wuwenhou/oumijia-edz-python/issues/5#issuecomment-7770508507",
+  "source_of_truth": [
+    "docs/proposals/d1-r2-v0.3/M3_LICENSE_SERVER_PROTOCOL.md §4 and §7",
+    "docs/proposals/d1-r2-v0.3/API_DTO_CONTRACT_v0.3.md §6 and §17"
+  ],
+  "conventions": {
+    "base_path": "/internal/v1/reservations",
+    "transport_auth": "X-OUMIJIA-Timestamp / X-OUMIJIA-Nonce / X-OUMIJIA-Signature = HMAC-SHA256(secret, METHOD + LF + raw path + LF + timestamp + LF + nonce + LF + sha256(body))",
+    "session_auth": "POST body session_token; GET uses X-OUMIJIA-Session-Token header (never a URL query parameter)",
+    "download_id": "client-facing alias of reservation_id; the same value is used for GET polling",
+    "url": "null in every License Server reservation DTO; the Worker issues the R2 URL and Windows polls GET by download_id"
+  },
+  "error_code_status": {
+    "LIMIT_REACHED": 429,
+    "IDEMPOTENCY_CONFLICT": 409,
+    "COMMIT_CONFLICT": 409,
+    "RESERVATION_NOT_ACTIVE": 409,
+    "RESERVATION_EXPIRED": 410,
+    "HASH_MISMATCH": 422,
+    "UNKNOWN_RESERVATION": 404,
+    "DEVICE_MISMATCH": 403,
+    "UNAUTHORIZED": 401,
+    "INVALID_SHA256": 400,
+    "INVALID_SIZE": 400
+  },
+  "vectors": [
+    {
+      "id": "quota_exhausted",
+      "given": "committed + live reservations already equal the plan quota in the current entitlement period",
+      "request": {"method": "POST", "path": "/internal/v1/reservations", "body": {"session_token": "oumj1...", "version_id": "ver-9", "idempotency_key": "quota-0009", "expected_sha256": "aaaa...", "expected_size_bytes": 1000}},
+      "expect": {"status": 429, "error_code": "LIMIT_REACHED", "details_keys": ["retry_after", "period_end", "committed", "live", "limit"], "retry_after_unit": "seconds until the current entitlement period ends", "charge_delta": 0}
+    },
+    {
+      "id": "commit_replay_exact",
+      "given": "reservation already COMMITTED with the same SHA-256 and size",
+      "request": {"method": "POST", "path": "/internal/v1/reservations/{reservation_id}/commit", "body": {"session_token": "oumj1...", "sha256": "aaaa...", "size_bytes": 1000}},
+      "expect": {"status": 200, "state": "COMMITTED", "charge_delta": 0, "same_terminal_dto": true}
+    },
+    {
+      "id": "commit_conflict",
+      "given": "reservation already COMMITTED with a different SHA-256 or size",
+      "request": {"method": "POST", "path": "/internal/v1/reservations/{reservation_id}/commit", "body": {"session_token": "oumj1...", "sha256": "bbbb...", "size_bytes": 1000}},
+      "expect": {"status": 409, "error_code": "COMMIT_CONFLICT", "charge_delta": 0}
+    },
+    {
+      "id": "commit_after_released",
+      "given": "reservation terminal state RELEASED",
+      "request": {"method": "POST", "path": "/internal/v1/reservations/{reservation_id}/commit", "body": {"session_token": "oumj1...", "sha256": "aaaa...", "size_bytes": 1000}},
+      "expect": {"status": 409, "error_code": "RESERVATION_NOT_ACTIVE", "charge_delta": 0}
+    },
+    {
+      "id": "commit_after_expired",
+      "given": "reservation terminal state EXPIRED (swept or expired in place)",
+      "request": {"method": "POST", "path": "/internal/v1/reservations/{reservation_id}/commit", "body": {"session_token": "oumj1...", "sha256": "aaaa...", "size_bytes": 1000}},
+      "expect": {"status": 410, "error_code": "RESERVATION_EXPIRED", "charge_delta": 0}
+    },
+    {
+      "id": "release_after_committed",
+      "given": "reservation terminal state COMMITTED; owner-approved Option A",
+      "request": {"method": "POST", "path": "/internal/v1/reservations/{reservation_id}/release", "body": {"session_token": "oumj1...", "reason": "cleanup"}},
+      "expect": {"status": 200, "state": "COMMITTED", "charge_delta": 0, "no_refund": true, "no_state_change": true, "same_terminal_dto": true}
+    },
+    {
+      "id": "release_replay",
+      "given": "reservation terminal state RELEASED",
+      "request": {"method": "POST", "path": "/internal/v1/reservations/{reservation_id}/release", "body": {"session_token": "oumj1...", "reason": "cancel"}},
+      "expect": {"status": 200, "state": "RELEASED", "same_terminal_dto": true, "charge_delta": 0}
+    },
+    {
+      "id": "release_after_expired",
+      "given": "reservation terminal state EXPIRED",
+      "request": {"method": "POST", "path": "/internal/v1/reservations/{reservation_id}/release", "body": {"session_token": "oumj1...", "reason": "late_cancel"}},
+      "expect": {"status": 200, "state": "EXPIRED", "same_terminal_dto": true, "charge_delta": 0}
+    },
+    {
+      "id": "race_commit_wins",
+      "given": "concurrent commit and release on the same reservation from different SQLite connections",
+      "expect": {"terminal": "COMMITTED", "terminal_winners": 1, "charges": 1, "release_returns": "COMMITTED"}
+    },
+    {
+      "id": "race_release_wins",
+      "given": "concurrent commit and release on the same reservation from different SQLite connections",
+      "expect": {"terminal": "RELEASED", "terminal_winners": 1, "charges": 0, "commit_error_code": "RESERVATION_NOT_ACTIVE"}
+    },
+    {
+      "id": "url_deferred",
+      "given": "reservation is RESERVED and the Worker has not issued an R2 URL",
+      "request": {"method": "POST", "path": "/internal/v1/reservations", "body": {"session_token": "oumj1...", "version_id": "ver-1", "idempotency_key": "idem-0001", "expected_sha256": "aaaa...", "expected_size_bytes": 1000}},
+      "expect": {"status": 200, "state": "RESERVED", "url": null, "poll": "GET /internal/v1/reservations/{download_id} with the same session token"}
+    }
+  ]
+}

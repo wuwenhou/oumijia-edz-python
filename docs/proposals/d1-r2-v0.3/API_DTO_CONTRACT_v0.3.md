@@ -274,9 +274,12 @@ Expiry and recovery: a cursor is invalid when it is expired, unknown, bound to a
 | NOT_FOUND | 404 | no |
 | NOT_DOWNLOADABLE | 409 | no |
 | IDEMPOTENCY_CONFLICT | 409 | no |
+| COMMIT_CONFLICT | 409 | no (different SHA-256/size after COMMITTED) |
+| RESERVATION_NOT_ACTIVE | 409 | no (commit against RELEASED) |
 | SNAPSHOT_REQUIRED | 410 | no (fetch snapshot) |
 | RESERVATION_EXPIRED | 410 | yes (new download authorization with a new `Idempotency-Key`) |
 | RATE_LIMITED | 429 | yes (after `retry_after`) |
+| LIMIT_REACHED | 429 | yes (after `details.retry_after`, end of the entitlement period) |
 | CACHE_PENDING | 503 | yes |
 | TEMPORARILY_UNAVAILABLE | 503 | yes |
 | INTERNAL | 500 | yes |
@@ -324,3 +327,23 @@ Superseded by §16, the single canonical Lease v2 contract.
 - **Golden vector:** `contracts/offline_lease_v2_golden.json` (schema_version 2; the earlier
   `offline_lease_v2_golden.json` name was a versioning mistake and is renamed). It remains
   **CANDIDATE / NOT FROZEN** until AGENT-01 and AGENT-03 ACK the exact claim bytes and proof rules.
+
+## 17. Reservation lifecycle DTO (Owner-approved, Issue #5 comment 7770508507)
+
+Internal License Server routes (`/internal/v1/reservations...`) and their customer-facing Worker mapping share the following terminal semantics. The single shared fixture is `contracts/m3/reservation_lifecycle_v1.json`.
+
+```json
+{ "reservation_id": "res_<opaque>", "download_id": "res_<opaque>", "state": "RESERVED|COMMITTED|RELEASED|EXPIRED",
+  "url": null, "expires_at": "<UTC>", "expected_sha256": "<64 hex>", "expected_size_bytes": 1234,
+  "created_at": "<UTC>", "committed_at": null, "released_at": null }
+```
+
+- `download_id` = `reservation_id`; the same value is used for the deferred-URL poll `GET /internal/v1/reservations/{download_id}` (session token in `X-OUMIJIA-Session-Token`).
+- `url` is always `null` from the License Server. The Worker issues the R2 URL when ready; Windows polls GET with the same `download_id`. A URL is a bearer secret and is never stored in D1, snapshots or logs.
+- Quota exhaustion: `429` with `error.code = LIMIT_REACHED` and top-level `details = {retry_after, period_end, committed, live, limit}`; `retry_after` counts to the end of the current entitlement period.
+- Exact commit replay returns the persisted `COMMITTED` DTO and never inserts a second `quota_events` row; different SHA/size returns `409 COMMIT_CONFLICT`.
+- Commit after `RELEASED` is `409 RESERVATION_NOT_ACTIVE`; commit after `EXPIRED` is `410 RESERVATION_EXPIRED`.
+- Release after `COMMITTED` is `200` with the unchanged `COMMITTED` DTO (no refund, no quota decrement, no state change). Repeated release after `RELEASED`/`EXPIRED` returns `200` with the same terminal DTO.
+- Commit/release race: exactly one terminal winner; a charge exists iff `COMMITTED` won.
+- Activation/session compatibility: `contracts/m3/activation_session_v1.json`. Signed `oumj1` token with required claims `sub, dev, aud=edz-catalog, iat, exp, jti, plan, kid`. Activation returns only `license_ref`, `session_token`, `expires_at`, `plan` — never internal quota fields, pepper, secrets or private keys.
+- Contract status: **CANDIDATE / NOT FROZEN** until AGENT-01 and AGENT-03 consume these exact fixtures.

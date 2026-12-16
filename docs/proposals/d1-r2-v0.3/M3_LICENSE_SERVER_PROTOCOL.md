@@ -1,6 +1,8 @@
 # M3 — License Server & Telegram Sync Agent Protocol (AGENT-02 proposal)
 
-> **Status (2026-12-15):** §13 supersedes conflicting statements in §11.4 and §12 (period anchor = first successful activation, single `plans` quota source, no `credits_remaining`, expiry never returns credits, dedicated offline header + device proof). Issue #7 is the policy source of truth. D1 semantics remain unverified.
+> **Status (2026-12-16):** §13 supersedes conflicting statements in §11.4 and §12 (period anchor = first successful activation, single `plans` quota source, no `credits_remaining`, expiry never returns credits, dedicated offline header + device proof). Issue #7 is the policy source of truth. D1 semantics remain unverified.
+>
+> **Owner-approved reservation contract (2026-12-16):** §4 and §7 were updated to the eight-row decision in [Issue #5 comment 7770508507](https://github.com/wuwenhou/oumijia-edz-python/issues/5#issuecomment-7770508507): LIMIT_REACHED/429 with `retry_after` to the period end, terminal replay rules, release-after-COMMITTED as a 200 no-op, and RESERVATION_EXPIRED/410 at the internal HTTP boundary. Shared fixtures: `contracts/m3/reservation_lifecycle_v1.json` and `contracts/m3/activation_session_v1.json`. Contract is **DRAFT / CANDIDATE** until AGENT-01 and AGENT-03 consume the same fixtures; it is NOT FROZEN.
 
 
 
@@ -89,9 +91,15 @@ There is no trailing LF. `RAW_PATH_AND_QUERY` is the raw path and query as recei
 Response `200`:
 
 ```json
-{ "reservation_id": "res_<opaque>", "state": "RESERVED", "expires_at": "...",
-  "expected_sha256": "...", "expected_size_bytes": 123456, "created_at": "...", "committed_at": null }
+{ "reservation_id": "res_<opaque>", "download_id": "res_<opaque>", "state": "RESERVED",
+  "url": null, "expires_at": "...", "expected_sha256": "...", "expected_size_bytes": 123456,
+  "created_at": "...", "committed_at": null, "released_at": null }
 ```
+
+`download_id` is the client-facing alias of `reservation_id`. The License Server
+never issues an R2 URL (`url` is always `null` here); the Worker fills it when
+ready and Windows polls `GET /internal/v1/reservations/{download_id}` with the
+same session token sent in `X-OUMIJIA-Session-Token` (never a URL query value).
 
 - `expected_sha256`/`expected_size_bytes` come from the Worker's verified catalogue record. This is what makes a later commit check meaningful; without them the server could not verify the client report. `expected_size_bytes` and the client-reported `size_bytes` must be positive integers within the JavaScript safe-integer range (≤ `9007199254740991`).
 - The Worker must not issue an R2 URL before a successful reserve.
@@ -112,13 +120,14 @@ Response `200`:
 - Replaying the same SHA/size after `COMMITTED` is idempotent; different values after commit → `COMMIT_CONFLICT`.
 - An ambiguous commit must be retried against the **same reservation ID** with the identical SHA/size. Never create a second reservation merely because the commit response was lost.
 - Expired reservation → state `EXPIRED`, `RESERVATION_EXPIRED`, including when an earlier reserve replay or sweeper already marked it expired; an already `EXPIRED` row must not be reported as generic `RESERVATION_NOT_ACTIVE`. A `RELEASED` row remains `RESERVATION_NOT_ACTIVE`. An expired reservation cannot be revived by replaying the old idempotency key.
-- The client SHA/size report is an **assertion**: it does not prove EPLAN import or long-term retention. The License Server's internal HTTP API maps `RESERVATION_EXPIRED` to `409` (state conflict); the customer-facing Worker must translate an expired download reservation to `410 RESERVATION_EXPIRED`. This is an API-boundary translation, not a change to the internal state code. `RESERVATION_NOT_ACTIVE` for a `RELEASED` row remains an internal `409` and must not be relabeled as expiry.
+- The client SHA/size report is an **assertion**: it does not prove EPLAN import or long-term retention. Per the owner decision, `RESERVATION_EXPIRED` is `410` at the internal License Server HTTP boundary as well as at the customer-facing Worker; `RESERVATION_NOT_ACTIVE` for a `RELEASED` row remains `409` and must not be relabeled as expiry.
 
 ### 4.3 Release
 
 `POST /internal/v1/reservations/{reservation_id}/release` `{ "session_token": "oumj1...", "reason": "<1..64 chars>" }`
 
-- A live `RESERVED` row may transition to `RELEASED`; replay returns the same terminal row. If `expires_at <= now`, release records/returns `EXPIRED` instead and does not rewrite it to `RELEASED`. Committed reservations cannot be released (`CANNOT_RELEASE_COMMITTED`).
+- A live `RESERVED` row may transition to `RELEASED`; replay returns the same terminal row. If `expires_at <= now`, release records/returns `EXPIRED` instead and does not rewrite it to `RELEASED`.
+- **Owner-approved row 5:** releasing an already `COMMITTED` reservation returns **HTTP 200** with the persisted `COMMITTED` DTO for the same `download_id`. It is an idempotent no-op: no undo, no refund, no usage decrement, no second quota event and no state change. Repeated calls keep returning the same `COMMITTED` result. `COMMITTED` remains terminal and authoritative even after a commit/release race.
 
 ### 4.4 State machine
 
@@ -183,10 +192,11 @@ The Agent must never receive or persist a raw R2 `object_key`, bucket path, acco
 | `UNKNOWN_RESERVATION` | 404 | not found |
 | `IDEMPOTENCY_CONFLICT` | 409 | same key, different payload |
 | `COMMIT_CONFLICT` | 409 | different values after commit |
-| `RESERVATION_NOT_ACTIVE` / `RESERVATION_EXPIRED` | 409 | internal License Server API: RELEASED / EXPIRED state conflict; customer gateway translates only EXPIRED to 410 |
-| `CANNOT_RELEASE_COMMITTED` | 409 | committed reservation |
+| `RESERVATION_NOT_ACTIVE` | 409 | commit against a RELEASED reservation |
+| `RESERVATION_EXPIRED` | 410 | commit against an EXPIRED reservation (internal HTTP and customer gateway) |
 | `HASH_MISMATCH` | 422 | client SHA/size differs from expected |
-| `QUOTA_EXHAUSTED` | 429 | owner-configured window limit reached |
+| `LIMIT_REACHED` | 429 | quota exhausted; `details.retry_after` = seconds to the end of the current entitlement period, plus `details.period_end`, `committed`, `live`, `limit` |
+| `CANNOT_RELEASE_COMMITTED` | 409 | legacy code only; the current service returns 200 + COMMITTED DTO instead |
 | `SNAPSHOT_BUILD_IN_PROGRESS` | 503 | ingestion is temporarily blocked by an active snapshot build; includes `Retry-After` |
 | `SNAPSHOT_BUILD_LEASE_LOST` | 409 | snapshot builder lost its lease/fence; abort and do not publish READY |
 
@@ -410,3 +420,27 @@ Proposed resolution for owner review: add a required `kid` to the signed revocat
 - `REVOKE` events carry `public_key_hex: null`.
 - Shared HMAC golden vector regenerated over the actual batch body including the trusted `license_id` (`contracts/m3/device_key_outbox_hmac_v1.json`, signature `a0271ddd...`).
 - The separate signed revocation-event v2 is **not dispatched** until the owner, AGENT-01 and AGENT-03 ACK the exact golden bytes.
+
+## 16. Owner-approved reservation lifecycle contract (2026-12-16)
+
+Source: [Issue #5 comment 7770508507](https://github.com/wuwenhou/oumijia-edz-python/issues/5#issuecomment-7770508507). Implemented in `edzbot/license/service.py` and `edzbot/license/http_api.py` on branch `agent/m3-backend-reservation-contract`.
+
+| Case | Public result | Backend behavior |
+|---|---|---|
+| Quota exhausted | **429 `LIMIT_REACHED`** | `details.retry_after` = whole seconds to the end of the current entitlement period; also `period_end`, `committed`, `live`, `limit`. No charge. |
+| Exact commit replay | **200 `COMMITTED`** | Same persisted terminal DTO; one `quota_events` row only. |
+| Different SHA/size after commit | **409 `COMMIT_CONFLICT`** | No second charge. |
+| Commit after `RELEASED` | **409 `RESERVATION_NOT_ACTIVE`** | Terminal RELEASED is authoritative. |
+| Commit after `EXPIRED` | **410 `RESERVATION_EXPIRED`** | HTTP boundary now returns 410 directly. |
+| Release after `COMMITTED` | **200 `COMMITTED`** no-op | No undo, refund, usage decrement or second quota event; state unchanged. Repeated calls return the same DTO. |
+| Repeated release after `RELEASED`/`EXPIRED` | **200** same terminal DTO | Idempotent. |
+| Commit vs release race | Exactly one terminal winner | `BEGIN IMMEDIATE` + conditional updates; charge only if COMMITTED wins. |
+| URL not ready | `RESERVED`, `url: null` | Client polls `GET /internal/v1/reservations/{download_id}`; same session token in `X-OUMIJIA-Session-Token`. |
+
+**Exactly-once:** `quota_events.reservation_id` is UNIQUE and only the live-`RESERVED` -> `COMMITTED` transition inserts a charge. `RELEASED`/`EXPIRED` never insert; release-after-COMMITTED never deletes.
+
+**Shared fixtures:** `contracts/m3/reservation_lifecycle_v1.json` (all 11 cases incl. replay, expiry, race vectors and status/error map) and `contracts/m3/activation_session_v1.json` (public DTO fields, forbidden internal fields, signed `oumj1` claims, negative vectors). Both are PUBLIC TEST VECTORS ONLY and are **CANDIDATE / NOT FROZEN** until AGENT-01 and AGENT-03 consume the identical files.
+
+**No policy change:** FREE = 30 / 30-day period and VIP from server-side `plans` are unchanged. `retry_after` is derived from the existing entitlement-period end; no new quota number, tier, price or window was invented.
+
+**Issue #7 status (Lease v2 / revocation / offline grace):** Lease v2 payload (`contracts/offline_lease_v2_golden.json`), grant state machine, Ed25519 device proof, close-grant Worker HMAC auth, revocation events and 30-day period enforcement are IMPLEMENTED as local SQLite prototypes. Worker/D1 consumption, revocation ACK ingestion and R2 remain MOCK ONLY. Instant revocation during an outage is explicitly NOT claimed (bounded by lease expiry, ≤72 h). **Offline grace is NOT enabled** — Issue #7 leaves any grace/credit grant as an OWNER decision; this branch does not add one. Conflict noted: Issue #7's "offline" means Ubuntu unreachable while Worker/D1/R2 still reachable, and cloud authority must remain atomic; a client-local counter can never authorize a download.

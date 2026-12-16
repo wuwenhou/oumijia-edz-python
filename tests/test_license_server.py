@@ -116,9 +116,15 @@ class Reservations(LicenseBase):
         committed = self.svc.commit(row["reservation_id"], self.claims["dev"], "a" * 64, 1000)
         self.assertEqual(committed["state"], "COMMITTED")
         self.assertEqual(self.svc.quota_usage(self.license_id)["committed"], 1)
-        with self.assertRaises(LicenseError) as ctx:
-            self.svc.release(row["reservation_id"], self.claims["dev"], "user_cancel")
-        self.assertEqual(ctx.exception.code, "CANNOT_RELEASE_COMMITTED")
+        # Owner decision row 5: release after COMMITTED is an idempotent no-op
+        # returning the same terminal COMMITTED DTO; no refund, no second charge.
+        noop = self.svc.release(row["reservation_id"], self.claims["dev"], "user_cancel")
+        self.assertEqual(noop["state"], "COMMITTED")
+        self.assertEqual(noop["reservation_id"], committed["reservation_id"])
+        self.assertIsNone(noop["released_at"])
+        self.assertEqual(self.svc.db.execute(
+            "SELECT count(*) FROM quota_events WHERE reservation_id=?", (row["reservation_id"],)
+        ).fetchone()[0], 1)
 
     def test_idempotent_replay_and_conflict(self):
         first = self.reserve()
@@ -150,7 +156,9 @@ class Reservations(LicenseBase):
             self.reserve(key=f"idem-{i:04d}", version=f"ver-{i}")
         with self.assertRaises(LicenseError) as ctx:
             self.reserve(key="idem-0003", version="ver-3")
-        self.assertEqual(ctx.exception.code, "QUOTA_EXHAUSTED")
+        self.assertEqual(ctx.exception.code, "LIMIT_REACHED")
+        self.assertGreater(ctx.exception.detail["retry_after"], 0)
+        self.assertIn("period_end", ctx.exception.detail)
 
     def test_release_frees_capacity(self):
         row = self.reserve()
@@ -233,7 +241,7 @@ class Reservations(LicenseBase):
         for t in threads: t.join()
         for s in services: s.close()
         self.assertEqual(results.count("ok"), 10)
-        self.assertEqual(results.count("QUOTA_EXHAUSTED"), 8)
+        self.assertEqual(results.count("LIMIT_REACHED"), 8)
 
     def test_audit_trail(self):
         row = self.reserve()
@@ -320,22 +328,20 @@ class ReservationTerminalRace(LicenseBase):
                 service.close()
 
         self.assertEqual(len(results), 2)
-        winners = [result for result in results if result[1] == "WIN"]
-        losers = [result for result in results if result[1] == "LOSE"]
-        self.assertEqual(len(winners), 1)
-        self.assertEqual(len(losers), 1)
-
         final = self.svc.db.execute(
             "SELECT state FROM reservations WHERE reservation_id=?", (row["reservation_id"],)
         ).fetchone()["state"]
-        self.assertEqual(final, winners[0][2])
         charges = self.svc.db.execute(
             "SELECT count(*) FROM quota_events WHERE reservation_id=?", (row["reservation_id"],)
         ).fetchone()[0]
+        # Exactly one terminal winner, observed identically by both callers.
         if final == "COMMITTED":
-            self.assertEqual(losers[0][3], "CANNOT_RELEASE_COMMITTED")
+            # Commit won: release returns the COMMITTED terminal DTO (no-op).
+            self.assertEqual([r[2] for r in results], ["COMMITTED", "COMMITTED"])
             self.assertEqual(charges, 1)
         else:
             self.assertEqual(final, "RELEASED")
-            self.assertEqual(losers[0][3], "RESERVATION_NOT_ACTIVE")
+            # Release won: commit loses with RESERVATION_NOT_ACTIVE.
+            self.assertEqual(len([r for r in results if r[2] == "RELEASED"]), 1)
+            self.assertEqual([r[3] for r in results if r[1] == "LOSE"], ["RESERVATION_NOT_ACTIVE"])
             self.assertEqual(charges, 0)
