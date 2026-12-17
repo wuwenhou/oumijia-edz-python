@@ -2,6 +2,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import worker from "../src/index";
 
 const sha = "a".repeat(64);
@@ -11,6 +13,9 @@ const objectKey = "edz/sha256/aa/" + sha + ".edz";
 const accountId = "0123456789abcdef0123456789abcdef";
 const bucketName = "oumijia-http-test";
 const clientVersion = "1.2.3.4";
+// The default CI pin is the pre-Owner-decision Backend baseline. Turn this on
+// only after the workflow checks out the Backend commit that implements row 5.
+const committedReleaseContractEnabled = process.env.OUMIJIA_BACKEND_COMMITTED_RELEASE_V1 === "true";
 
 type BackendBootstrap = { port: number; license_ref: string; license_key: string; device_id: string };
 type BackendProcess = {
@@ -169,6 +174,56 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
       "X-OUMIJIA-Catalog-Client-Version": clientVersion,
     };
   }
+
+  it("consumes the exact Backend-owned activation and reservation fixtures", () => {
+    expect(process.env.OUMIJIA_BACKEND_REF_SHA).toBe("08002f01cfdfb793df394dfc8f1dccfeecdf2692");
+    expect(committedReleaseContractEnabled).toBe(true);
+
+    const backendRoot = process.env.OUMIJIA_BACKEND_REF_ROOT!;
+    const lifecycle = JSON.parse(readFileSync(
+      resolve(backendRoot, "contracts/m3/reservation_lifecycle_v1.json"), "utf8",
+    ));
+    const activation = JSON.parse(readFileSync(
+      resolve(backendRoot, "contracts/m3/activation_session_v1.json"), "utf8",
+    ));
+
+    expect(lifecycle.fixture_version).toBe(1);
+    expect(lifecycle.public_test_vectors_only).toBe(true);
+    expect(lifecycle.status).toContain("CANDIDATE");
+    expect(lifecycle.error_code_status).toMatchObject({
+      LIMIT_REACHED: 429,
+      COMMIT_CONFLICT: 409,
+      RESERVATION_NOT_ACTIVE: 409,
+      RESERVATION_EXPIRED: 410,
+    });
+    expect(lifecycle.vectors.map((vector: { id: string }) => vector.id)).toEqual(
+      expect.arrayContaining([
+        "quota_exhausted",
+        "commit_replay_exact",
+        "commit_conflict",
+        "commit_after_released",
+        "commit_after_expired",
+        "release_after_committed",
+        "release_replay",
+        "release_after_expired",
+        "race_commit_wins",
+        "race_release_wins",
+        "url_deferred",
+      ]),
+    );
+
+    expect(activation.fixture_version).toBe(1);
+    expect(activation.public_test_vectors_only).toBe(true);
+    expect(activation.status).toContain("CANDIDATE");
+    expect(activation.token.audience).toBe("edz-catalog");
+    expect(activation.token.max_ttl_seconds).toBe(3600);
+    expect(activation.token.required_claims).toEqual([
+      "sub", "dev", "aud", "iat", "exp", "jti", "plan", "kid",
+    ]);
+    expect(activation.success_response.fields).toEqual([
+      "license_ref", "session_token", "expires_at", "plan",
+    ]);
+  });
 
   it("runs License Key activation → reserve → commit/release over real HTTP", async () => {
     const productionActivationDenied = await worker.fetch(new Request("https://edge.test/api/v1/session/activate", {
@@ -355,8 +410,30 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
     const releaseCommitted = await worker.fetch(new Request("https://edge.test/api/v1/downloads/" + firstId, {
       method: "DELETE", headers: getHeaders(),
     }), workerEnv as never);
-    expect(releaseCommitted.status).toBe(409);
-    expect((await releaseCommitted.json() as { error: { code: string } }).error.code).toBe("CANNOT_RELEASE_COMMITTED");
+    if (committedReleaseContractEnabled) {
+      expect(releaseCommitted.status).toBe(200);
+      expect((await releaseCommitted.json() as { data: { download_id: string; state: string } }).data)
+        .toMatchObject({ download_id: firstId, state: "COMMITTED" });
+
+      const releaseCommittedReplay = await worker.fetch(new Request("https://edge.test/api/v1/downloads/" + firstId, {
+        method: "DELETE", headers: getHeaders(),
+      }), workerEnv as never);
+      expect(releaseCommittedReplay.status).toBe(200);
+      expect((await releaseCommittedReplay.json() as { data: { download_id: string; state: string } }).data)
+        .toMatchObject({ download_id: firstId, state: "COMMITTED" });
+    } else {
+      // e40f80d is intentionally pinned until AGENT-02 publishes its contract
+      // commit. The Worker must reject this legacy response rather than invent
+      // a success DTO or misreport the reservation as RELEASED.
+      expect(releaseCommitted.status).toBe(502);
+      expect((await releaseCommitted.json() as { error: { code: string } }).error.code)
+        .toBe("LICENSE_SERVER_CONTRACT_MISMATCH");
+    }
+
+    const committedMirrorAfterRelease = await db.prepare(
+      "SELECT state,committed_sha256,committed_size_bytes FROM customer_download_reservations WHERE download_id=?",
+    ).bind(firstId).first<{ state: string; committed_sha256: string | null; committed_size_bytes: number | null }>();
+    expect(committedMirrorAfterRelease).toEqual({ state: "COMMITTED", committed_sha256: sha, committed_size_bytes: sizeBytes });
 
     const second = await worker.fetch(new Request("https://edge.test/api/v1/downloads", {
       method: "POST",
@@ -402,11 +479,27 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
         method: "DELETE", headers: getHeaders(),
       }), workerEnv as never),
     ]);
-    const commitWon = raceCommit.status === 200;
-    const releaseWon = raceRelease.status === 200;
+    const raceCommitPayload = await raceCommit.json() as { data?: { state: string }; error?: { code: string } };
+    const raceReleasePayload = await raceRelease.json() as { data?: { state: string }; error?: { code: string } };
+    const commitWon = raceCommit.status === 200 && raceCommitPayload.data?.state === "COMMITTED";
+    const releaseWon = raceRelease.status === 200 && raceReleasePayload.data?.state === "RELEASED";
+    // If commit wins, a concurrent/subsequent release is a successful COMMITTED
+    // no-op too. If release wins, commit is rejected and release remains RELEASED.
     expect(Number(commitWon) + Number(releaseWon)).toBe(1);
-    expect(raceCommit.status).toBe(commitWon ? 200 : 409);
-    expect(raceRelease.status).toBe(releaseWon ? 200 : 409);
+    if (commitWon) {
+      if (committedReleaseContractEnabled) {
+        expect(raceRelease.status).toBe(200);
+        expect(raceReleasePayload.data?.state).toBe("COMMITTED");
+      } else {
+        expect(raceRelease.status).toBe(502);
+        expect(raceReleasePayload.error?.code).toBe("LICENSE_SERVER_CONTRACT_MISMATCH");
+      }
+    } else {
+      expect(raceCommit.status).toBe(409);
+      expect(raceCommitPayload.error?.code).toBe("RESERVATION_NOT_ACTIVE");
+      expect(raceRelease.status).toBe(200);
+      expect(raceReleasePayload.data?.state).toBe("RELEASED");
+    }
 
     const terminal = await worker.fetch(new Request("https://edge.test/api/v1/downloads/" + thirdId, {
       method: "GET", headers: getHeaders(),
@@ -450,7 +543,19 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
       body: JSON.stringify({ version_id: versionId }),
     }), workerEnv as never);
     expect(overQuota.status).toBe(429);
-    expect((await overQuota.json() as { error: { code: string } }).error.code).toBe("LIMIT_REACHED");
+    const overQuotaPayload = await overQuota.json() as {
+      error: { code: string; retryable: boolean; details: Record<string, unknown> | null };
+    };
+    expect(overQuotaPayload.error.code).toBe("LIMIT_REACHED");
+    expect(overQuotaPayload.error.retryable).toBe(true);
+    expect(overQuotaPayload.error.details).not.toBeNull();
+    expect(Object.keys(overQuotaPayload.error.details!).sort()).toEqual([
+      "committed", "limit", "live", "period_end", "retry_after",
+    ]);
+    expect(overQuotaPayload.error.details).toMatchObject({ committed: 2, live: 0, limit: 2 });
+    expect(overQuotaPayload.error.details!.retry_after).toEqual(expect.any(Number));
+    expect((overQuotaPayload.error.details!.retry_after as number)).toBeGreaterThan(0);
+    expect(Date.parse(String(overQuotaPayload.error.details!.period_end))).toBeGreaterThan(Date.now());
 
     const mirror = await db.prepare(
       "SELECT state,committed_sha256,committed_size_bytes FROM customer_download_reservations WHERE download_id=?",

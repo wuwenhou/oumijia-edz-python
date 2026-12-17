@@ -23,14 +23,17 @@ export type ReservationRequest = {
 };
 export interface LicenseReservationGateway {
   reserve(input: ReservationRequest): Promise<ReservationDto>;
+  get(reservationId: string, sessionToken: string): Promise<ReservationDto>;
   commit(reservationId: string, input: { session_token: string; sha256: string; size_bytes: number }): Promise<ReservationDto>;
   release(reservationId: string, input: { session_token: string; reason: string }): Promise<ReservationDto>;
 }
 export class LicenseServerError extends Error {
   readonly code: string;
   readonly status: number;
-  constructor(code: string, status: number) {
+  readonly details: Record<string, unknown> | null;
+  constructor(code: string, status: number, details: Record<string, unknown> | null = null) {
     super(code); this.name = "LicenseServerError"; this.code = code; this.status = status;
+    this.details = details;
   }
 }
 export type DownloadLifecycleRow = {
@@ -76,12 +79,15 @@ export type DownloadLifecycleEnv = {
   SUPPORTED_CATALOG_CLIENT_VERSIONS_JSON?: string;
 };
 const encoder = new TextEncoder();
-function json(status: number, data: unknown, code: string | null = null, retryable = false): Response {
+function json(
+  status: number, data: unknown, code: string | null = null, retryable = false,
+  details: Record<string, unknown> | null = null,
+): Response {
   const requestId = crypto.randomUUID();
   const ok = status >= 200 && status < 300;
   return new Response(JSON.stringify({
     api_version: 1, request_id: requestId, data: ok ? data : null,
-    error: ok ? null : { code: code ?? "INTERNAL", message: code ?? "INTERNAL", retryable, details: null },
+    error: ok ? null : { code: code ?? "INTERNAL", message: code ?? "INTERNAL", retryable, details },
   }), { status, headers: { "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store", "x-content-type-options": "nosniff",
     "referrer-policy": "no-referrer", "x-request-id": requestId } });
@@ -109,26 +115,54 @@ export function createHttpLicenseReservationGateway(input: {
   if (encoder.encode(input.hmacSecret).length < 32) throw new Error("LICENSE_SERVER_HMAC_NOT_CONFIGURED");
   const fetcher = input.fetcher ?? fetch;
   const nowSeconds = input.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
-  async function post(path: string, body: Record<string, unknown>): Promise<ReservationDto> {
-    const raw = JSON.stringify(body);
+  async function request(
+    method: "GET" | "POST",
+    path: string,
+    body?: Record<string, unknown>,
+    sessionToken?: string,
+  ): Promise<ReservationDto> {
+    const raw = body === undefined ? "" : JSON.stringify(body);
     const headers = await signInternalRequest({
-      method: "POST", pathAndQuery: path, body: raw, secret: input.hmacSecret,
+      method, pathAndQuery: path, body: raw, secret: input.hmacSecret,
       nowSeconds: nowSeconds(),
     });
+    // The Backend GET poll route requires the customer session in a dedicated
+    // header. It must never be embedded in the URL or query string.
+    if (sessionToken !== undefined) headers.set("X-OUMIJIA-Session-Token", sessionToken);
+    const init: RequestInit = {
+      method, headers, redirect: "error", signal: AbortSignal.timeout(5000),
+    };
+    if (body !== undefined) init.body = raw;
     let response: Response;
     try {
-      response = await fetcher(new URL(path, base), {
-        method: "POST", headers, body: raw, redirect: "error",
-        signal: AbortSignal.timeout(5000),
-      });
+      response = await fetcher(new URL(path, base), init);
     } catch {
       throw new LicenseServerError("LICENSE_SERVER_UNAVAILABLE", 503);
     }
     let payload: unknown;
     try { payload = await response.json(); } catch { throw new LicenseServerError("LICENSE_SERVER_BAD_RESPONSE", 502); }
     if (!response.ok) {
-      const error = (payload as { error?: { code?: string } })?.error;
-      throw new LicenseServerError(error?.code ?? "LICENSE_SERVER_ERROR", response.status);
+      const body = payload as { error?: { code?: string }; details?: unknown };
+      const code = body?.error?.code ?? "LICENSE_SERVER_ERROR";
+      const details = body?.details && typeof body.details === "object" && !Array.isArray(body.details)
+        ? body.details as Record<string, unknown> : null;
+      if (code === "LIMIT_REACHED") {
+        const required = ["committed", "limit", "live", "period_end", "retry_after"];
+        const keys = details ? Object.keys(details).sort() : [];
+        const retryAfter = details?.retry_after;
+        const committed = details?.committed;
+        const live = details?.live;
+        const limit = details?.limit;
+        if (keys.join(",") !== required.join(",") ||
+            typeof retryAfter !== "number" || !Number.isSafeInteger(retryAfter) || retryAfter < 0 ||
+            typeof details?.period_end !== "string" || !Number.isFinite(Date.parse(details.period_end)) ||
+            typeof committed !== "number" || !Number.isSafeInteger(committed) || committed < 0 ||
+            typeof live !== "number" || !Number.isSafeInteger(live) || live < 0 ||
+            typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 0) {
+          throw new LicenseServerError("LICENSE_SERVER_BAD_RESPONSE", 502);
+        }
+      }
+      throw new LicenseServerError(code, response.status, details);
     }
     const dto = payload as Partial<ReservationDto>;
     const validStates: ReservationDto["state"][] = ["RESERVED", "COMMITTED", "RELEASED", "EXPIRED"];
@@ -141,9 +175,12 @@ export function createHttpLicenseReservationGateway(input: {
     return dto as ReservationDto;
   }
   return {
-    reserve: (v) => post("/internal/v1/reservations", v),
-    commit: (id, v) => post("/internal/v1/reservations/" + encodeURIComponent(id) + "/commit", v),
-    release: (id, v) => post("/internal/v1/reservations/" + encodeURIComponent(id) + "/release", v),
+    reserve: (v) => request("POST", "/internal/v1/reservations", v),
+    get: (id, sessionToken) => request(
+      "GET", "/internal/v1/reservations/" + encodeURIComponent(id), undefined, sessionToken,
+    ),
+    commit: (id, v) => request("POST", "/internal/v1/reservations/" + encodeURIComponent(id) + "/commit", v),
+    release: (id, v) => request("POST", "/internal/v1/reservations/" + encodeURIComponent(id) + "/release", v),
   };
 }
 function parseSupportedClientVersions(raw: string | undefined): Set<string> | null {
@@ -317,11 +354,15 @@ function mapLicenseError(error: LicenseServerError): { status: number; code: str
     UNAUTHORIZED: { status: 401, code: "UNAUTHORIZED", retryable: false },
     UNAUTHORIZED_REVOKED: { status: 401, code: "UNAUTHORIZED", retryable: false },
     UNAUTHORIZED_EXPIRED: { status: 401, code: "SESSION_EXPIRED", retryable: false },
+    LIMIT_REACHED: { status: 429, code: "LIMIT_REACHED", retryable: true },
     QUOTA_EXHAUSTED: { status: 429, code: "LIMIT_REACHED", retryable: false },
     IDEMPOTENCY_CONFLICT: { status: 409, code: "IDEMPOTENCY_CONFLICT", retryable: false },
     HASH_MISMATCH: { status: 422, code: "HASH_MISMATCH", retryable: false },
     COMMIT_CONFLICT: { status: 409, code: "COMMIT_CONFLICT", retryable: false },
-    CANNOT_RELEASE_COMMITTED: { status: 409, code: "CANNOT_RELEASE_COMMITTED", retryable: false },
+    // The Owner-approved contract requires a COMMITTED DTO/200 no-op.
+    // Treat a legacy Backend rejection as an upstream contract mismatch, not as
+    // a public release outcome and never synthesize success without its DTO.
+    CANNOT_RELEASE_COMMITTED: { status: 502, code: "LICENSE_SERVER_CONTRACT_MISMATCH", retryable: false },
     RESERVATION_NOT_ACTIVE: { status: 409, code: "RESERVATION_NOT_ACTIVE", retryable: false },
     RESERVATION_EXPIRED: { status: 410, code: "RESERVATION_EXPIRED", retryable: false },
     RESERVATION_EXPIRING: { status: 409, code: "RESERVATION_EXPIRING", retryable: false },
@@ -504,41 +545,45 @@ export async function handleDownloadLifecycleCandidate(
         session_token: request.headers.get("authorization")!.slice(7),
         sha256: body.sha256, size_bytes: body.size_bytes,
       });
-      await all(deps.db,
-        "UPDATE customer_download_reservations SET state=?,committed_sha256=?,committed_size_bytes=?,updated_at=? WHERE download_id=?",
-        dto.state, body.sha256, body.size_bytes, nowIso(deps), downloadId);
+      // The License Server owns reservation terminal state. Reconcile monotonically so
+      // a stale/late response cannot downgrade RELEASED/EXPIRED/COMMITTED in the D1 mirror.
+      await reconcileTerminalReservation(deps.db, row, dto, nowIso(deps));
       return json(200, { download_id: downloadId, state: dto.state });
     }
     if (request.method === "DELETE") {
       const dto = await deps.licenseServer.release(downloadId, {
         session_token: request.headers.get("authorization")!.slice(7), reason: "CLIENT_CANCELLED",
       });
-      await all(deps.db,
-        "UPDATE customer_download_reservations SET state=?,updated_at=? WHERE download_id=?",
-        dto.state, nowIso(deps), downloadId);
+      // COMMITTED release is an Owner-approved no-op. Reconcile using the same
+      // guarded transition as GET so COMMITTED remains terminal and its verified
+      // SHA/size evidence is retained even when the D1 mirror was stale.
+      await reconcileTerminalReservation(deps.db, row, dto, nowIso(deps));
       return json(200, { download_id: downloadId, state: dto.state });
     }
     if (row.state === "COMMITTED") return json(200, { download_id: downloadId, state: "COMMITTED", expires_at: row.expires_at });
     if (row.state === "RELEASED") return json(409, null, "RESERVATION_NOT_ACTIVE");
-    if (row.state === "EXPIRED" || Date.parse(row.expires_at) <= Date.parse(nowIso(deps))) {
-      return json(410, null, "RESERVATION_EXPIRED");
-    }
-    const version = await resolveVersion(deps.db, row.version_id);
-    const dto = await deps.licenseServer.reserve({
-      session_token: request.headers.get("authorization")!.slice(7),
-      version_id: row.version_id, idempotency_key: row.idempotency_key,
-      expected_sha256: row.expected_sha256, expected_size_bytes: row.expected_size_bytes,
-    });
+    if (row.state === "EXPIRED") return json(410, null, "RESERVATION_EXPIRED");
+
+    // The Backend is authoritative for the terminal state. Poll it before using
+    // the D1 expiry mirror or resolving current catalogue visibility: a commit
+    // may have succeeded just before expiry while the Worker response was lost.
+    const dto = await deps.licenseServer.get(
+      downloadId, request.headers.get("authorization")!.slice(7),
+    );
     if (dto.reservation_id !== row.reservation_id || dto.expected_sha256 !== row.expected_sha256 ||
         dto.expected_size_bytes !== row.expected_size_bytes) throw new LicenseServerError("LICENSE_SERVER_RESERVATION_MISMATCH", 502);
     await reconcileTerminalReservation(deps.db, row, dto, nowIso(deps));
     if (dto.state === "EXPIRED") return json(410, null, "RESERVATION_EXPIRED");
     if (dto.state === "RELEASED") return json(409, null, "RESERVATION_NOT_ACTIVE");
-    if (dto.state === "COMMITTED") return json(200, { download_id: downloadId, state: "COMMITTED", expires_at: row.expires_at });
-    return await issueUrl({ ...row, filename: version.filename }, deps);
+    if (dto.state === "COMMITTED") return json(200, { download_id: downloadId, state: "COMMITTED", expires_at: dto.expires_at });
+    if (Date.parse(dto.expires_at) <= Date.parse(nowIso(deps))) return json(410, null, "RESERVATION_EXPIRED");
+
+    const version = await resolveVersion(deps.db, row.version_id);
+    return await issueUrl({ ...row, filename: version.filename, expires_at: dto.expires_at }, deps);
   } catch (error) {
     if (error instanceof LicenseServerError) {
-      const mapped = mapLicenseError(error); return json(mapped.status, null, mapped.code, mapped.retryable);
+      const mapped = mapLicenseError(error);
+      return json(mapped.status, null, mapped.code, mapped.retryable, error.details);
     }
     const e = error as { code?: string };
     if (e?.code === "SESSION_EXPIRED" || e?.code === "INVALID_SESSION" ||
