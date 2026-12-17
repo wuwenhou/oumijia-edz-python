@@ -33,15 +33,18 @@ jobs:
       - name: Checkout pinned Backend License Server source for real HTTP integration
         uses: actions/checkout@v4
         with:
-          ref: e40f80dbac484553abf7dc6265176df1c50998b2
+          ref: 08002f01cfdfb793df394dfc8f1dccfeecdf2692
           path: backend-reference
       - name: Verify Backend reference package and export path
         run: |
           test -f "$GITHUB_WORKSPACE/backend-reference/edzbot/__init__.py"
           test -f "$GITHUB_WORKSPACE/backend-reference/edzbot/license/http_api.py"
+          test -f "$GITHUB_WORKSPACE/backend-reference/contracts/m3/reservation_lifecycle_v1.json"
+          test -f "$GITHUB_WORKSPACE/backend-reference/contracts/m3/activation_session_v1.json"
           echo "OUMIJIA_BACKEND_REF_ROOT=$GITHUB_WORKSPACE/backend-reference" >> "$GITHUB_ENV"
-          echo "OUMIJIA_BACKEND_REF_SHA=e40f80dbac484553abf7dc6265176df1c50998b2" >> "$GITHUB_ENV"
-          echo "Pinned Backend reference: e40f80dbac484553abf7dc6265176df1c50998b2"
+          echo "OUMIJIA_BACKEND_REF_SHA=08002f01cfdfb793df394dfc8f1dccfeecdf2692" >> "$GITHUB_ENV"
+          echo "OUMIJIA_BACKEND_COMMITTED_RELEASE_V1=true" >> "$GITHUB_ENV"
+          echo "Pinned Backend reference: 08002f01cfdfb793df394dfc8f1dccfeecdf2692 (Owner-approved reservation lifecycle v1)"
       - uses: actions/setup-node@v4
         with:
           node-version: 22
