@@ -82,6 +82,8 @@ Response fields (draft):
 
 Worker MUST NOT issue a signed R2 URL before a successful reservation. Same `(license_ref, idempotency_key)` + same payload returns the original reservation; same key + different payload returns `IDEMPOTENCY_CONFLICT`. Quota admission counts committed charges in the configured plan window plus live RESERVED rows; this must be concurrency-safe. The exact plan limits and rolling window remain an owner decision.
 
+For deferred authorization polling and reconciliation, Worker uses the Backend's read-only `GET /internal/v1/reservations/{download_id}` endpoint. It signs the exact GET path with an empty request body using the internal HMAC headers and sends the customer session token only in `X-OUMIJIA-Session-Token`; the session token MUST NOT appear in the URL or query string. The `download_id` is the Backend's `reservation_id` alias. Worker must reconcile the Backend terminal DTO before relying on a possibly stale D1 state/expiry mirror; an authoritative COMMITTED state remains COMMITTED even if the Worker lost the original commit response.
+
 ### Commit and release
 
 - `POST /internal/v1/reservations/{reservation_id}/commit` with client-reported `sha256` and `size_bytes`.
