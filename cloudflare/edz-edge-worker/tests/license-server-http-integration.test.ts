@@ -543,7 +543,19 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
       body: JSON.stringify({ version_id: versionId }),
     }), workerEnv as never);
     expect(overQuota.status).toBe(429);
-    expect((await overQuota.json() as { error: { code: string } }).error.code).toBe("LIMIT_REACHED");
+    const overQuotaPayload = await overQuota.json() as {
+      error: { code: string; retryable: boolean; details: Record<string, unknown> | null };
+    };
+    expect(overQuotaPayload.error.code).toBe("LIMIT_REACHED");
+    expect(overQuotaPayload.error.retryable).toBe(true);
+    expect(overQuotaPayload.error.details).not.toBeNull();
+    expect(Object.keys(overQuotaPayload.error.details!).sort()).toEqual([
+      "committed", "limit", "live", "period_end", "retry_after",
+    ]);
+    expect(overQuotaPayload.error.details).toMatchObject({ committed: 2, live: 0, limit: 2 });
+    expect(overQuotaPayload.error.details!.retry_after).toEqual(expect.any(Number));
+    expect((overQuotaPayload.error.details!.retry_after as number)).toBeGreaterThan(0);
+    expect(Date.parse(String(overQuotaPayload.error.details!.period_end))).toBeGreaterThan(Date.now());
 
     const mirror = await db.prepare(
       "SELECT state,committed_sha256,committed_size_bytes FROM customer_download_reservations WHERE download_id=?",
