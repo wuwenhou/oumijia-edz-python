@@ -464,6 +464,11 @@ describe("Direct R2 customer download lifecycle candidate — Miniflare D1 + moc
     const id = "res_" + idem;
     const reservation = [...ls.rows.values()].find(value => value.reservation_id === id)!;
     reservation.state = "COMMITTED";
+    // Simulate a stale Worker mirror whose local expiry elapsed after the
+    // Backend had already committed successfully.
+    await db.prepare(
+      "UPDATE customer_download_reservations SET expires_at=? WHERE download_id=?",
+    ).bind("2000-01-01T00:00:00.000Z", id).run();
 
     const refresh = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/" + id, {
       method:"GET",headers:{Authorization:"Bearer "+token,"X-OUMIJIA-Catalog-Client-Version":"1.2.3.4"},
