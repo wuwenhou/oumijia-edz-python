@@ -27,7 +27,8 @@ async function sessionToken(now: number): Promise<string> {
 }
 class FakeLicenseServer {
   rows = new Map<string, ReservationDto>();
-  reserveCalls = 0; commitCalls = 0; releaseCalls = 0;
+  reserveCalls = 0; getCalls = 0; commitCalls = 0; releaseCalls = 0;
+  lastGetSessionToken: string | null = null;
   reservationLifetimeSeconds = 900;
   constructor(private readonly nowSeconds: () => number) {}
   async reserve(input: ReservationRequest): Promise<ReservationDto> {
@@ -42,6 +43,13 @@ class FakeLicenseServer {
         expected_sha256: input.expected_sha256, expected_size_bytes: input.expected_size_bytes };
       this.rows.set(key, row);
     }
+    return { ...row };
+  }
+  async get(id: string, sessionToken: string): Promise<ReservationDto> {
+    this.getCalls++;
+    this.lastGetSessionToken = sessionToken;
+    const row = [...this.rows.values()].find(value => value.reservation_id === id);
+    if (!row) throw new Error("UNKNOWN_RESERVATION");
     return { ...row };
   }
   async commit(id: string, input: { session_token:string;sha256:string;size_bytes:number }): Promise<ReservationDto> {
@@ -217,7 +225,9 @@ describe("Direct R2 customer download lifecycle candidate — Miniflare D1 + moc
     const payload = await response.json() as {data:Record<string,unknown>};
     expect(response.status).toBe(200);
     expect(payload.data.download_id).toBe("res_download_e2e_0001");
-    expect(ls.reserveCalls).toBe(3);
+    expect(ls.reserveCalls).toBe(2); // GET polling must not replay POST reserve.
+    expect(ls.getCalls).toBe(1);
+    expect(ls.lastGetSessionToken).toBe(token);
   });
   it("commits only after the exact expected SHA and byte size are reported", async () => {
     const response = await handleDownloadLifecycleCandidate(new Request("https://edge.test/api/v1/downloads/res_download_e2e_0001/commit", {
