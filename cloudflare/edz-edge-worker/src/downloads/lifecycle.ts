@@ -562,10 +562,11 @@ export async function handleDownloadLifecycleCandidate(
     }
     if (row.state === "COMMITTED") return json(200, { download_id: downloadId, state: "COMMITTED", expires_at: row.expires_at });
     if (row.state === "RELEASED") return json(409, null, "RESERVATION_NOT_ACTIVE");
-    if (row.state === "EXPIRED" || Date.parse(row.expires_at) <= Date.parse(nowIso(deps))) {
-      return json(410, null, "RESERVATION_EXPIRED");
-    }
-    const version = await resolveVersion(deps.db, row.version_id);
+    if (row.state === "EXPIRED") return json(410, null, "RESERVATION_EXPIRED");
+
+    // The Backend is authoritative for the terminal state. Poll it before using
+    // the D1 expiry mirror or resolving current catalogue visibility: a commit
+    // may have succeeded just before expiry while the Worker response was lost.
     const dto = await deps.licenseServer.get(
       downloadId, request.headers.get("authorization")!.slice(7),
     );
@@ -574,8 +575,11 @@ export async function handleDownloadLifecycleCandidate(
     await reconcileTerminalReservation(deps.db, row, dto, nowIso(deps));
     if (dto.state === "EXPIRED") return json(410, null, "RESERVATION_EXPIRED");
     if (dto.state === "RELEASED") return json(409, null, "RESERVATION_NOT_ACTIVE");
-    if (dto.state === "COMMITTED") return json(200, { download_id: downloadId, state: "COMMITTED", expires_at: row.expires_at });
-    return await issueUrl({ ...row, filename: version.filename }, deps);
+    if (dto.state === "COMMITTED") return json(200, { download_id: downloadId, state: "COMMITTED", expires_at: dto.expires_at });
+    if (Date.parse(dto.expires_at) <= Date.parse(nowIso(deps))) return json(410, null, "RESERVATION_EXPIRED");
+
+    const version = await resolveVersion(deps.db, row.version_id);
+    return await issueUrl({ ...row, filename: version.filename, expires_at: dto.expires_at }, deps);
   } catch (error) {
     if (error instanceof LicenseServerError) {
       const mapped = mapLicenseError(error);
