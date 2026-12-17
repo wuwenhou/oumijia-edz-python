@@ -29,8 +29,10 @@ export interface LicenseReservationGateway {
 export class LicenseServerError extends Error {
   readonly code: string;
   readonly status: number;
-  constructor(code: string, status: number) {
+  readonly details: Record<string, unknown> | null;
+  constructor(code: string, status: number, details: Record<string, unknown> | null = null) {
     super(code); this.name = "LicenseServerError"; this.code = code; this.status = status;
+    this.details = details;
   }
 }
 export type DownloadLifecycleRow = {
@@ -76,12 +78,15 @@ export type DownloadLifecycleEnv = {
   SUPPORTED_CATALOG_CLIENT_VERSIONS_JSON?: string;
 };
 const encoder = new TextEncoder();
-function json(status: number, data: unknown, code: string | null = null, retryable = false): Response {
+function json(
+  status: number, data: unknown, code: string | null = null, retryable = false,
+  details: Record<string, unknown> | null = null,
+): Response {
   const requestId = crypto.randomUUID();
   const ok = status >= 200 && status < 300;
   return new Response(JSON.stringify({
     api_version: 1, request_id: requestId, data: ok ? data : null,
-    error: ok ? null : { code: code ?? "INTERNAL", message: code ?? "INTERNAL", retryable, details: null },
+    error: ok ? null : { code: code ?? "INTERNAL", message: code ?? "INTERNAL", retryable, details },
   }), { status, headers: { "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store", "x-content-type-options": "nosniff",
     "referrer-policy": "no-referrer", "x-request-id": requestId } });
@@ -127,8 +132,27 @@ export function createHttpLicenseReservationGateway(input: {
     let payload: unknown;
     try { payload = await response.json(); } catch { throw new LicenseServerError("LICENSE_SERVER_BAD_RESPONSE", 502); }
     if (!response.ok) {
-      const error = (payload as { error?: { code?: string } })?.error;
-      throw new LicenseServerError(error?.code ?? "LICENSE_SERVER_ERROR", response.status);
+      const body = payload as { error?: { code?: string }; details?: unknown };
+      const code = body?.error?.code ?? "LICENSE_SERVER_ERROR";
+      const details = body?.details && typeof body.details === "object" && !Array.isArray(body.details)
+        ? body.details as Record<string, unknown> : null;
+      if (code === "LIMIT_REACHED") {
+        const required = ["committed", "limit", "live", "period_end", "retry_after"];
+        const keys = details ? Object.keys(details).sort() : [];
+        const retryAfter = details?.retry_after;
+        const committed = details?.committed;
+        const live = details?.live;
+        const limit = details?.limit;
+        if (keys.join(",") !== required.join(",") ||
+            typeof retryAfter !== "number" || !Number.isSafeInteger(retryAfter) || retryAfter < 0 ||
+            typeof details?.period_end !== "string" || !Number.isFinite(Date.parse(details.period_end)) ||
+            typeof committed !== "number" || !Number.isSafeInteger(committed) || committed < 0 ||
+            typeof live !== "number" || !Number.isSafeInteger(live) || live < 0 ||
+            typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 0) {
+          throw new LicenseServerError("LICENSE_SERVER_BAD_RESPONSE", 502);
+        }
+      }
+      throw new LicenseServerError(code, response.status, details);
     }
     const dto = payload as Partial<ReservationDto>;
     const validStates: ReservationDto["state"][] = ["RESERVED", "COMMITTED", "RELEASED", "EXPIRED"];
@@ -317,6 +341,7 @@ function mapLicenseError(error: LicenseServerError): { status: number; code: str
     UNAUTHORIZED: { status: 401, code: "UNAUTHORIZED", retryable: false },
     UNAUTHORIZED_REVOKED: { status: 401, code: "UNAUTHORIZED", retryable: false },
     UNAUTHORIZED_EXPIRED: { status: 401, code: "SESSION_EXPIRED", retryable: false },
+    LIMIT_REACHED: { status: 429, code: "LIMIT_REACHED", retryable: true },
     QUOTA_EXHAUSTED: { status: 429, code: "LIMIT_REACHED", retryable: false },
     IDEMPOTENCY_CONFLICT: { status: 409, code: "IDEMPOTENCY_CONFLICT", retryable: false },
     HASH_MISMATCH: { status: 422, code: "HASH_MISMATCH", retryable: false },
@@ -542,7 +567,8 @@ export async function handleDownloadLifecycleCandidate(
     return await issueUrl({ ...row, filename: version.filename }, deps);
   } catch (error) {
     if (error instanceof LicenseServerError) {
-      const mapped = mapLicenseError(error); return json(mapped.status, null, mapped.code, mapped.retryable);
+      const mapped = mapLicenseError(error);
+      return json(mapped.status, null, mapped.code, mapped.retryable, error.details);
     }
     const e = error as { code?: string };
     if (e?.code === "SESSION_EXPIRED" || e?.code === "INVALID_SESSION" ||
