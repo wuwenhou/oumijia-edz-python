@@ -23,6 +23,7 @@ export type ReservationRequest = {
 };
 export interface LicenseReservationGateway {
   reserve(input: ReservationRequest): Promise<ReservationDto>;
+  get(reservationId: string, sessionToken: string): Promise<ReservationDto>;
   commit(reservationId: string, input: { session_token: string; sha256: string; size_bytes: number }): Promise<ReservationDto>;
   release(reservationId: string, input: { session_token: string; reason: string }): Promise<ReservationDto>;
 }
@@ -114,18 +115,27 @@ export function createHttpLicenseReservationGateway(input: {
   if (encoder.encode(input.hmacSecret).length < 32) throw new Error("LICENSE_SERVER_HMAC_NOT_CONFIGURED");
   const fetcher = input.fetcher ?? fetch;
   const nowSeconds = input.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
-  async function post(path: string, body: Record<string, unknown>): Promise<ReservationDto> {
-    const raw = JSON.stringify(body);
+  async function request(
+    method: "GET" | "POST",
+    path: string,
+    body?: Record<string, unknown>,
+    sessionToken?: string,
+  ): Promise<ReservationDto> {
+    const raw = body === undefined ? "" : JSON.stringify(body);
     const headers = await signInternalRequest({
-      method: "POST", pathAndQuery: path, body: raw, secret: input.hmacSecret,
+      method, pathAndQuery: path, body: raw, secret: input.hmacSecret,
       nowSeconds: nowSeconds(),
     });
+    // The Backend GET poll route requires the customer session in a dedicated
+    // header. It must never be embedded in the URL or query string.
+    if (sessionToken !== undefined) headers.set("X-OUMIJIA-Session-Token", sessionToken);
+    const init: RequestInit = {
+      method, headers, redirect: "error", signal: AbortSignal.timeout(5000),
+    };
+    if (body !== undefined) init.body = raw;
     let response: Response;
     try {
-      response = await fetcher(new URL(path, base), {
-        method: "POST", headers, body: raw, redirect: "error",
-        signal: AbortSignal.timeout(5000),
-      });
+      response = await fetcher(new URL(path, base), init);
     } catch {
       throw new LicenseServerError("LICENSE_SERVER_UNAVAILABLE", 503);
     }
@@ -165,9 +175,12 @@ export function createHttpLicenseReservationGateway(input: {
     return dto as ReservationDto;
   }
   return {
-    reserve: (v) => post("/internal/v1/reservations", v),
-    commit: (id, v) => post("/internal/v1/reservations/" + encodeURIComponent(id) + "/commit", v),
-    release: (id, v) => post("/internal/v1/reservations/" + encodeURIComponent(id) + "/release", v),
+    reserve: (v) => request("POST", "/internal/v1/reservations", v),
+    get: (id, sessionToken) => request(
+      "GET", "/internal/v1/reservations/" + encodeURIComponent(id), undefined, sessionToken,
+    ),
+    commit: (id, v) => request("POST", "/internal/v1/reservations/" + encodeURIComponent(id) + "/commit", v),
+    release: (id, v) => request("POST", "/internal/v1/reservations/" + encodeURIComponent(id) + "/release", v),
   };
 }
 function parseSupportedClientVersions(raw: string | undefined): Set<string> | null {
@@ -553,11 +566,9 @@ export async function handleDownloadLifecycleCandidate(
       return json(410, null, "RESERVATION_EXPIRED");
     }
     const version = await resolveVersion(deps.db, row.version_id);
-    const dto = await deps.licenseServer.reserve({
-      session_token: request.headers.get("authorization")!.slice(7),
-      version_id: row.version_id, idempotency_key: row.idempotency_key,
-      expected_sha256: row.expected_sha256, expected_size_bytes: row.expected_size_bytes,
-    });
+    const dto = await deps.licenseServer.get(
+      downloadId, request.headers.get("authorization")!.slice(7),
+    );
     if (dto.reservation_id !== row.reservation_id || dto.expected_sha256 !== row.expected_sha256 ||
         dto.expected_size_bytes !== row.expected_size_bytes) throw new LicenseServerError("LICENSE_SERVER_RESERVATION_MISMATCH", 502);
     await reconcileTerminalReservation(deps.db, row, dto, nowIso(deps));
