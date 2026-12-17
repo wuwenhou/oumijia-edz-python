@@ -109,3 +109,33 @@ Snapshot v3 is not yet reachable through the Worker entrypoint. The D1 resolver 
 - Last-known-good Worker integration baseline: `f079196fa88cbeb2e6f78f90bf62ca7a3aab6735`.
 - Rollback: close PR #15 or revert its test commit with a new commit; no runtime or deployed resource changed.
 - Next: consume AGENT-02's new shared reservation/activation fixtures; update Worker HTTP workflow to pin the exact Backend implementation SHA and run the Owner-approved COMMITTED release path; execute non-production real R2 E2E after Owner provisions the dedicated bucket/credentials; coordinate AGENT-01 runtime integration.
+
+
+### 2026-12-17 — Backend reservation v1 consumed; Worker real-HTTP conformance and poll hardening
+
+- Agent: AGENT-03
+- Status: `CI_PASS` on the exact Worker HEAD; overall M3 product remains `BLOCKED` pending Windows fixture consumption and real non-production R2 / EPLAN acceptance.
+- Repository: `wuwenhou/oumijia-edz-python`
+- Worker branch: `agent/m3-worker-snapshot-integration`
+- Worker branch base: `agent/m3-worker-snapshot-v3-bootstrap` @ `940e44e428eefe681f4f3868d36bd4663119c24f`
+- Last-known-good Worker HEAD before this integration wave: `f079196fa88cbeb2e6f78f90bf62ca7a3aab6735`
+- New exact branch HEAD: `44d1e414c8e3b70e5a3bb2cf55808eb506b2af49`
+- Exact Backend dependency pinned in the Worker workflow: `agent/m3-backend-reservation-contract` @ `08002f01cfdfb793df394dfc8f1dccfeecdf2692`.
+- PR: [#14 — Worker reservation lifecycle integration](https://github.com/wuwenhou/oumijia-edz-python/pull/14), draft/open/unmerged.
+- Changed paths: `.github/workflows/m3-cloudflare-worker.yml`; `cloudflare/edz-edge-worker/src/downloads/lifecycle.ts`; `cloudflare/edz-edge-worker/tests/license-server-http-integration.test.ts`; `cloudflare/edz-edge-worker/tests/download-lifecycle-candidate.test.ts`; `docs/proposals/d1-r2-v0.3/M3_EDGE_INTEGRATION_CONTRACT_DRAFT.md`.
+- Shared fixtures consumed from the exact Backend checkout: `contracts/m3/reservation_lifecycle_v1.json` (all 11 lifecycle vectors) and `contracts/m3/activation_session_v1.json` (required `oumj1` claims/audience/TTL/public activation DTO). Both remain explicitly CANDIDATE / NOT FROZEN.
+- Real local HTTP integration now executes the Worker fetch route against the Python License Server built from Backend `08002f0`, including License-Key activation, reserve, GET poll, commit, release-after-COMMITTED no-op, quota exhaustion, and structured `LIMIT_REACHED` details.
+- Corrective defects found and fixed:
+  1. Worker had dropped Backend's top-level quota `details`; it now validates and forwards `retry_after`, `period_end`, `committed`, `live`, and `limit` as customer envelope `error.details`.
+  2. Worker deferred polling previously replayed POST reserve; it now calls signed `GET /internal/v1/reservations/{download_id}` with an empty body and `X-OUMIJIA-Session-Token` header, never a URL token.
+  3. Worker previously trusted the D1 expiry mirror before asking Backend; it now reconciles authoritative terminal state first, preventing a stale local expiry from masking a successful COMMITTED reservation.
+- CI: [49941965610 SUCCESS](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49941965610) on exact HEAD `44d1e414c8e3b70e5a3bb2cf55808eb506b2af49`.
+- Test result from exact CI log: **30 test files passed; 250 tests passed; 1 test skipped**. The one skipped test is the opt-in real non-production R2 object PUT/GET/Range/SHA/cleanup case.
+- Also passed: Python Backend package checkout and shared-fixture path check; TypeScript typecheck + Vitest (including real Worker↔Python License Server HTTP integration); local Miniflare D1 migrations; snapshot v3 schema gate; snapshot write-barrier and internal nonce conformance.
+- Intermediate CI incident: run [49941667100](https://github.com/wuwenhou/oumijia-edz-python/actions/runs/49941667100) failed typecheck because the Worker interface was changed to include `get()` before its fake test adapter was updated. The test adapter and assertions were corrected in `da5c8f8`; subsequent exact-head runs passed. No production impact.
+- Cross-agent follow-up: AGENT-01 has been asked to consume the exact same Backend fixtures and carry the five quota details through `CatalogException` / UI. Tool Issue #9 comments [7790456527](https://github.com/wuwenhou/Tool-Oumijia-EPLAN/issues/9#issuecomment-7790456527) and [7790553140](https://github.com/wuwenhou/Tool-Oumijia-EPLAN/issues/9#issuecomment-7790553140) record the required change and current source evidence.
+- Remaining / NOT DONE: Agent-01 shared fixture consumption + structured quota details; actual Windows Tool → Worker → real R2 end-to-end; dedicated non-production R2 bucket/credentials and real object transfer; real EPLAN GUI and MSI install/upgrade/rollback. Supported client version remains `UNASSIGNED` / default-deny. Offline grace remains disabled pending Owner decision.
+- No production Cloudflare resource, D1/R2 mutation, secret, customer route, customer activation, live Telegram action, main merge or MSI release/install occurred.
+- Last-known-good: Worker `f079196fa88cbeb2e6f78f90bf62ca7a3aab6735`; Backend `08002f0` is only a pinned test dependency, not deployed.
+- Rollback: close PR #14 or revert this follow-on implementation by a new corrective commit to the pre-wave Worker candidate; never force-push. No production rollback is needed.
+- Coordinator record: [Issue #10 comment 7790562711](https://github.com/wuwenhou/oumijia-edz-python/issues/10#issuecomment-7790562711).
