@@ -2,6 +2,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import worker from "../src/index";
 
 const sha = "a".repeat(64);
@@ -172,6 +174,56 @@ describe.skipIf(!process.env.OUMIJIA_BACKEND_REF_ROOT)(
       "X-OUMIJIA-Catalog-Client-Version": clientVersion,
     };
   }
+
+  it("consumes the exact Backend-owned activation and reservation fixtures", () => {
+    expect(process.env.OUMIJIA_BACKEND_REF_SHA).toBe("08002f01cfdfb793df394dfc8f1dccfeecdf2692");
+    expect(committedReleaseContractEnabled).toBe(true);
+
+    const backendRoot = process.env.OUMIJIA_BACKEND_REF_ROOT!;
+    const lifecycle = JSON.parse(readFileSync(
+      resolve(backendRoot, "contracts/m3/reservation_lifecycle_v1.json"), "utf8",
+    ));
+    const activation = JSON.parse(readFileSync(
+      resolve(backendRoot, "contracts/m3/activation_session_v1.json"), "utf8",
+    ));
+
+    expect(lifecycle.fixture_version).toBe(1);
+    expect(lifecycle.public_test_vectors_only).toBe(true);
+    expect(lifecycle.status).toContain("CANDIDATE");
+    expect(lifecycle.error_code_status).toMatchObject({
+      LIMIT_REACHED: 429,
+      COMMIT_CONFLICT: 409,
+      RESERVATION_NOT_ACTIVE: 409,
+      RESERVATION_EXPIRED: 410,
+    });
+    expect(lifecycle.vectors.map((vector: { id: string }) => vector.id)).toEqual(
+      expect.arrayContaining([
+        "quota_exhausted",
+        "commit_replay_exact",
+        "commit_conflict",
+        "commit_after_released",
+        "commit_after_expired",
+        "release_after_committed",
+        "release_replay",
+        "release_after_expired",
+        "race_commit_wins",
+        "race_release_wins",
+        "url_deferred",
+      ]),
+    );
+
+    expect(activation.fixture_version).toBe(1);
+    expect(activation.public_test_vectors_only).toBe(true);
+    expect(activation.status).toContain("CANDIDATE");
+    expect(activation.token.audience).toBe("edz-catalog");
+    expect(activation.token.max_ttl_seconds).toBe(3600);
+    expect(activation.token.required_claims).toEqual([
+      "sub", "dev", "aud", "iat", "exp", "jti", "plan", "kid",
+    ]);
+    expect(activation.success_response.fields).toEqual([
+      "license_ref", "session_token", "expires_at", "plan",
+    ]);
+  });
 
   it("runs License Key activation → reserve → commit/release over real HTTP", async () => {
     const productionActivationDenied = await worker.fetch(new Request("https://edge.test/api/v1/session/activate", {
