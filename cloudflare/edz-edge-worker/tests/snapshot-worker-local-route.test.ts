@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
 import { snapshotShardObjectKey } from "../src/storage/object-key";
 import type { SessionClaims } from "../src/auth/session";
@@ -169,6 +169,145 @@ describe("Worker entrypoint local-only snapshot v3 routes", () => {
     expect(shardEnvelope.data.url).toContain(shard.object_key);
     expect(shardEnvelope.data).not.toHaveProperty("object_key");
     expect(JSON.stringify(shardEnvelope)).not.toContain(token);
+  });
+
+  it("activates a License-Key session, then fetches the manifest and shard through the same Worker entrypoint", async () => {
+    const activationClaims: SessionClaims = {
+      ...claims,
+      exp: nowSeconds + 1800,
+      jti: "snapshot-worker-activation-e2e-session",
+    };
+    const issuedToken = await signedSessionToken(activationClaims);
+    const activationEnv = {
+      ...env,
+      CUSTOMER_SESSION_LOCAL_ENABLED: "true",
+      LICENSE_SERVER_BASE_URL: "http://127.0.0.1:8787",
+      LICENSE_SERVER_HMAC_SECRET: "local-only-backend-hmac-secret-at-least-32-bytes",
+      SUPPORTED_CATALOG_CLIENT_VERSIONS_JSON: JSON.stringify(["1.0.0.0"]),
+    };
+
+    const upstreamCalls: Array<{ url: string; method: string; body: unknown; signed: boolean }> = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : null;
+      upstreamCalls.push({
+        url: url.toString(),
+        method: init?.method ?? "GET",
+        body,
+        signed: new Headers(init?.headers).has("X-OUMIJIA-Signature"),
+      });
+      if (url.pathname !== "/internal/v1/licenses/activate") {
+        return new Response("unexpected upstream path", { status: 404 });
+      }
+      return new Response(JSON.stringify({
+        license_ref: activationClaims.sub,
+        session_token: issuedToken,
+        expires_at: new Date(activationClaims.exp * 1000).toISOString(),
+        plan: activationClaims.plan,
+        quota_limit: 999999,
+        quota_window_seconds: 1,
+        internal_note: "must-not-be-forwarded",
+      }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    try {
+      const activationResponse = await worker.fetch(
+        new Request("https://worker.local/api/v1/session/activate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "X-OUMIJIA-Catalog-Client-Version": "1.0.0.0",
+          },
+          body: JSON.stringify({
+            license_key: "TEST-ONLY-KEY-0001",
+            device_id: "test-device-00000001",
+            client_version: "1.0.0.0",
+          }),
+        }),
+        activationEnv as never,
+      );
+      expect(activationResponse.status).toBe(200);
+      const activationEnvelope = await activationResponse.json() as {
+        data: { license_ref: string; session_token: string; expires_at: string; plan: string; [key: string]: unknown };
+        error: unknown;
+      };
+      expect(activationEnvelope.error).toBeNull();
+      expect(activationEnvelope.data).toMatchObject({
+        license_ref: activationClaims.sub,
+        session_token: issuedToken,
+        expires_at: new Date(activationClaims.exp * 1000).toISOString(),
+        plan: activationClaims.plan,
+      });
+      expect(activationEnvelope.data).not.toHaveProperty("quota_limit");
+      expect(activationEnvelope.data).not.toHaveProperty("quota_window_seconds");
+      expect(activationEnvelope.data).not.toHaveProperty("internal_note");
+      expect(upstreamCalls).toHaveLength(1);
+      expect(upstreamCalls[0]).toMatchObject({
+        method: "POST",
+        body: {
+          license_key: "TEST-ONLY-KEY-0001",
+          device_id: "test-device-00000001",
+          client_version: "1.0.0.0",
+        },
+        signed: true,
+      });
+      expect(new URL(upstreamCalls[0].url).pathname).toBe("/internal/v1/licenses/activate");
+
+      const sessionToken = activationEnvelope.data.session_token;
+      const manifestResponse = await worker.fetch(
+        request("/api/v1/catalog/snapshot/latest", sessionToken),
+        activationEnv as never,
+      );
+      expect(manifestResponse.status).toBe(200);
+      const manifestEnvelope = await manifestResponse.json() as {
+        data: { manifest_bytes_base64: string; manifest_sha256: string };
+        error: unknown;
+      };
+      expect(manifestEnvelope.error).toBeNull();
+      const manifestBytes = Uint8Array.from(
+        atob(manifestEnvelope.data.manifest_bytes_base64),
+        (character) => character.charCodeAt(0),
+      );
+      const digest = await crypto.subtle.digest("SHA-256", manifestBytes);
+      const actualSha = [...new Uint8Array(digest)]
+        .map((byte) => byte.toString(16).padStart(2, "0"))
+        .join("");
+      expect(actualSha).toBe(manifestEnvelope.data.manifest_sha256);
+      const manifest = JSON.parse(new TextDecoder().decode(manifestBytes)) as {
+        snapshot_id: string;
+        generation: number;
+        shards: Array<{ payload_ref: string }>;
+      };
+      expect(manifest.generation).toBeGreaterThan(0);
+      expect(manifest.shards.map((entry) => entry.payload_ref)).toContain(shard.payload_ref);
+
+      const shardResponse = await worker.fetch(
+        request("/api/v1/catalog/snapshot/shards/" + shard.payload_ref, sessionToken),
+        activationEnv as never,
+      );
+      expect(shardResponse.status).toBe(200);
+      const shardEnvelope = await shardResponse.json() as {
+        data: { url: string; url_expires_at: string; sha256: string; size_bytes: number; [key: string]: unknown };
+        error: unknown;
+      };
+      expect(shardEnvelope.error).toBeNull();
+      expect(shardEnvelope.data).toMatchObject({
+        sha256: shard.sha256,
+        size_bytes: shard.size_bytes,
+      });
+      const expiresInSeconds = (Date.parse(shardEnvelope.data.url_expires_at) - Date.now()) / 1000;
+      expect(expiresInSeconds).toBeGreaterThanOrEqual(30);
+      expect(expiresInSeconds).toBeLessThanOrEqual(300);
+      expect(shardEnvelope.data).not.toHaveProperty("object_key");
+      expect(JSON.stringify(manifestEnvelope)).not.toContain(sessionToken);
+      expect(JSON.stringify(shardEnvelope)).not.toContain(sessionToken);
+      expect(upstreamCalls).toHaveLength(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("rejects missing session credentials without touching the D1 resolver", async () => {
