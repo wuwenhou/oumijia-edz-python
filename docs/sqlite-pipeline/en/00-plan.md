@@ -1,0 +1,135 @@
+# 00 — Plan: rebuilding EDZ control on SQLite
+
+## Objective
+
+Clean-room rebuild of the OUMIJIA EDZ control system on SQLite, with a public
+control surface of exactly three tables mirroring the three sheets of
+`SQ_Lite_EDZ_2026-12-19.xlsx` 1:1:
+
+| Table | Sheet | Role |
+| --- | --- | --- |
+| `downloads` | Downloads | Source queue: one Telegram row to download and process |
+| `uploads` | Uploads | Full destination inventory (396,710 rows) — duplicate baseline |
+| `errors` | Errors | Severe-error log with parent source and lifecycle status |
+
+SQLite is the primary store. The XLSX workbook is only a report export that
+keeps the original styling (headers, colors, column widths, number formats,
+freeze panes, autofilter).
+
+## Invariants
+
+1. **Strict download order**: process in `Downloads` order (ascending STT; STT
+   is monotonic row order). No unit may overtake an earlier one.
+2. **Downloads is append-only**: the monthly source scan only appends new rows
+   with continuing STT; old rows are never edited or deleted.
+3. **Telegram messages are never deleted**; only local files are removed.
+4. **Severe errors**: write to `Errors` (including the parent source), delete
+   the failed local part, continue the remaining parts of that source, then
+   delete the parent source locally once all its parts are processed.
+5. **Transient errors** (network, FloodWait, timeout, expired file reference):
+   retry with backoff; never write `Errors`; after exhaustion pause at that
+   unit to preserve order.
+6. **Duplicate safety**: before sending, check the canonical name
+   (basename + NFC + casefold) against the `upload_keys` index built from
+   `Uploads`. An existing name is skipped even if the size differs.
+7. **Ambiguous sends are reconciled before resending**: a part is marked
+   `posting` before the network call; on timeout/crash the destination channel
+   is searched for the filename first, never a blind resend.
+
+## Processing model
+
+### Unit
+
+A **unit** is the smallest ordered step:
+
+- one single row (EDZ or single 7z), or
+- one complete multipart 7z set (all rows sharing the set name).
+
+Units have deterministic keys (`row:<STT>`, `set:<normalized set name>`) and
+are created in one `BEGIN IMMEDIATE` transaction. Re-running the planner is
+idempotent.
+
+### Origin and part
+
+- **Origin**: one EDZ file inside a source (direct EDZ, EDZ nested in 7z, or a
+  child EDZ of a bundle).
+- **Part**: one postable output EDZ, after `edzsplit split --closure full
+  --strict-part` (or an EDZ that already has a single part).
+
+Content flow:
+
+1. Download sources by `(chat_id, message_id)` into the work directory.
+2. Guarded `7z l` member listing + `7z t` integrity test of the source.
+3. If the 7z contains nested EDZ files: extract each with `7z x -so -spd`.
+4. For each EDZ: `edzsplit inspect --json`; if `partPackages == 1` → verify
+   and post as-is; if `> 1` → `edzsplit split`, then verify each output
+   (7z test + `edzsplit verify` + inspect `partPackages == 1` + size > 0 +
+   sha256).
+5. Post each part in natural filename order.
+
+### Work layout
+
+```
+<data_dir>/work/units/<hashed unit_key>/
+    sources/            downloaded source files
+    origins/<origin>/   intermediate EDZ, split logs
+    parts/<origin>/     verified output EDZ files
+```
+
+The unit directory is deleted when the unit finishes. Process lock:
+`<data_dir>/pipeline.lock`. Split logs: `<data_dir>/logs/split-<sha16>.jsonl`.
+
+## Error policy
+
+| Group | `Errors` row | Deleted |
+| --- | --- | --- |
+| Corrupt/unreadable 7z or EDZ | Yes | Failed part |
+| Missing multipart volume | Yes | Missing part (recorded) |
+| 7z without EDZ | Yes | Source |
+| edzsplit/verify failure | Yes | Failed part |
+| Invalid output (empty, wrong part package, unsafe name) | Yes | That output |
+| Permanent Telegram rejection | Yes | Part |
+| Network/FloodWait/timeout/expired reference | No | No |
+
+Error attribution:
+
+- **Archive level** when the whole source is unusable: corrupt 7z, missing
+  volume, 7z with no EDZ, corrupt/verify-failed top-level EDZ, split rc != 0.
+  `Tên tệp / Part` = source name; final status `Đã xóa file nguồn`.
+- **Part level** when one specific output fails: `Tên tệp / Part` = part or
+  nested EDZ name; `File nguồn` = parent source name; final status
+  `Đã xóa EDZ lỗi; đã xóa file nguồn`.
+
+`Trạng thái` lifecycle: `Đã xóa EDZ lỗi` when the error is written; updated to
+the final status when the unit is cleaned up.
+
+## Monthly source scan
+
+- Scans the 3 source chats confirmed in the workbook.
+- Cursor = highest Message ID seen per chat (seeded from existing Downloads),
+  stored in the internal `scan_state` table.
+- Only document attachments are appended; classification matches the
+  workbook: `EDZ`, `7z đơn`, `7z nhiều phần` (regex `^(.+\.7z)\.(\d{3,})$`,
+  case-insensitive), otherwise `Khác`.
+- Next scan time: first day of next month (`next_scan_at`).
+
+## Phases
+
+- **Phase 0** — Environment: clean repo on `feat/sqlite-control-pipeline`,
+  venv, `7z`/`edzsplit` binaries, sample data.
+- **Phase 1** — Data load: `import` the workbook into SQLite; `reconcile`
+  cell-by-cell against the source; `export` and reconcile again.
+- **Phase 2** — Dry-run: `plan` (14,827 units), `preview`, `status`; check
+  order, missing multipart volumes, skipped items.
+- **Phase 3** — Live run (pending approval): separate Telethon session,
+  `run --live` with limits, duplicate reconciliation, error handling, `export`
+  to update the workbook.
+- **Phase 4** — Handover: docs updates, Draft PR, monitoring.
+
+## Acceptance criteria
+
+- Import/export/reconcile: 15,247 Downloads + 396,710 Uploads match cell by cell.
+- `plan`: 14,827 units = 14,775 pending + 49 `Khác` + 3 oversized sets skipped.
+- First unit is row STT 1 (`B&R Industrial Automation.7z`).
+- Nothing deletes Telegram messages or touches `state-v2.sqlite3`.
+- The `edz_lite` test suite is green on the server with no legacy regressions.

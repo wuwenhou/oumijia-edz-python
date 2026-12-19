@@ -1,0 +1,131 @@
+# 00 — Kế hoạch xây dựng lại EDZ trên SQLite
+
+## Mục tiêu
+
+Xây dựng lại sạch (clean-room) hệ thống điều khiển EDZ của OUMIJIA trên nền
+SQLite, với bề mặt điều khiển công khai gồm đúng 3 bảng trùng khớp 1:1 với 3
+sheet của `SQ_Lite_EDZ_2026-12-19.xlsx`:
+
+| Bảng | Sheet | Vai trò |
+| --- | --- | --- |
+| `downloads` | Downloads | Hàng đợi nguồn: mỗi dòng Telegram cần tải và xử lý |
+| `uploads` | Uploads | Kho đích đầy đủ (396.710 dòng) — cơ sở chống trùng |
+| `errors` | Errors | Nhật ký lỗi nghiêm trọng, kèm nguồn cha và trạng thái vòng đời |
+
+SQLite là kho chính. Workbook XLSX chỉ là bản xuất báo cáo (giữ nguyên định dạng
+gốc: tiêu đề, màu, độ rộng cột, number format, freeze panes, autofilter).
+
+## Nguyên tắc bất biến
+
+1. **Tải đúng thứ tự**: xử lý theo thứ tự `Downloads` (STT tăng dần; STT là thứ
+   tự dòng đơn điệu). Unit sau không được vượt unit trước.
+2. **Downloads chỉ được nối thêm**: quét nguồn hàng tháng chỉ thêm dòng mới với
+   STT tiếp nối; không sửa, không xóa dòng cũ.
+3. **Không bao giờ xóa tin nhắn Telegram**: chỉ xóa file cục bộ.
+4. **Lỗi nghiêm trọng**: ghi vào `Errors` (kèm nguồn cha), xóa phần lỗi cục bộ,
+   xử lý tiếp các phần còn lại của nguồn, xóa file nguồn sau khi mọi phần của
+   nguồn đã xử lý xong.
+5. **Lỗi tạm thời** (mạng, FloodWait, timeout, file reference hết hạn): thử lại
+   với backoff; không ghi `Errors`; hết số lần thì dừng (pause) tại unit đó để
+   giữ nguyên thứ tự.
+6. **Chống trùng tuyệt đối**: trước khi gửi, kiểm tra tên chuẩn hóa
+   (basename + NFC + casefold) trong chỉ mục `upload_keys` dựng từ `Uploads`.
+   Tên đã tồn tại → bỏ qua, kể cả khi kích thước khác.
+7. **Gửi mơ hồ được đối soát trước khi gửi lại**: part được đánh dấu `posting`
+   trước khi gửi; khi timeout/crash, tìm tên file trên kênh đích trước, không
+   bao giờ gửi mù.
+
+## Kiến trúc xử lý
+
+### Unit
+
+Một **unit** là đơn vị nhỏ nhất, xử lý theo thứ tự:
+
+- một dòng đơn lẻ (EDZ hoặc 7z đơn), hoặc
+- một bộ 7z nhiều phần hoàn chỉnh (mọi dòng cùng tên bộ).
+
+Unit được khóa xác định (`row:<STT>`, `set:<tên bộ chuẩn hóa>`) và tạo trong
+một `BEGIN IMMEDIATE` duy nhất. Chạy lại planner là idempotent.
+
+### Origin và part
+
+- **Origin**: một file EDZ bên trong nguồn (EDZ trực tiếp, EDZ lồng trong 7z,
+  hoặc EDZ con của bundle).
+- **Part**: một EDZ đầu ra có thể đăng, sau khi tách bằng `edzsplit split
+  --closure full --strict-part` (hoặc EDZ đã sẵn một part).
+
+Luồng nội dung:
+
+1. Tải nguồn theo `(chat_id, message_id)` vào thư mục làm việc.
+2. `7z l` có kiểm soát đường dẫn thành viên + `7z t` cho file nguồn.
+3. Nếu 7z chứa EDZ lồng: giải nén từng EDZ bằng `7z x -so -spd`.
+4. Với mỗi EDZ: `edzsplit inspect --json`; nếu `partPackages == 1` → verify và
+   đăng nguyên file; nếu `> 1` → `edzsplit split`, rồi verify từng output
+   (7z test + `edzsplit verify` + inspect `partPackages == 1` + size > 0 +
+   sha256).
+5. Đăng từng part theo thứ tự tự nhiên của tên file.
+
+### Thư mục làm việc
+
+```
+<data_dir>/work/units/<unit_key băm>/
+    sources/            file nguồn đã tải
+    origins/<origin>/   EDZ trung gian, log split
+    parts/<origin>/     EDZ đầu ra đã verify
+```
+
+Thư mục unit bị xóa khi unit hoàn tất. Khóa tiến trình:
+`<data_dir>/pipeline.lock`. Log split: `<data_dir>/logs/split-<sha16>.jsonl`.
+
+## Chính sách lỗi
+
+| Nhóm | Ghi `Errors` | Xóa |
+| --- | --- | --- |
+| 7z/EDZ hỏng, không đọc được | Có | Phần lỗi |
+| Thiếu phần trong bộ 7z | Có | Phần thiếu (đánh dấu) |
+| 7z không chứa EDZ | Có | Nguồn |
+| edzsplit/verify thất bại | Có | Phần lỗi |
+| Output không hợp lệ (rỗng, sai part package, tên không an toàn) | Có | Output đó |
+| Telegram từ chối vĩnh viễn | Có | Part |
+| Mạng/FloodWait/timeout/hết hạn reference | Không | Không |
+
+Phân cấp ghi lỗi:
+
+- **Mức nguồn (archive-level)** khi cả nguồn không dùng được: 7z hỏng, thiếu
+  volume, 7z không có EDZ, EDZ đầu nguồn hỏng/verify fail, split rc != 0.
+  `Tên tệp / Part` = tên nguồn; trạng thái cuối `Đã xóa file nguồn`.
+- **Mức part** khi một output cụ thể hỏng: `Tên tệp / Part` = tên part/EDZ con;
+  `File nguồn` = tên nguồn cấp trên; trạng thái cuối `Đã xóa EDZ lỗi; đã xóa file nguồn`.
+
+Vòng đời `Trạng thái`: khi ghi lỗi là `Đã xóa EDZ lỗi`; dọn dẹp unit xong sẽ cập
+nhật thành trạng thái cuối.
+
+## Quét nguồn hàng tháng
+
+- Quét 3 chat nguồn đã xác nhận trong workbook.
+- Con trỏ = Message ID lớn nhất đã thấy cho từng chat (khởi tạo từ dữ liệu
+  Downloads hiện có), lưu trong bảng nội bộ `scan_state`.
+- Chỉ nối thêm tệp tài liệu; phân loại giống workbook: `EDZ`, `7z đơn`,
+  `7z nhiều phần` (regex `^(.+\.7z)\.(\d{3,})$`, không phân biệt hoa thường),
+  còn lại `Khác`.
+- Lịch quét kế tiếp: đầu tháng sau (`next_scan_at`).
+
+## Các pha thực hiện
+
+- **Pha 0** — Môi trường: repo sạch trên nhánh `feat/sqlite-control-pipeline`,
+  venv, binary `7z`/`edzsplit`, dữ liệu mẫu.
+- **Pha 1** — Nạp dữ liệu: `import` workbook → SQLite; `reconcile` đối chiếu
+  từng ô với nguồn; `export` và đối chiếu lại.
+- **Pha 2** — Khô (dry-run): `plan` (14.827 unit), `preview`, `status`; kiểm
+  tra thứ tự, bộ 7z thiếu phần, đối tượng bị bỏ qua.
+- **Pha 3** — Chạy thật (chờ phê duyệt): phiên Telethon riêng, `run --live`
+  theo giới hạn, đối soát trùng, xử lý lỗi, `export` cập nhật workbook.
+- **Pha 4** — Bàn giao: cập nhật tài liệu, Draft PR, giám sát.
+
+## Tiêu chí nghiệm thu
+
+- Import/export/reconcile: 15.247 Downloads + 396.710 Uploads khớp từng ô.
+- `plan`: 14.827 unit = 14.775 chờ xử lý + 49 `Khác` + 3 bộ quá lớn bị bỏ qua.
+- Unit đầu tiên là dòng STT 1 (`B&R Industrial Automation.7z`).
+- Không có thao tác nào xóa tin nhắn Telegram hay đụng `state-v2.sqlite3`.
+- Bộ test `edz_lite` xanh trên máy chủ; không hồi quy test legacy.

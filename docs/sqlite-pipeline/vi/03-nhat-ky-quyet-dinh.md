@@ -1,0 +1,126 @@
+# 03 — Nhật ký quyết định
+
+Các quyết định dưới đây được chốt trong quá trình xây dựng và được ghi lại kèm
+lý do để người bảo trì sau hiểu vì sao chứ không chỉ thấy gì.
+
+## Q1. SQLite là kho chính, XLSX chỉ là bản xuất báo cáo
+
+- **Bối cảnh**: workbook Excel là nguồn duy nhất hiện tại nhưng không an toàn
+  cho cập nhật đồng thời, không có giao dịch, khó truy vấn trạng thái.
+- **Quyết định**: 3 bảng công khai (`downloads`, `uploads`, `errors`) ánh xạ 1:1
+  sang 3 sheet đúng thứ tự cột và header; các bảng nội bộ giữ trạng thái xử lý.
+  `SQ_Lite_EDZ_2026-12-19.xlsx` chỉ là nguồn sự thật lần nạp đầu tiên.
+- **Hệ quả**: mọi ghi dùng giao dịch `BEGIN IMMEDIATE`; xuất XLSX giữ nguyên
+  style gốc để người dùng không phải học định dạng mới.
+
+## Q2. Danh tính chống trùng = tên file chuẩn hóa
+
+- **Bối cảnh**: `Uploads` có 6.761 nhóm tên trùng (trùng chính xác) và không
+  được có ràng buộc UNIQUE trên `file_name` vì phải giữ nguyên dữ liệu gốc.
+- **Quyết định**: khóa trùng = basename + NFC + casefold, đúng như guard legacy
+  (spec V.2), lưu trong bảng nội bộ `upload_keys`. Tên đã tồn tại → bỏ qua kể
+  cả khi kích thước khác.
+- **Hệ quả**: dữ liệu `Uploads` gốc bất biến; vẫn chống được biến thể hoa
+  thường/Unicode trong tương lai. Trong dữ liệu hiện tại, chuẩn hóa cho ra đúng
+  các nhóm trùng như so sánh thô.
+
+## Q3. Phân loại lỗi nghiêm trọng và vòng đời `Errors`
+
+- **Quyết định**: ghi `Errors` cho: 7z/EDZ hỏng, thiếu phần bộ 7z, 7z không có
+  EDZ, edzsplit/verify thất bại, output không hợp lệ, loại không hỗ trợ,
+  Telegram từ chối vĩnh viễn. Lỗi hạ tầng/tạm thời (không tìm thấy tool,
+  timeout, mạng, FloodWait, reference hết hạn) chỉ thử lại, không ghi lỗi.
+- **Vòng đời trạng thái**: ghi `Đã xóa EDZ lỗi` → khi unit dọn dẹp xong cập nhật
+  `Đã xóa file nguồn` (mức nguồn) hoặc `Đã xóa EDZ lỗi; đã xóa file nguồn`
+  (mức part).
+- **Hệ quả**: `Errors` chỉ chứa sự cố thật, không bị nhiễu bởi lỗi mạng tạm
+  thời; trạng thái phản ánh đúng việc dọn dẹp cục bộ.
+
+## Q4. Gán lỗi mức nguồn hay mức part
+
+- **Quyết định**: mức nguồn khi cả nguồn không dùng được (7z hỏng, thiếu
+  volume, không có EDZ, EDZ đầu nguồn hỏng/verify fail, split rc != 0). Mức
+  part khi chỉ một output hỏng (EDZ con lỗi, output split không verify được,
+  output rỗng/sai part package, Telegram từ chối).
+- **Hệ quả**: `Tên tệp / Part` luôn chỉ đúng thứ hỏng; `File nguồn` vẫn truy
+  được về nguồn gốc.
+
+## Q5. Bỏ qua 49 dòng `Khác` và 3 bộ 7z quá lớn
+
+- **Bối cảnh**: 49 dòng không phải EDZ/7z; 3 bộ quá lớn: `LS Electric.7z`
+  (672,41 GB / 162 phần), `Schneider Electric.7z` (271,21 GB / 65),
+  `Mitsubishi.7z` (208,44 GB / 50).
+- **Quyết định**: đánh dấu nội bộ `unsupported_kind` / `oversized_set`, không
+  tải, không ghi `Errors`, giữ nguyên dòng. Có thể bật lại 3 bộ sau này.
+- **Hệ quả**: 14.827 unit = 14.775 chờ xử lý + 52 bị bỏ qua.
+
+## Q6. Thứ tự nghiêm ngặt và dừng khi lỗi tạm thời
+
+- **Quyết định**: runner luôn chọn unit chưa kết thúc có `unit_order` nhỏ nhất.
+  Unit `retry_wait` chặn các unit sau cho đến khi đến hạn; hết `max_attempts`
+  → `paused` và dừng cả hàng đợi (không bỏ qua). Chỉ nối lại bằng
+  `run --retry-paused` (hoặc `resolve-part`).
+- **Hệ quả**: thứ tự tải của `Downloads` được bảo toàn tuyệt đối, đổi lại một
+  unit lỗi có thể chặn tiến trình cho đến khi người vận hành xử lý.
+
+## Q7. Giao thức đăng an toàn
+
+- **Quyết định**: kiểm tra trùng ngay trước khi gửi; đánh dấu part `posting`
+  trong giao dịch trước lời gọi mạng; thành công → chèn dòng `Uploads` + đánh
+  dấu `posted` trong cùng giao dịch. Gửi mơ hồ/crash → tìm tên file trên kênh
+  đích; thấy → ghi nhận đã đăng; không thấy → giữ `posting`, pause, chờ
+  `resolve-part --action posted|retry`.
+- **Hệ quả**: không bao giờ gửi trùng do retry mù; người vận hành là người
+  quyết định cuối cùng khi không chắc chắn.
+
+## Q8. Nguồn tải chỉ được nối thêm, con trỏ quét theo Message ID
+
+- **Quyết định**: mỗi tháng quét 3 chat nguồn từ con trỏ `last_message_id`
+  (khởi tạo bằng Message ID lớn nhất đã có trong Downloads cho chat đó); dòng
+  mới nhận STT = `MAX(STT)+1`; bỏ qua message đã có theo `(chat_id, message_id)`.
+- **Hệ quả**: không bao giờ sửa/xóa dòng cũ, không tạo dòng trùng khi quét lại.
+
+## Q9. Bố cục thư mục làm việc và dọn dẹp
+
+- **Quyết định**: `<data_dir>/work/units/<unit_key băm>/{sources,origins,parts}`;
+  xóa toàn bộ cây unit khi unit kết thúc; dọn output cũ chưa commit khi chạy lại
+  origin; khóa tiến trình `<data_dir>/pipeline.lock`.
+- **Hệ quả**: chạy lại sau crash an toàn (idempotent), không tích tụ rác.
+
+## Q10. CLI tối thiểu, mọi thao tác thật đều phải khai báo
+
+- **Lệnh**: `import`, `export`, `reconcile`, `plan`, `preview`, `status`,
+  `scan --live|--preview`, `run --live`, `resolve-part`, `check-tools`,
+  `login-live`.
+- **Quyết định**: `run`/`scan` từ chối chạy nếu thiếu `--live` (scan có thêm
+  `--preview`); `login-live` bắt buộc `--confirm` và dùng session riêng.
+- **Hệ quả**: không thể vô tình gọi Telegram; mọi thao tác thật đều lộ rõ trên
+  dòng lệnh.
+
+## Q11. Thông tin xác thực chỉ qua biến môi trường
+
+- **Quyết định**: Telethon dùng `TG_API_ID`, `TG_API_HASH`, `TG_SESSION`;
+  không in, không ghi vào SQLite/log/repo. Không dùng lại session production.
+- **Hệ quả**: logs và DB không bao giờ chứa bí mật.
+
+## Q12. Số thực trong XLSX so sánh theo độ chính xác 16 chữ số
+
+- **Bối cảnh**: openpyxl ghi ô số bằng `%.16g`, nên một double có thể mất bit
+  cuối khi xuất báo cáo; SQLite vẫn giữ chính xác.
+- **Quyết định**: `reconcile` so cột `Dung lượng (GB)` theo biểu diễn `%.16g`
+  thay vì bằng tuyệt đối. Đây là độ chính xác tối đa mà file XLSX do openpyxl
+  tạo ra có thể mang.
+- **Hệ quả**: DB là nguồn chính xác; workbook là báo cáo và vẫn phát hiện được
+  mọi khác biệt lớn hơn 1 ulp.
+
+## Q13. Định dạng lỗi không an toàn
+
+- **Quyết định**: `safe_basename` kiểm tra toàn bộ đường dẫn đầu vào, nên
+  `../Part.edz` bị từ chối thay vì lặng lẽ thành `Part.edz`.
+- **Hệ quả**: member 7z có traversal không thể lọt qua bước đặt tên.
+
+## Q14. Nhánh làm việc và PR
+
+- **Quyết định**: làm trên `feat/sqlite-control-pipeline`, mở Draft PR vào
+  `main`; chỉ merge khi chủ dự án phê duyệt; không thay đổi `main` trực tiếp.
+- **Hệ quả**: thay đổi được theo dõi và review trước khi vào nhánh chính.
