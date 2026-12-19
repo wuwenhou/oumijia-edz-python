@@ -17,6 +17,12 @@ sample, log, backup or other production data is included.
 - `tests/` — legacy unit tests from the v15 lineage (kept for reference; see STATUS.md).
 - `docs/` — deployment, restore and status notes.
 
+## SQLite control pipeline (edz_lite)
+
+Clean-room rebuild of the EDZ control surface on SQLite: `edz_lite/` with its own tests.
+Plan, progress, handover runbook and decision log (bilingual Vietnamese/English) are in
+[docs/sqlite-pipeline/README.md](docs/sqlite-pipeline/README.md).
+
 ## Quick start (clean environment)
 
 ```bash
