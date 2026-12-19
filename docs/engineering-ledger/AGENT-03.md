@@ -139,3 +139,13 @@ Snapshot v3 is not yet reachable through the Worker entrypoint. The D1 resolver 
 - Last-known-good: Worker `f079196fa88cbeb2e6f78f90bf62ca7a3aab6735`; Backend `08002f0` is only a pinned test dependency, not deployed.
 - Rollback: close PR #14 or revert this follow-on implementation by a new corrective commit to the pre-wave Worker candidate; never force-push. No production rollback is needed.
 - Coordinator record: [Issue #10 comment 7790562711](https://github.com/wuwenhou/oumijia-edz-python/issues/10#issuecomment-7790562711).
+
+
+### 2026-12-19 — Successor handover package published
+
+- Agent: AGENT-03
+- Handover document: [docs/handoffs/AGENT-03-HANDOVER-2026-12-19.md](../handoffs/AGENT-03-HANDOVER-2026-12-19.md)
+- Exact handover snapshot commit: `30ca316ecb6befad2a5fa1ee69f7486fd6ee936c` on `ops/engineering-change-ledger`.
+- Deliverables generated for the owner: DOCX + Markdown; the Markdown is the canonical GitHub handoff.
+- Contents: current Worker/Backend/Windows branch and PR map; exact-head CI evidence (250 passed, 1 opt-in R2 test skipped); completed Worker fixes; Owner-approved lifecycle semantics; AGENT-01 follow-up requirements; real R2 and cross-agent E2E gates; exact validation commands; safe GitHub workflow; rollback points; copy/paste prompt for the next AGENT-03.
+- Status at handoff: candidate-only, no production deployment authorized. PR #14, #12, #15, #10 and ledger PR #11 remain open/draft or unmerged as recorded in the handover; successors must refresh GitHub before acting.
