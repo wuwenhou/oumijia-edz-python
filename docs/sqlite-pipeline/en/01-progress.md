@@ -2,6 +2,9 @@
 
 Updated: 2026-12-19 (server time).
 
+Draft PR: [#16](https://github.com/wuwenhou/oumijia-edz-python/pull/16)
+(branch `feat/sqlite-control-pipeline`, merge only after owner approval).
+
 ## Overall status
 
 | Item | Status |

@@ -2,6 +2,9 @@
 
 Cập nhật: 2026-12-19 (giờ máy chủ).
 
+Draft PR: [#16](https://github.com/wuwenhou/oumijia-edz-python/pull/16)
+(nhánh `feat/sqlite-control-pipeline`, chỉ merge sau khi chủ dự án phê duyệt).
+
 ## Trạng thái tổng quan
 
 | Hạng mục | Trạng thái |
