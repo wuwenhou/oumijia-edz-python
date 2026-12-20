@@ -281,7 +281,12 @@ class Pipeline:
         except TransientTransportError as exc:
             detail = str(exc)[:1500]
             retry_after = getattr(exc, "retry_after", None)
-            if attempts >= self.cfg.max_attempts:
+            # FloodWait and expired file references are self-healing Telegram
+            # rate limits: they never exhaust a unit's attempts (a unit with
+            # thousands of parts hits them many times by design).  Every other
+            # transient error keeps the configured max_attempts policy.
+            self_healing = retry_after is not None
+            if attempts >= self.cfg.max_attempts and not self_healing:
                 with dbm.transaction(self.conn):
                     self.conn.execute(
                         "UPDATE units SET status=?, last_error=?, next_attempt_at=NULL, updated_at=? "
@@ -296,9 +301,12 @@ class Pipeline:
                     "unit_key": unit_key, "outcome": "paused", "pause_kind": "exhausted",
                     "detail": detail, "attempts": attempts,
                 }
-            delay = min(self.cfg.backoff_base * (2 ** (attempts - 1)), self.cfg.backoff_max)
-            if retry_after is not None:
-                delay = max(delay, float(retry_after))
+            if self_healing:
+                delay = min(max(float(retry_after), 15.0), self.cfg.backoff_max)
+            else:
+                delay = min(self.cfg.backoff_base * (2 ** (attempts - 1)), self.cfg.backoff_max)
+                if retry_after is not None:
+                    delay = max(delay, float(retry_after))
             delay = max(0.0, delay)
             next_at = self.cfg.now_ts() + delay
             with dbm.transaction(self.conn):

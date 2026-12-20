@@ -687,6 +687,30 @@ def cmd_run(args: argparse.Namespace) -> int:
             library = _start_library_api(db_path, data_dir, transport)
             try:
                 report = pipeline.run(limit=args.limit, retry_paused=args.retry_paused)
+                # Keep the process (and therefore the reader session and the
+                # EDZ library API) alive across short transient retry waits
+                # instead of bouncing through the entrypoint for each one.
+                while report.stop_reason == "retry_wait" and report.stop_unit:
+                    row = conn.execute(
+                        "SELECT next_attempt_at FROM units WHERE unit_key=?",
+                        (report.stop_unit,),
+                    ).fetchone()
+                    due = row["next_attempt_at"] if row is not None else None
+                    if due is None:
+                        break
+                    wait = float(due) - time.time()
+                    if wait > float(args.retry_wait_max):
+                        break
+                    if wait > 0:
+                        print(
+                            json.dumps(
+                                {"retry_wait": {"unit": report.stop_unit, "sleep": round(wait, 1)}},
+                                ensure_ascii=False,
+                            ),
+                            flush=True,
+                        )
+                        time.sleep(wait + 0.5)
+                    report = pipeline.run(limit=args.limit, retry_paused=args.retry_paused)
             except BaseException as exc:
                 # Notification failures must never mask the pipeline error.
                 if notifier is not None and not isinstance(exc, (SystemExit, KeyboardInterrupt)):
@@ -882,6 +906,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--backoff-max", type=float, default=1800.0)
     p.add_argument("--send-delay", type=float, default=3.0)
     p.add_argument("--parallel-posts", type=int, default=1)
+    p.add_argument("--retry-wait-max", type=float, default=900.0)
     p.add_argument("--caption-template", default="{file_name}")
     p.add_argument("--sevenzip", default=None)
     p.add_argument("--edzsplit", default=None)

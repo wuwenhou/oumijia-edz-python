@@ -686,6 +686,30 @@ def test_transient_send_failure_backoff_then_success(tmp_path):
     conn.close()
 
 
+def test_flood_wait_never_exhausts_attempts(tmp_path):
+    rows = [make_download(1, C.KIND_EDZ, "PartA.edz", size_bytes=50, message_id=5)]
+    pipeline, conn, transport, toolbox, clock = setup(
+        tmp_path, rows, max_attempts=1, backoff_base=5, backoff_max=600
+    )
+    transport.send_actions = [TransientTransportError("FloodWait", retry_after=9)]
+    report = pipeline.run()
+    assert report.stop_reason == "retry_wait"
+    unit = conn.execute("SELECT * FROM units WHERE unit_key='row:1'").fetchone()
+    assert unit["status"] == C.UNIT_RETRY_WAIT
+    assert unit["next_attempt_at"] == pytest.approx(FIXED_NOW_TS + 15)
+
+    # Past max_attempts a FloodWait still retries instead of pausing the queue.
+    clock.advance(15)
+    transport.send_actions = [TransientTransportError("FloodWait", retry_after=9)]
+    report2 = pipeline.run()
+    assert report2.stop_reason == "retry_wait"
+    unit = conn.execute("SELECT * FROM units WHERE unit_key='row:1'").fetchone()
+    assert unit["status"] == C.UNIT_RETRY_WAIT
+    assert unit["attempts"] == 2
+    assert conn.execute("SELECT COUNT(*) FROM errors").fetchone()[0] == 0
+    conn.close()
+
+
 def test_transient_exhaustion_pauses_and_retry_paused_resumes(tmp_path):
     rows = [make_download(1, C.KIND_EDZ, "PartA.edz", size_bytes=50, message_id=5)]
     pipeline, conn, transport, toolbox, clock = setup(tmp_path, rows, max_attempts=2, backoff_base=5, backoff_max=5)
