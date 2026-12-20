@@ -217,3 +217,84 @@ with its rationale so future maintainers understand *why*, not just *what*.
   mid-unit transient send failure the retry must list/test the top-level 7z
   again (finished origins are skipped via `origin_items`), and a solid 7z may
   be decompressed from the start for each nested EDZ.
+
+## D18. Operator notifications, two-way control and host watchdog
+
+- **Context**: a live run needs operator visibility and basic control without
+  SSH access. Requirements: Telegram alerts for pauses, retries at threshold,
+  new `Errors`, low disk, startup, periodic summary and crashes; two-way
+  `/pause [reason]`, `/resume`, `/scan` and `/status` from the existing control
+  group “OUMIJIA EDZ Control” (`-1004306762566`, Bot 4 token). Hard rules:
+  Bot API only, text only, Vietnamese, ~3900 chars, never expose
+  token/session/API hash in repo, chat, logs or SQLite, notification failure
+  must never stop the pipeline, and nothing may change the three public tables,
+  the XLSX export or row history.
+- **Decision**:
+  - Add internal SQLite table `notifications` (`SCHEMA_VERSION=2`) as a durable
+    outbox: `event_key UNIQUE`, `category`, `severity`, `unit_key`, `subject`,
+    `body`, `state` (`pending/sending/sent/failed`), retry bookkeeping
+    (`attempts`, `next_attempt_at`, `last_error`) and timestamps
+    (`created_at`, `updated_at`, `sent_at`, `sent_message_id`). It is never
+    exported and never mixed with `downloads`/`uploads`/`errors`.
+  - `edz_lite/notify.py` calls the Bot API with stdlib `urllib` (plain text, no
+    `parse_mode`, truncated to 3900 chars, `<BOT_TOKEN>` redaction in every
+    error). Token resolution: `EDZ_LITE_NOTIFY_TOKEN` → `TG_SENDER_4_TOKEN` →
+    `TG_SENDER_1_TOKEN`; destination default `-1004306762566`
+    (`EDZ_LITE_NOTIFY_CHAT_ID`).
+  - Event producers and dedupe keys: `pause:<unit>:<event_id>` for
+    `unit.manual_review` / `unit.paused_exhausted` / `unit.unexpected_error`
+    (critical); `retry:<unit>:<event_id>` for `unit.retry_wait` only when
+    `attempts >= EDZ_LITE_NOTIFY_RETRY_THRESHOLD` (default 3);
+    `errors:<first>-<last>` digest driven by `notify.error_cursor` (first run
+    only sets the cursor unless `EDZ_LITE_NOTIFY_BACKLOG=1`); `disk:low:<date>`
+    once per UTC day and `disk:recovered:<iso>`; `startup:<boot_id>` once per
+    container boot; `summary:<bucket>` every `EDZ_LITE_NOTIFY_SUMMARY_HOURS`
+    (default 12 h, first call only establishes the baseline; manual force adds
+    `:manual:<ts>`); `crash:<boot_id>:<ts>` for an unexpected `run` exception.
+  - Delivery: send due rows in severity order (critical → warning → info), pace
+    info messages through `notify.last_info_at` + `EDZ_LITE_NOTIFY_MIN_INTERVAL`
+    (default 300 s), cap a batch at `EDZ_LITE_NOTIFY_MAX_PER_RUN` (default 10),
+    retry transient failures with backoff (FloodWait `retry_after` honoured, max
+    `EDZ_LITE_NOTIFY_MAX_ATTEMPTS` default 5), fail permanent 4xx errors
+    immediately, reset stale `sending` rows, and let `tick()` isolate every
+    producer so a notification bug can never break `run`. The entrypoint starts
+    `notify-daemon` in the background, enqueues the startup notice and ignores
+    helper failures.
+  - Two-way control (`edz_lite/control.py`, `control-bot`): Bot API long
+    polling with the offset persisted in `meta.control.update_offset`. Accept
+    commands only from the control chat, and only from group
+    administrators/creator verified with `getChatMember` (60 s cache, fail
+    closed) or user IDs in `EDZ_LITE_CONTROL_ADMIN_IDS`; Telegram's anonymous
+    group admin id `1087968824` is accepted from the same chat. Other chats,
+    bots, non-commands and commands targeted at another bot are ignored;
+    non-admins receive a denial reply. Commands: `/pause [reason]` sets
+    `meta.control.paused=1` (+ `paused_by/at/reason`, event `control.pause`);
+    `/resume` clears only the operator flag (event `control.resume`; unit-level
+    `paused` units are untouched); `/scan` sets every
+    `scan_state.next_scan_at=now`, `meta.control.scan_pending=1` and event
+    `control.scan` (cleared by `cmd_scan` with event `control.scan_cleared`);
+    `/status` is read-only; `/help` and `/start` return the command list.
+  - Pipeline cooperation: `PipelineConfig.pause_check` is consulted at run start
+    and at every unit boundary, never mid-unit; it returns `operator_pause` or
+    `scan_due`, and exceptions are swallowed. The current unit always finishes.
+    The entrypoint parks while paused and runs `scan` before the next `run`
+    when `/scan` set the pending flag.
+  - Host watchdog: `scripts/edz-lite-watchdog.py` (stdlib only) runs from the
+    templates `scripts/systemd/edz-lite-watchdog.service` + `.timer` every
+    60 s on the Docker host, reads the mode-600 env file, inspects container
+    `edz-lite`, and alerts on down/OOM (daily reminder), RestartCount /
+    StartedAt / container-ID changes, missing container, disk below
+    `EDZ_LITE_NOTIFY_DISK_MIN_GB` (default 20 GB, daily reminder) and recovery.
+    State and pending outbox live in
+    `/home/oumijia/edz-lite/watchdog-state.json`; failed sends are retried with
+    backoff; `--dry-run` neither saves state nor sends.
+  - CLI/observability: `status` adds `notifications`, `control` and
+    `recent_notifications`; new read-only `notifications`; `notify-test
+    --confirm`, `notify-startup`, `notify-summary`, `notify-dispatch`,
+    `notify-daemon`, `control-bot`; `check-senders` adds a notify preflight
+    (`getMe`, `getChat`, `getChatMember` admin warning, sends nothing).
+- **Consequence**: the operator gets deduplicated alerts and can pause, resume
+  or force a scan from the existing control group; the outbox is auditable in
+  SQLite; the three public tables, XLSX export and row history are untouched;
+  a Telegram outage delays alerts but never blocks processing; tokens are
+  never stored or printed.

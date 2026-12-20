@@ -140,6 +140,28 @@ nhật thành trạng thái cuối.
   còn lại `Khác`.
 - Lịch quét kế tiếp: đầu tháng sau (`next_scan_at`).
 
+## Thông báo vận hành, điều khiển hai chiều và watchdog máy chủ
+
+- **Outbox nội bộ**: bảng `notifications` (schema phiên bản 2) lưu mọi cảnh báo
+  với `event_key` duy nhất, sổ thử lại và trạng thái gửi. Bảng không bao giờ
+  xuất XLSX và không đụng 3 bảng công khai. Gửi qua Telegram Bot API (text
+  thuần, tiếng Việt, ~3900 ký tự, không để token trong log).
+- **Cảnh báo**: unit pause cần kiểm tra / hết lượt / lỗi bất ngờ; retry đạt
+  ngưỡng (mặc định 3 lần); gom `Errors` mới theo con trỏ; đĩa thấp mỗi ngày +
+  phục hồi; khởi động theo boot id; tổng kết định kỳ (mặc định 12 giờ); crash
+  bất ngờ khi `run`. Sự kiện chống lặp theo khóa, tin info được giãn cách.
+- **Lệnh hai chiều** từ nhóm điều khiển hiện có “OUMIJIA EDZ Control”
+  (`-1004306762566`): `/pause [lý do]`, `/resume`, `/scan`, `/status`,
+  `/help` (chỉ admin/creator nhóm, xác minh fail-closed). `/pause` hợp tác:
+  unit hiện tại chạy xong rồi pipeline dừng ở ranh giới unit kế tiếp;
+  `/resume` chỉ xóa cờ điều hành (unit pause do lỗi giữ nguyên); `/scan` đặt
+  mọi kênh nguồn đến hạn quét ngay và nhường chỗ ở ranh giới unit kế tiếp.
+- **Watchdog máy chủ** (`scripts/edz-lite-watchdog.py` + template systemd
+  timer): kiểm tra container `edz-lite` (dừng/OOM, restart, mất container) và
+  dung lượng đĩa trống trên host mỗi 60 giây, có outbox cảnh báo tự thử lại.
+- **Nguyên tắc cô lập**: lỗi thông báo, điều khiển hay watchdog không bao giờ
+  làm dừng hay thay đổi việc xử lý.
+
 ## Các pha thực hiện
 
 - **Pha 0** — Môi trường: repo sạch trên nhánh `feat/sqlite-control-pipeline`,

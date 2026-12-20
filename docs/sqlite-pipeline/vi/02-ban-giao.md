@@ -2,7 +2,11 @@
 
 ## 1. Thành phần
 
-- `edz_lite/` — gói pipeline (CLI `python -m edz_lite`).
+- `edz_lite/` — gói pipeline (CLI `python -m edz_lite`), gồm `notify.py`
+  (outbox cảnh báo + gửi Bot API) và `control.py` (hai chiều `/pause`
+  `/resume` `/scan` `/status`).
+- `scripts/edz-lite-watchdog.py` + `scripts/systemd/edz-lite-watchdog.service`
+  và `.timer` — watchdog host (chỉ stdlib) theo dõi container và đĩa trống.
 - `tests/` — bộ test của `edz_lite` (tên file có tiền tố riêng, không đụng bộ
   test legacy `edzbot`).
 - `edzbot/` — mã legacy, **không sửa đổi** trong công việc này.
@@ -38,6 +42,24 @@ export EDZ_LITE_EDZSPLIT=/home/oumijia/edz-lite/bin/edzsplit
 | `EDZ_LITE_SEND_DELAY` | Nghỉ giữa các lần gửi trên mỗi làn (mặc định entrypoint: 0.5 giây) |
 | `EDZ_LITE_PARALLEL_POSTS` | Số làn đăng song song trong unit (mặc định 4, bị chặn bởi số sender) |
 | `EDZ_LITE_SLEEP_IDLE` / `EDZ_LITE_SLEEP_ERROR` | Giây nghỉ của entrypoint khi hết việc / khi lỗi hoặc có unit `paused` |
+| `EDZ_LITE_SLEEP_OPERATOR_PAUSE` | Giây nghỉ của entrypoint khi đang `/pause` (mặc định 5) |
+| `EDZ_LITE_NOTIFY_INTERVAL` | Chu kỳ poll của `notify-daemon` (mặc định 15 giây) |
+| `EDZ_LITE_NOTIFY_ENABLED` | Bật cảnh báo vận hành (mặc định true) |
+| `EDZ_LITE_NOTIFY_CHAT_ID` | Chat nhận cảnh báo (mặc định `-1004306762566`, nhóm “OUMIJIA EDZ Control”) |
+| `EDZ_LITE_NOTIFY_TOKEN` | Token bot gửi cảnh báo; thiếu thì dùng `TG_SENDER_4_TOKEN`, rồi `TG_SENDER_1_TOKEN` |
+| `EDZ_LITE_NOTIFY_SUMMARY_HOURS` | Chu kỳ tổng kết (giờ, mặc định 12) |
+| `EDZ_LITE_NOTIFY_RETRY_THRESHOLD` | Cảnh báo `unit.retry_wait` từ lần thử này (mặc định 3) |
+| `EDZ_LITE_NOTIFY_DISK_MIN_GB` | Ngưỡng cảnh báo đĩa thấp (GB, mặc định 20) |
+| `EDZ_LITE_NOTIFY_DISK_PATH` | Đường dẫn kiểm tra dung lượng (mặc định `EDZ_LITE_DATA`) |
+| `EDZ_LITE_NOTIFY_MIN_INTERVAL` | Khoảng cách tối thiểu giữa tin info (giây, mặc định 300) |
+| `EDZ_LITE_NOTIFY_MAX_PER_RUN` | Tối đa thông báo gửi mỗi lượt dispatch (mặc định 10) |
+| `EDZ_LITE_NOTIFY_BACKLOG` | `1` = cảnh báo cả `Errors` cũ lần đầu (mặc định 0 = chỉ đặt con trỏ) |
+| `EDZ_LITE_NOTIFY_MAX_ATTEMPTS` | Số lần thử gửi tối đa trước khi đánh failed (mặc định 5) |
+| `EDZ_LITE_CONTROL_ENABLED` | Bật bot điều khiển hai chiều (mặc định true) |
+| `EDZ_LITE_CONTROL_CHAT_ID` | Chat điều khiển (fallback: chat thông báo; mặc định `-1004306762566`) |
+| `EDZ_LITE_CONTROL_TOKEN` | Token bot điều khiển (fallback: token thông báo, `TG_SENDER_4_TOKEN`, `TG_SENDER_1_TOKEN`) |
+| `EDZ_LITE_CONTROL_ADMIN_IDS` | Tùy chọn: danh sách user ID admin bổ sung, cách nhau bằng dấu phẩy; admin/creator nhóm được xác minh bằng `getChatMember` |
+| `EDZ_LITE_CONTROL_POLL_TIMEOUT` | Timeout long-poll Bot API (giây, mặc định 25) |
 | `TG_API_ID` / `TG_API_HASH` | Thông tin Telethon cho reader (chỉ live, không bao giờ in ra) |
 | `TG_SESSION` | Session Telethon user riêng cho reader (tải, quét, tra cứu kênh đích) |
 | `TG_SENDER_COUNT` | Số bot gửi (0 hoặc bỏ trống = đăng tuần tự bằng reader như cũ) |
@@ -60,7 +82,14 @@ python -m edz_lite preview --db <sqlite> [--limit N]
 python -m edz_lite status --db <sqlite>
 python -m edz_lite duplicates --db <sqlite> [--unit UNIT_KEY] [--limit N]
 python -m edz_lite check-tools [--sevenzip P] [--edzsplit P]
-python -m edz_lite check-senders                                 # kiểm tra reader + bot + kênh đích, không gửi
+python -m edz_lite check-senders                                 # kiểm tra reader + bot + kênh đích + preflight thông báo, không gửi
+python -m edz_lite notifications --db <sqlite> [--state S] [--limit N]
+python -m edz_lite notify-test --confirm                         # gửi tin thử thật vào nhóm điều khiển
+python -m edz_lite notify-startup --db <sqlite> [--boot-id ID]
+python -m edz_lite notify-summary --db <sqlite> [--scheduled]
+python -m edz_lite notify-dispatch --db <sqlite> [--limit N]
+python -m edz_lite notify-daemon --db <sqlite> [--interval S] [--once]
+python -m edz_lite control-bot --db <sqlite> [--once]
 python -m edz_lite scan --db <sqlite> (--preview | --live) [--data-dir D]
 python -m edz_lite run --db <sqlite> --data-dir D --live [--limit N]
                    [--retry-paused] [--max-attempts N]
@@ -83,7 +112,15 @@ Bảng công khai (xuất ra XLSX, đúng thứ tự cột của workbook gốc)
 - `errors` (khóa chính `stt`)
 
 Bảng nội bộ: `meta`, `upload_keys`, `duplicate_parts`, `units`, `unit_members`,
-`origin_items`, `output_parts`, `error_links`, `scan_state`, `events`.
+`origin_items`, `output_parts`, `error_links`, `scan_state`, `events`,
+`notifications`.
+
+- `notifications(id, event_key UNIQUE, category, severity, unit_key, subject,
+  body, state, attempts, next_attempt_at, last_error, created_at, updated_at,
+  sent_at, sent_message_id)` — outbox cảnh báo nội bộ (schema phiên bản 2).
+  `state` là `pending/sending/sent/failed`; không bao giờ xuất XLSX, không
+  thuộc `downloads`/`uploads`/`errors`. Xem bằng `python -m edz_lite
+  notifications` hoặc khóa `notifications` trong `status`.
 
 - `duplicate_parts(id, unit_key, part_name, part_name_norm, source_file,
   size_bytes, matched_upload_stt, matched_message_id, detected_at)` — nhật ký
@@ -189,7 +226,30 @@ EDZ_LITE_7Z=/tools/p7zip/7z
 EDZ_LITE_EDZSPLIT=/tools/bin/edzsplit
 EDZ_LITE_SEND_DELAY=0.5
 EDZ_LITE_PARALLEL_POSTS=4
+EDZ_LITE_SLEEP_OPERATOR_PAUSE=5
+EDZ_LITE_NOTIFY_INTERVAL=15
+# Cảnh báo + điều khiển hai chiều (mặc định dùng token Bot 4 và nhóm điều khiển)
+EDZ_LITE_NOTIFY_ENABLED=true
+EDZ_LITE_NOTIFY_CHAT_ID=-1004306762566
+EDZ_LITE_NOTIFY_TOKEN=
+EDZ_LITE_NOTIFY_SUMMARY_HOURS=12
+EDZ_LITE_NOTIFY_RETRY_THRESHOLD=3
+EDZ_LITE_NOTIFY_DISK_MIN_GB=20
+EDZ_LITE_NOTIFY_MIN_INTERVAL=300
+EDZ_LITE_NOTIFY_MAX_PER_RUN=10
+EDZ_LITE_NOTIFY_BACKLOG=0
+EDZ_LITE_NOTIFY_MAX_ATTEMPTS=5
+EDZ_LITE_NOTIFY_DISK_PATH=/data
+EDZ_LITE_CONTROL_ENABLED=true
+EDZ_LITE_CONTROL_CHAT_ID=-1004306762566
+EDZ_LITE_CONTROL_TOKEN=
+EDZ_LITE_CONTROL_ADMIN_IDS=
+EDZ_LITE_CONTROL_POLL_TIMEOUT=25
 ```
+
+Để trống `EDZ_LITE_NOTIFY_TOKEN` / `EDZ_LITE_CONTROL_TOKEN` sẽ dùng lại
+`TG_SENDER_4_TOKEN` (rồi `TG_SENDER_1_TOKEN`). `.env.example` có cùng khối
+edz_lite với bí mật để trống.
 
 Bốn file session bot đặt trong `/home/oumijia/edz-lite/data/senders/` (thư mục
 quyền 700, file quyền 600, chủ `1000:1000`, mount vào `/data/senders`). Không
@@ -217,12 +277,16 @@ docker run --rm --user 1000:1000 \
   --entrypoint python oumijia/edz-lite:dev -m edz_lite check-senders
 ```
 
-Entrypoint (`scripts/edz-lite-entrypoint.sh`) lặp: quét nguồn khi đến hạn
-(hàng tháng) → `run --live --send-delay "$EDZ_LITE_SEND_DELAY"
---parallel-posts "$EDZ_LITE_PARALLEL_POSTS"` → nghỉ. Unit `paused` làm vòng lặp
-backoff. Trước khi build image mới, gắn tag rollback cho image đang chạy
-(ví dụ `oumijia/edz-lite:rollback-<commit>-<ngày>`) để có thể tạo lại container
-cũ khi cần.
+Entrypoint (`scripts/edz-lite-entrypoint.sh`) mở DB một lần (nâng schema cộng
+thêm lên phiên bản 2), chạy nền `notify-daemon` và `control-bot`, xếp thông
+báo khởi động, rồi lặp: nghỉ khi `control.paused=1` → quét nguồn khi đến hạn
+(hàng tháng, hoặc ngay khi `/scan` đặt `control.scan_pending=1`) → `run --live
+--send-delay "$EDZ_LITE_SEND_DELAY" --parallel-posts
+"$EDZ_LITE_PARALLEL_POSTS"` → nghỉ. Unit `paused` làm vòng lặp backoff. Lỗi
+của helper/thông báo được ghi log và không bao giờ làm dừng vòng lặp. Trước
+khi build image mới, gắn tag rollback cho image đang chạy (ví dụ
+`oumijia/edz-lite:rollback-<commit>-<ngày>`) để có thể tạo lại container cũ
+khi cần.
 
 Chuyển giao: dừng container cũ nhưng **giữ lại** để rollback.
 
@@ -235,6 +299,76 @@ docker stop edz-lite
 ```
 
 Không chạy hai pipeline cùng lúc: cả hai đăng lên cùng kênh đích.
+
+### 6.6 Cảnh báo, điều khiển hai chiều và watchdog máy chủ
+
+**Người vận hành nhận gì** (tiếng Việt, text thuần, ≤3900 ký tự, nhóm điều
+khiển `-1004306762566`):
+
+- critical: unit pause cần kiểm tra (kèm gợi ý `resolve-part`), hết lượt thử,
+  lỗi unit bất ngờ, đĩa thấp (nhắc lại mỗi ngày UTC), container dừng/OOM, run
+  crash.
+- warning: `unit.retry_wait` khi số lần thử đạt `EDZ_LITE_NOTIFY_RETRY_THRESHOLD`
+  (mặc định 3), gom `Errors` mới, container restart/tạo lại/mất, đĩa thấp do
+  watchdog báo.
+- info: khởi động (mỗi boot id một lần), tổng kết định kỳ (mặc định 12 giờ;
+  lần chạy đầu chỉ đặt mốc), phục hồi đĩa/container.
+
+Sự kiện chống lặp bằng `event_key` trong `notifications`; tin info được giãn
+cách bởi `EDZ_LITE_NOTIFY_MIN_INTERVAL`. Tin gửi lỗi nằm lại trong outbox và
+thử lại có backoff — Telegram lỗi không bao giờ chặn pipeline.
+
+**Lệnh hai chiều** (chỉ trong chat điều khiển, chỉ admin/creator nhóm được
+`getChatMember` xác minh, hoặc ID trong `EDZ_LITE_CONTROL_ADMIN_IDS`; còn lại
+bị từ chối):
+
+| Lệnh | Tác dụng |
+| --- | --- |
+| `/pause [lý do]` | Đặt `meta.control.paused=1`; unit hiện tại chạy xong rồi pipeline dừng ở ranh giới unit kế tiếp. Ghi sự kiện `control.pause`. |
+| `/resume` | Xóa cờ pause điều hành (`control.resume`). Unit `paused` do lỗi/hết lượt vẫn giữ nguyên, cần `run --retry-paused` / `resolve-part` như cũ. |
+| `/scan` | Đặt mọi `scan_state.next_scan_at=now` và `meta.control.scan_pending=1` (`control.scan`); runner nhường chỗ ở ranh giới unit kế tiếp, entrypoint quét rồi chạy tiếp. |
+| `/status` | Tóm tắt chỉ đọc: hàng đợi, số posted/duplicate/errors, trạng thái part, pause điều hành, unit paused, số thông báo, lần quét gần nhất. |
+| `/help`, `/start` | Danh sách lệnh. |
+
+**Kiểm tra cấu hình và gửi tin thử**:
+
+```bash
+# Preflight (reader, 4 bot, kênh đích, notify getMe/getChat/getChatMember, tóm tắt control)
+docker run --rm --user 1000:1000 \
+  --env-file /home/oumijia/edz-lite/edz-lite.env \
+  -v /home/oumijia/edz-lite/data:/data \
+  --entrypoint python oumijia/edz-lite:dev -m edz_lite check-senders
+
+# Gửi tin thử thật (cần --confirm; gửi một tin [TEST])
+docker exec edz-lite python -m edz_lite notify-test --confirm
+
+# Xem outbox và phần điều khiển
+docker exec edz-lite python -m edz_lite status --db /data/control.sqlite3
+docker exec edz-lite python -m edz_lite notifications --db /data/control.sqlite3 --limit 20
+```
+
+**Watchdog máy chủ** (`scripts/edz-lite-watchdog.py`, chỉ stdlib, chạy ngoài
+container):
+
+```bash
+# Dry-run: xem container + đĩa, in JSON, không gửi và không ghi state
+/usr/bin/python3 /home/oumijia/edz-lite/repo/scripts/edz-lite-watchdog.py --dry-run
+
+# Cài timer 60 giây từ template trong repo
+sudo cp /home/oumijia/edz-lite/repo/scripts/systemd/edz-lite-watchdog.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now edz-lite-watchdog.timer
+systemctl list-timers edz-lite-watchdog.timer --no-pager
+journalctl -u edz-lite-watchdog.service -n 20 --no-pager
+```
+
+Watchdog đọc token/chat/ngưỡng từ `/home/oumijia/edz-lite/edz-lite.env` (không
+bao giờ in ra) và giữ state JSON + outbox cảnh báo thử lại ở
+`/home/oumijia/edz-lite/watchdog-state.json` (quyền 600, cạnh file env). Nó
+cảnh báo khi container `edz-lite` dừng hoặc bị OOM, khi `RestartCount`,
+`StartedAt` hoặc container ID đổi, khi mất container, khi dung lượng trống của
+`/home/oumijia/edz-lite/data` xuống dưới `EDZ_LITE_NOTIFY_DISK_MIN_GB` (nhắc
+mỗi ngày), và khi phục hồi.
 
 ## 7. Sự cố và phục hồi
 
@@ -273,6 +407,18 @@ python -m edz_lite resolve-part --db "$DB" --data-dir /home/oumijia/edz-lite/dat
     --part-id <id> --action retry
 ```
 
+### Pause điều hành / quét cưỡng bức / cảnh báo watchdog
+
+- `/pause` hợp tác: để unit hiện tại chạy xong. Khi `meta.control.paused=1`
+  entrypoint nghỉ; `/resume` chỉ xóa cờ đó. Unit `paused` vẫn chặn hàng đợi và
+  phải xử lý bằng `resolve-part` hoặc `run --retry-paused`.
+- `/scan` chỉ đặt cursor đến hạn và cờ chờ; có hiệu lực ở ranh giới unit kế
+  tiếp. Entrypoint chạy `scan --live` trước rồi mới `run`.
+- Nếu nhóm điều khiển báo container `edz-lite` dừng hoặc đĩa thấp: kiểm tra
+  `docker ps -a`, `docker logs --tail 100 edz-lite`,
+  `journalctl -u edz-lite-watchdog.service -n 20` và file state JSON;
+  watchdog sẽ thử lại cảnh báo chưa gửi ở các tick sau.
+
 ## 8. Những điều tuyệt đối không làm
 
 - Không sửa/xóa `/data/state-v2.sqlite3` hay service production.
@@ -283,3 +429,6 @@ python -m edz_lite resolve-part --db "$DB" --data-dir /home/oumijia/edz-lite/dat
 - Không ghi part trùng vào `Uploads` hay thêm sheet XLSX; chỉ dùng
   `duplicate_parts`.
 - Không sửa tay `Downloads` cũ trong DB (chỉ nối thêm qua scan).
+- Không đưa bot token, API hash hay đường dẫn session vào repo, log, SQLite
+  hay tin thông báo/điều khiển; notifier tự che bí mật và
+  `notifications`/`events`/`meta` không lưu bí mật.

@@ -4,7 +4,7 @@ Public tables:
   downloads, uploads, errors  -> exported 1:1 to the three XLSX sheets.
 Internal tables:
   meta, upload_keys, duplicate_parts, units, unit_members, origin_items,
-  output_parts, error_links, scan_state, events.
+  output_parts, error_links, scan_state, events, notifications.
 
 All writes are explicit transactions (``BEGIN IMMEDIATE``).  Helper functions
 such as ``insert_upload`` never open their own transaction; callers compose
@@ -198,6 +198,29 @@ CREATE TABLE IF NOT EXISTS events (
     detail TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_events_unit ON events(unit_key, id);
+
+-- Internal: operator notifications outbox.  Never exported to XLSX and never
+-- part of the public Downloads/Uploads/Errors contract.
+CREATE TABLE IF NOT EXISTS notifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_key TEXT NOT NULL UNIQUE,
+    category TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    unit_key TEXT,
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at REAL,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    sent_at TEXT,
+    sent_message_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_notifications_due
+    ON notifications(state, next_attempt_at, id);
+CREATE INDEX IF NOT EXISTS idx_notifications_state ON notifications(state, id);
 """
 
 

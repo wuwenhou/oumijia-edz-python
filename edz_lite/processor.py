@@ -73,6 +73,11 @@ class PipelineConfig:
     max_files: int = 200_000
     max_unpack_bytes: int = 500 * 1024 * 1024 * 1024
     max_parallel_posts: int = 1
+    # Optional cooperative yield hook checked at unit boundaries (before a
+    # new unit starts).  Returns a stop reason string (e.g. "operator_pause",
+    # "scan_due") to stop cleanly, or a falsy value to keep processing.  The
+    # current unit always finishes before the hook is honoured again.
+    pause_check: Callable[[], Any] | None = None
 
     def now_ts(self) -> float:
         return float(self.now_fn())
@@ -173,12 +178,35 @@ class Pipeline:
     # ------------------------------------------------------------------
     # Public runner
     # ------------------------------------------------------------------
+    def _pause_reason(self) -> str | None:
+        """Evaluate the optional operator yield hook without ever raising."""
+        checker = self.cfg.pause_check
+        if checker is None:
+            return None
+        try:
+            value = checker()
+        except Exception:
+            return None
+        if not value:
+            return None
+        return value if isinstance(value, str) else "operator_pause"
+
     def run(self, *, limit: int | None = None, retry_paused: bool = False) -> RunReport:
         report = RunReport(started_at=dbm.utc_now_str(self.cfg.now_ts()))
+        reason = self._pause_reason()
+        if reason:
+            report.stop_reason = reason
+            report.finished_at = dbm.utc_now_str(self.cfg.now_ts())
+            report.queue = planner.queue_summary(self.conn)
+            return report
         if retry_paused:
             planner.reset_paused_units(self.conn)
         processed = 0
         while limit is None or processed < limit:
+            reason = self._pause_reason()
+            if reason:
+                report.stop_reason = reason
+                break
             unit = planner.first_open_unit(self.conn)
             if unit is None:
                 report.stop_reason = "queue_empty"

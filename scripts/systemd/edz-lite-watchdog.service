@@ -1,0 +1,24 @@
+[Unit]
+Description=OUMIJIA EDZ Lite host watchdog (container + disk alerts)
+Documentation=file:///home/oumijia/edz-lite/repo/docs/sqlite-pipeline/README.md
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=oumijia
+Group=oumijia
+WorkingDirectory=/home/oumijia/edz-lite/repo
+ExecStart=/usr/bin/python3 /home/oumijia/edz-lite/repo/scripts/edz-lite-watchdog.py --container edz-lite --env-file /home/oumijia/edz-lite/edz-lite.env --state-file /home/oumijia/edz-lite/watchdog-state.json --disk-path /home/oumijia/edz-lite/data
+TimeoutStartSec=45
+# Never log the env file or tokens; state file is kept next to the env file.
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/home/oumijia/edz-lite
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

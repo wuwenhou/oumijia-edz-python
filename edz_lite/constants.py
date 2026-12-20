@@ -5,7 +5,7 @@ Order matters: the exporter writes the same sheet names and column order.
 """
 from __future__ import annotations
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SHEET_DOWNLOADS = "Downloads"
 SHEET_UPLOADS = "Uploads"
@@ -117,6 +117,9 @@ OVERSIZED_SETS = frozenset(
 
 # Destination channel: "Eplan EDZ Data Portal".
 DEST_CHAT_ID = -1004349174061
+
+# Operator control group ("OUMIJIA EDZ Control") used for alerts and commands.
+CONTROL_CHAT_ID = -1004306762566
 
 # Source channels confirmed in the control workbook.
 SOURCE_CHANNELS = [

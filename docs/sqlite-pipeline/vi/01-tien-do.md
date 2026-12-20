@@ -10,7 +10,7 @@ Draft PR: [#16](https://github.com/wuwenhou/oumijia-edz-python/pull/16)
 | Hạng mục | Trạng thái |
 | --- | --- |
 | Mã nguồn `edz_lite` | Hoàn tất, đã chạy được trên máy chủ |
-| Bộ test `edz_lite` | 123 passed, 8 skipped trên máy chủ (test workbook thật có gate; toàn repo 232 passed, 1 lỗi legacy có sẵn) |
+| Bộ test `edz_lite` | 178 passed, 1 skipped trên máy chủ (test workbook thật có gate; toàn repo 287 passed, 1 skipped, 1 lỗi legacy có sẵn) |
 | Test legacy `edzbot` | Không hồi quy; 1 lỗi có sẵn (xem bên dưới) |
 | Pha 0: import / reconcile / export / plan / preview / status | Hoàn tất trên dữ liệu thật |
 | Chạy live Telegram | `row:1` (1.008 part) + `row:2` (161 part trùng) xong; container `edz-lite` đang chạy production với 4 bot đăng song song; `duplicate_parts` đã backfill 500 dòng |
@@ -44,12 +44,12 @@ Workbook `SQ_Lite_EDZ_2026-12-19.xlsx`
 
 - Gói `edz_lite/`: `constants`, `names`, `db`, `excel`, `tools`, `planner`,
   `transport`, `telethon_transport`, `sender_pool`, `scanner`, `processor`,
-  `cli`, `__main__`.
+  `notify`, `control`, `cli`, `__main__`.
 - Test: `test_names`, `test_db_schema`, `test_excel_roundtrip`, `test_planner`,
   `test_processor`, `test_sender_pool`, `test_scanner`, `test_tools`,
-  `test_tools_integration`, `test_cli`, fixtures `synthetic-two-parts.b64`
-  (EDZ 2 phần tổng hợp do `edzsplit selftest` tạo, lưu base64 vì thư mục tạm
-  của selftest tự xóa).
+  `test_tools_integration`, `test_notify`, `test_control`, `test_watchdog`,
+  `test_cli`, fixtures `synthetic-two-parts.b64` (EDZ 2 phần tổng hợp do
+  `edzsplit selftest` tạo, lưu base64 vì thư mục tạm của selftest tự xóa).
 
 ### Pha 0 — chạy khô trên dữ liệu thật (2026-12-19)
 
@@ -140,8 +140,55 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
   đích fail-closed theo caption SHA-256 + kích thước; chính sách delay/rate
   theo lịch.
 - Lưu ý: container đang chạy vẫn là image build lúc 02:43 UTC (có 4 làn song
-  song, chưa có xử lý xen kẽ); `row:3` vẫn đang tải (~0,8 GB lúc 03:05 UTC).
-  Cần build lại image + tạo lại container sau khi `row:3` xong để dùng bản mới.
+  song, chưa có xử lý xen kẽ); `row:3` vẫn đang xử lý. Cần build lại image +
+  tạo lại container sau khi `row:3` xong để dùng bản mới.
+
+### Thông báo vận hành, điều khiển hai chiều, watchdog máy chủ (2026-12-20)
+
+- `edz_lite/notify.py`: outbox nội bộ trong SQLite (bảng `notifications`,
+  `SCHEMA_VERSION=2`) + gửi Bot API bằng thư viện chuẩn (text thuần, ≤3900 ký
+  tự, che bí mật). Nguồn cảnh báo: pause/cần kiểm tra, hết lượt, lỗi bất ngờ,
+  retry đến ngưỡng, gom `Errors` mới theo con trỏ, đĩa thấp/phục hồi, khởi
+  động theo boot id, tổng kết định kỳ (lần đầu đặt mốc), crash khi `run`. Thử
+  lại có backoff, lỗi 4xx vĩnh viễn đánh failed ngay, reset dòng `sending` kẹt,
+  giãn tin info, `tick()` cô lập từng nguồn.
+- `edz_lite/control.py`: `control-bot` hai chiều cho nhóm điều khiển “OUMIJIA
+  EDZ Control” (`-1004306762566`, token fallback `EDZ_LITE_CONTROL_TOKEN` →
+  token thông báo → Bot 4 → Bot 1): `/pause [lý do]`, `/resume`, `/scan`,
+  `/status`, `/help`/`/start`. Xác minh admin/creator bằng `getChatMember`
+  (fail closed, cache 60 giây) hoặc `EDZ_LITE_CONTROL_ADMIN_IDS`; chấp nhận
+  admin ẩn danh; offset lưu ở meta; người không phải admin nhận tin từ chối;
+  bỏ qua chat khác, bot khác và lệnh gửi cho bot khác.
+- Móc nối pipeline: `PipelineConfig.pause_check` kiểm tra lúc bắt đầu `run` và
+  ở mỗi ranh giới unit; dừng với `operator_pause` hoặc `scan_due` chỉ sau khi
+  unit hiện tại chạy xong; lỗi bị bỏ qua; `/resume` không bao giờ bỏ pause của
+  unit do lỗi.
+- Entrypoint: khởi tạo schema cộng thêm, chạy nền `notify-daemon` +
+  `control-bot`, thông báo khởi động, vòng nghỉ khi `control.paused=1`, quét
+  ngay khi `/scan` đặt `control.scan_pending=1`.
+- CLI: `notifications`, `notify-test --confirm`, `notify-startup`,
+  `notify-summary`, `notify-dispatch`, `notify-daemon`, `control-bot`; `status`
+  thêm `notifications`, `control`, `recent_notifications`; `check-senders` thêm
+  preflight thông báo (`getMe`/`getChat`/`getChatMember` cảnh báo quyền admin,
+  không gửi tin).
+- Watchdog máy chủ `scripts/edz-lite-watchdog.py` (chỉ stdlib) + template
+  `scripts/systemd/edz-lite-watchdog.service` và `.timer` (mỗi 60 giây):
+  container dừng/OOM (nhắc mỗi ngày), RestartCount/StartedAt/container ID thay
+  đổi, mất container, đĩa dưới ngưỡng (mặc định 20 GB, nhắc mỗi ngày), phục
+  hồi. State JSON + outbox thử lại ở
+  `/home/oumijia/edz-lite/watchdog-state.json`; `--dry-run` không ghi, không
+  gửi.
+- Test: mới `tests/test_notify.py`, `tests/test_control.py`,
+  `tests/test_watchdog.py`; bổ sung `test_db_schema.py` (schema v2 + bảng
+  outbox), `test_cli.py` (lệnh/status mới), `test_processor.py`
+  (`pause_check` đầu run/giữa unit, lỗi bị bỏ qua).
+- Test máy chủ: `178 passed, 1 skipped` (các file `edz_lite`); toàn repo
+  `287 passed, 1 skipped`, chỉ còn 1 lỗi legacy có sẵn. Test local (không có
+  binary công cụ): `171 passed, 8 skipped`.
+- Chưa triển khai: container đang chạy vẫn là image 02:43 UTC; các khóa
+  `EDZ_LITE_NOTIFY_*` / `EDZ_LITE_CONTROL_*` chưa có trong
+  `/home/oumijia/edz-lite/edz-lite.env`; timer watchdog chưa cài. Triển khai
+  sau khi `row:3` xong (xem bước tiếp theo).
 
 ## Lỗi có sẵn, không liên quan
 
@@ -152,11 +199,18 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
 
 ## Đang chờ / bước tiếp theo
 
-1. Theo dõi `row:3` chạy hết với 4 làn: xác nhận tốc độ, không có part kẹt
-   `posting`, không sinh `Errors`, `Uploads`/`duplicate_parts` tăng đúng.
-2. Sau khi `row:3` xong (không cắt ngang lúc đang tải): build lại image
-   `oumijia/edz-lite:dev` + tạo lại container để chạy bản xử lý xen kẽ; xác
-   nhận 4 làn song song trên unit kế tiếp.
+1. Theo dõi `row:3` chạy hết: xác nhận tốc độ, không có part kẹt `posting`,
+   không sinh `Errors`, `Uploads`/`duplicate_parts` tăng đúng.
+2. Sau khi `row:3` xong (không cắt ngang unit): gắn tag rollback cho image đang
+   chạy, build lại `oumijia/edz-lite:dev`, thêm khóa thông báo/điều khiển vào
+   file env quyền 600, tạo lại container `edz-lite`, rồi kiểm tra: log
+   `run start (parallel_posts=4 send_delay=0.5)`, cảnh báo khởi động trong
+   nhóm điều khiển, `posting` ≤ 4, xử lý xen kẽ ở unit kế tiếp, không kẹt dòng
+   hay sinh `Errors` mới; sau đó chạy `check-senders`, `notify-test --confirm`,
+   smoke test điều khiển (`/status`, `/pause`, `/resume`, `/scan`) và cài/bật
+   `edz-lite-watchdog.timer`.
 3. Xuất workbook cập nhật sau khi sao lưu bản gốc; giữ `edz-v2-production`
    dừng để rollback đến khi chủ dự án xác nhận.
-4. Cân nhắc xoay vòng sudo password đã từng trao đổi trong chat.
+4. Kết nối Tool Oumijia (add-in EPLAN) để tải file EDZ từ kênh thư viện
+   Telegram (đang thiết kế; xem repo Tool Oumijia).
+5. Cân nhắc xoay vòng sudo password đã từng trao đổi trong chat.

@@ -148,6 +148,30 @@ the final status when the unit is cleaned up.
   case-insensitive), otherwise `Khác`.
 - Next scan time: first day of next month (`next_scan_at`).
 
+## Operator notifications, two-way control and host watchdog
+
+- **Internal outbox**: `notifications` (schema version 2) stores every alert
+  with a unique `event_key`, retry bookkeeping and delivery status. It is never
+  exported to XLSX and never touches the three public tables. Delivery uses the
+  Telegram Bot API (plain text, Vietnamese, ~3900 chars, no token in logs).
+- **Alerts**: unit paused for manual review / exhausted / unexpected error;
+  retry wait once attempts reach the threshold (default 3); new `Errors` digest
+  with cursor; low disk once per day + recovery; startup per boot id; periodic
+  summary (default 12 h); unexpected run crash. Events are deduplicated by key
+  and info messages are paced.
+- **Two-way commands** from the existing control group “OUMIJIA EDZ Control”
+  (`-1004306762566`): `/pause [reason]`, `/resume`, `/scan`, `/status`,
+  `/help` (group admins/creator only, verified fail-closed). `/pause` is
+  cooperative: the current unit finishes and the pipeline stops at the next
+  unit boundary; `/resume` clears only the operator flag (unit-level error
+  pauses stay); `/scan` makes all source chats due immediately and yields at
+  the next unit boundary.
+- **Host watchdog** (`scripts/edz-lite-watchdog.py` + systemd timer templates):
+  checks container `edz-lite` (down/OOM, restart, missing) and free disk on the
+  host every 60 s, with its own retrying alert outbox.
+- **Isolation rule**: notification, control and watchdog failures never stop or
+  alter processing.
+
 ## Phases
 
 - **Phase 0** — Environment: clean repo on `feat/sqlite-control-pipeline`,

@@ -10,7 +10,7 @@ Draft PR: [#16](https://github.com/wuwenhou/oumijia-edz-python/pull/16)
 | Item | Status |
 | --- | --- |
 | `edz_lite` source | Complete, runs on the server |
-| `edz_lite` test suite | 123 passed, 8 skipped on the server (gated real-workbook test; whole repo 232 passed, 1 pre-existing legacy failure) |
+| `edz_lite` test suite | 178 passed, 1 skipped on the server (gated real-workbook test; whole repo 287 passed, 1 skipped, 1 pre-existing legacy failure) |
 | Legacy `edzbot` tests | No regression; 1 pre-existing failure (see below) |
 | Phase 0: import / reconcile / export / plan / preview / status | Done on real data |
 | Live Telegram run | `row:1` (1,008 parts) and `row:2` (161 duplicate parts) done; container `edz-lite` running on production with 4 parallel sender bots; `duplicate_parts` backfilled with 500 rows |
@@ -44,13 +44,13 @@ Workbook `SQ_Lite_EDZ_2026-12-19.xlsx`
 
 - `edz_lite/` package: `constants`, `names`, `db`, `excel`, `tools`,
   `planner`, `transport`, `telethon_transport`, `sender_pool`, `scanner`,
-  `processor`, `cli`, `__main__`.
+  `processor`, `notify`, `control`, `cli`, `__main__`.
 - Tests: `test_names`, `test_db_schema`, `test_excel_roundtrip`,
   `test_planner`, `test_processor`, `test_sender_pool`, `test_scanner`,
-  `test_tools`, `test_tools_integration`, `test_cli`, fixture
-  `synthetic-two-parts.b64` (a synthetic two-part EDZ produced by
-  `edzsplit selftest`, stored as base64 because the selftest temp directory is
-  deleted).
+  `test_tools`, `test_tools_integration`, `test_notify`, `test_control`,
+  `test_watchdog`, `test_cli`, fixture `synthetic-two-parts.b64` (a synthetic
+  two-part EDZ produced by `edzsplit selftest`, stored as base64 because the
+  selftest temp directory is deleted).
 
 ### Phase 0 — dry run on real data (2026-12-19)
 
@@ -144,9 +144,56 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
   cooldown; fail-closed destination reconciliation by SHA-256 caption + size;
   scheduled delay/rate policy.
 - Note: the running container is still the image built at 02:43 UTC (4 lanes,
-  without interleaved processing); `row:3` is still downloading (~0.8 GB at
-  03:05 UTC). Rebuild the image and recreate the container after `row:3`
-  finishes to deploy the new behaviour.
+  without interleaved processing); `row:3` is still processing. Rebuild the
+  image and recreate the container after `row:3` finishes to deploy the new
+  behaviour.
+
+### Operator notifications, two-way control, host watchdog (2026-12-20)
+
+- `edz_lite/notify.py`: internal SQLite outbox (`notifications` table,
+  `SCHEMA_VERSION=2`) + stdlib Bot API sender (plain text, ≤3900 chars, secret
+  redaction). Producers: pause/manual-review, exhausted, unexpected error,
+  retry at threshold, new-`Errors` digest with cursor, disk low/recovered,
+  startup per boot id, periodic summary (first call sets the baseline), run
+  crash. Retry with backoff, permanent 4xx fail immediately, stale `sending`
+  rows reset, info messages paced, `tick()` isolates every producer.
+- `edz_lite/control.py`: two-way `control-bot` for the control group “OUMIJIA
+  EDZ Control” (`-1004306762566`, token fallback `EDZ_LITE_CONTROL_TOKEN` →
+  notify token → Bot 4 → Bot 1): `/pause [reason]`, `/resume`, `/scan`,
+  `/status`, `/help`/`/start`. Admin/creator verification via `getChatMember`
+  (fail closed, 60 s cache) or `EDZ_LITE_CONTROL_ADMIN_IDS`; anonymous group
+  admin accepted; update offset persisted in meta; non-admins get a denial
+  reply; other chats, bots and commands targeted at another bot are ignored.
+- Pipeline hook: `PipelineConfig.pause_check` consulted at run start and at
+  every unit boundary; stops with `operator_pause` or `scan_due` only after the
+  current unit finishes; exceptions swallowed; `/resume` never unpauses a
+  unit-level error pause.
+- Entrypoint: additive schema init, background `notify-daemon` + `control-bot`,
+  startup notification, parking loop while `control.paused=1`, immediate scan
+  when `/scan` set `control.scan_pending=1`.
+- CLI: `notifications`, `notify-test --confirm`, `notify-startup`,
+  `notify-summary`, `notify-dispatch`, `notify-daemon`, `control-bot`; `status`
+  adds `notifications`, `control` and `recent_notifications`; `check-senders`
+  adds a notify preflight (`getMe`/`getChat`/`getChatMember` admin warning, no
+  message sent).
+- Host watchdog `scripts/edz-lite-watchdog.py` (stdlib only) + templates
+  `scripts/systemd/edz-lite-watchdog.service` and `.timer` (every 60 s):
+  container down/OOM (daily reminder), RestartCount/StartedAt/container-ID
+  change, missing container, disk below threshold (default 20 GB, daily
+  reminder), recovery. JSON state + retrying outbox in
+  `/home/oumijia/edz-lite/watchdog-state.json`; `--dry-run` neither saves nor
+  sends.
+- Tests: new `tests/test_notify.py`, `tests/test_control.py`,
+  `tests/test_watchdog.py`; extended `test_db_schema.py` (schema v2 + outbox
+  table), `test_cli.py` (new commands/status), `test_processor.py`
+  (`pause_check` at start/between units, exceptions swallowed).
+- Server tests: `178 passed, 1 skipped` (the `edz_lite` files); whole repo
+  `287 passed, 1 skipped` with only the pre-existing legacy failure left.
+  Local tests (without tool binaries): `171 passed, 8 skipped`.
+- Not deployed yet: the running container is still the 02:43 UTC image; the new
+  `EDZ_LITE_NOTIFY_*` / `EDZ_LITE_CONTROL_*` keys are not in
+  `/home/oumijia/edz-lite/edz-lite.env` yet; the watchdog timer is not
+  installed yet. Deploy after `row:3` finishes (see next steps).
 
 ## Pre-existing, unrelated failure
 
@@ -157,11 +204,19 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
 
 ## Pending / next steps
 
-1. Watch `row:3` finish with 4 lanes: confirm throughput, no stuck `posting`
-   parts, no new `Errors`, and expected `Uploads`/`duplicate_parts` growth.
-2. After `row:3` finishes (do not cut it mid-download): rebuild
-   `oumijia/edz-lite:dev` and recreate the container to deploy interleaved
-   processing; confirm 4-lane parallel posting on the next unit.
+1. Watch `row:3` finish: confirm throughput, no stuck `posting` parts, no new
+   `Errors`, and expected `Uploads`/`duplicate_parts` growth.
+2. After `row:3` finishes (do not cut it mid-unit): tag the running image for
+   rollback, rebuild `oumijia/edz-lite:dev`, add the notify/control keys to the
+   mode-600 env file, recreate the `edz-lite` container, and verify:
+   `run start (parallel_posts=4 send_delay=0.5)`, startup alert in the control
+   group, `posting` ≤ 4, interleaved processing on the next unit, no stuck rows
+   or new `Errors`; then `check-senders`, `notify-test --confirm`, control
+   smoke test (`/status`, `/pause`, `/resume`, `/scan`), and install/enable
+   `edz-lite-watchdog.timer`.
 3. Export the updated workbook after backing up the original; keep
    `edz-v2-production` stopped for rollback until the owner confirms.
-4. Consider rotating the sudo password previously shared in chat.
+4. Connect Tool Oumijia (EPLAN add-in) so it can download EDZ files from the
+   Telegram destination library channel (design in progress; see the Tool
+   Oumijia repo).
+5. Consider rotating the sudo password previously shared in chat.

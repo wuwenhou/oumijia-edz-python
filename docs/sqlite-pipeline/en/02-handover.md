@@ -2,7 +2,11 @@
 
 ## 1. Components
 
-- `edz_lite/` — the pipeline package (CLI `python -m edz_lite`).
+- `edz_lite/` — the pipeline package (CLI `python -m edz_lite`), including
+  `notify.py` (alert outbox + Bot API sender) and `control.py` (two-way
+  `/pause` `/resume` `/scan` `/status`).
+- `scripts/edz-lite-watchdog.py` + `scripts/systemd/edz-lite-watchdog.service`
+  and `.timer` — stdlib host watchdog for container state and free disk.
 - `tests/` — the `edz_lite` test suite (own file names, does not touch the
   legacy `edzbot` suite).
 - `edzbot/` — legacy code, **not modified** by this work.
@@ -38,6 +42,24 @@ export EDZ_LITE_EDZSPLIT=/home/oumijia/edz-lite/bin/edzsplit
 | `EDZ_LITE_SEND_DELAY` | Per-lane pause between sends (entrypoint default: 0.5 s) |
 | `EDZ_LITE_PARALLEL_POSTS` | Concurrent send lanes per unit (default 4, capped by sender count) |
 | `EDZ_LITE_SLEEP_IDLE` / `EDZ_LITE_SLEEP_ERROR` | Entrypoint sleep seconds when idle / on error or a `paused` unit |
+| `EDZ_LITE_SLEEP_OPERATOR_PAUSE` | Entrypoint sleep seconds while `/pause` is active (default 5) |
+| `EDZ_LITE_NOTIFY_INTERVAL` | `notify-daemon` poll interval seconds (default 15) |
+| `EDZ_LITE_NOTIFY_ENABLED` | Enable operator alerts (default true) |
+| `EDZ_LITE_NOTIFY_CHAT_ID` | Alert destination chat (default `-1004306762566`, “OUMIJIA EDZ Control”) |
+| `EDZ_LITE_NOTIFY_TOKEN` | Bot token for alerts; falls back to `TG_SENDER_4_TOKEN`, then `TG_SENDER_1_TOKEN` |
+| `EDZ_LITE_NOTIFY_SUMMARY_HOURS` | Periodic summary interval in hours (default 12) |
+| `EDZ_LITE_NOTIFY_RETRY_THRESHOLD` | Alert `unit.retry_wait` from this attempt count (default 3) |
+| `EDZ_LITE_NOTIFY_DISK_MIN_GB` | Low-disk alert threshold in GB (default 20) |
+| `EDZ_LITE_NOTIFY_DISK_PATH` | Path checked for free space (default `EDZ_LITE_DATA`) |
+| `EDZ_LITE_NOTIFY_MIN_INTERVAL` | Minimum seconds between info messages (default 300) |
+| `EDZ_LITE_NOTIFY_MAX_PER_RUN` | Maximum notifications sent per dispatch pass (default 10) |
+| `EDZ_LITE_NOTIFY_BACKLOG` | `1` = alert pre-existing `Errors` on first run (default 0 = set cursor only) |
+| `EDZ_LITE_NOTIFY_MAX_ATTEMPTS` | Maximum send attempts before a notification is marked failed (default 5) |
+| `EDZ_LITE_CONTROL_ENABLED` | Enable the two-way control bot (default true) |
+| `EDZ_LITE_CONTROL_CHAT_ID` | Control chat (fallback: notify chat; default `-1004306762566`) |
+| `EDZ_LITE_CONTROL_TOKEN` | Control bot token (fallback: notify token, `TG_SENDER_4_TOKEN`, `TG_SENDER_1_TOKEN`) |
+| `EDZ_LITE_CONTROL_ADMIN_IDS` | Optional comma-separated extra admin user IDs; group admins/creator are verified with `getChatMember` |
+| `EDZ_LITE_CONTROL_POLL_TIMEOUT` | Bot API long-poll timeout seconds (default 25) |
 | `TG_API_ID` / `TG_API_HASH` | Telethon credentials for the reader (live only, never printed) |
 | `TG_SESSION` | Dedicated user Telethon session for the reader (downloads, scans, destination lookups) |
 | `TG_SENDER_COUNT` | Number of sender bots (0 or unset = sequential posting with the reader as before) |
@@ -60,7 +82,14 @@ python -m edz_lite preview --db <sqlite> [--limit N]
 python -m edz_lite status --db <sqlite>
 python -m edz_lite duplicates --db <sqlite> [--unit UNIT_KEY] [--limit N]
 python -m edz_lite check-tools [--sevenzip P] [--edzsplit P]
-python -m edz_lite check-senders                                 # verify reader + bots + destination, no sends
+python -m edz_lite check-senders                                 # verify reader + bots + destination + notify preflight, no sends
+python -m edz_lite notifications --db <sqlite> [--state S] [--limit N]
+python -m edz_lite notify-test --confirm                         # live test message to the control group
+python -m edz_lite notify-startup --db <sqlite> [--boot-id ID]
+python -m edz_lite notify-summary --db <sqlite> [--scheduled]
+python -m edz_lite notify-dispatch --db <sqlite> [--limit N]
+python -m edz_lite notify-daemon --db <sqlite> [--interval S] [--once]
+python -m edz_lite control-bot --db <sqlite> [--once]
 python -m edz_lite scan --db <sqlite> (--preview | --live) [--data-dir D]
 python -m edz_lite run --db <sqlite> --data-dir D --live [--limit N]
                    [--retry-paused] [--max-attempts N]
@@ -84,7 +113,14 @@ Public tables (exported to XLSX with the original column order):
 
 Internal tables: `meta`, `upload_keys`, `duplicate_parts`, `units`,
 `unit_members`, `origin_items`, `output_parts`, `error_links`, `scan_state`,
-`events`.
+`events`, `notifications`.
+
+- `notifications(id, event_key UNIQUE, category, severity, unit_key, subject,
+  body, state, attempts, next_attempt_at, last_error, created_at, updated_at,
+  sent_at, sent_message_id)` — internal alert outbox (schema version 2).
+  `state` is `pending/sending/sent/failed`; never exported to XLSX, never part
+  of `downloads`/`uploads`/`errors`. Inspect with `python -m edz_lite
+  notifications` or the `notifications` key of `status`.
 
 - `duplicate_parts(id, unit_key, part_name, part_name_norm, source_file,
   size_bytes, matched_upload_stt, matched_message_id, detected_at)` — audit log
@@ -194,7 +230,30 @@ EDZ_LITE_7Z=/tools/p7zip/7z
 EDZ_LITE_EDZSPLIT=/tools/bin/edzsplit
 EDZ_LITE_SEND_DELAY=0.5
 EDZ_LITE_PARALLEL_POSTS=4
+EDZ_LITE_SLEEP_OPERATOR_PAUSE=5
+EDZ_LITE_NOTIFY_INTERVAL=15
+# Alerts + two-way control (defaults work with Bot 4 token and the control group)
+EDZ_LITE_NOTIFY_ENABLED=true
+EDZ_LITE_NOTIFY_CHAT_ID=-1004306762566
+EDZ_LITE_NOTIFY_TOKEN=
+EDZ_LITE_NOTIFY_SUMMARY_HOURS=12
+EDZ_LITE_NOTIFY_RETRY_THRESHOLD=3
+EDZ_LITE_NOTIFY_DISK_MIN_GB=20
+EDZ_LITE_NOTIFY_MIN_INTERVAL=300
+EDZ_LITE_NOTIFY_MAX_PER_RUN=10
+EDZ_LITE_NOTIFY_BACKLOG=0
+EDZ_LITE_NOTIFY_MAX_ATTEMPTS=5
+EDZ_LITE_NOTIFY_DISK_PATH=/data
+EDZ_LITE_CONTROL_ENABLED=true
+EDZ_LITE_CONTROL_CHAT_ID=-1004306762566
+EDZ_LITE_CONTROL_TOKEN=
+EDZ_LITE_CONTROL_ADMIN_IDS=
+EDZ_LITE_CONTROL_POLL_TIMEOUT=25
 ```
+
+Leaving `EDZ_LITE_NOTIFY_TOKEN` / `EDZ_LITE_CONTROL_TOKEN` blank reuses
+`TG_SENDER_4_TOKEN` (then `TG_SENDER_1_TOKEN`). `.env.example` carries the same
+edz_lite block with empty secrets.
 
 Put the four bot session files in `/home/oumijia/edz-lite/data/senders/`
 (directory mode 700, files mode 600, owner `1000:1000`, mounted at
@@ -222,10 +281,15 @@ docker run --rm --user 1000:1000 \
   --entrypoint python oumijia/edz-lite:dev -m edz_lite check-senders
 ```
 
-The entrypoint (`scripts/edz-lite-entrypoint.sh`) loops: monthly source scan
-when due → `run --live --send-delay "$EDZ_LITE_SEND_DELAY" --parallel-posts
+The entrypoint (`scripts/edz-lite-entrypoint.sh`) first opens the DB once
+(additive schema migration to version 2), starts `notify-daemon` and
+`control-bot` in the background, enqueues the startup notification, then
+loops: park while `control.paused=1` → monthly source scan when due (or
+immediately when `/scan` set `control.scan_pending=1`) → `run --live
+--send-delay "$EDZ_LITE_SEND_DELAY" --parallel-posts
 "$EDZ_LITE_PARALLEL_POSTS"` → sleep. A `paused` unit makes the loop back off.
-Before building a new image, tag the currently running one for rollback (e.g.
+Helper/notification failures are logged and never stop the loop. Before
+building a new image, tag the currently running one for rollback (e.g.
 `oumijia/edz-lite:rollback-<commit>-<date>`) so the previous container can be
 recreated if needed.
 
@@ -240,6 +304,76 @@ docker stop edz-lite
 ```
 
 Never run both pipelines at once: they post to the same destination channel.
+
+### 6.6 Alerts, two-way control and host watchdog
+
+**What the operator receives** (Vietnamese, plain text, ≤3900 chars, control
+group `-1004306762566`):
+
+- critical: unit paused for manual review (`resolve-part` hint included),
+  exhausted retries, unexpected unit error, low disk (repeated once per UTC
+  day), container down/OOM, run crash.
+- warning: `unit.retry_wait` once attempts reach `EDZ_LITE_NOTIFY_RETRY_THRESHOLD`
+  (default 3), new `Errors` digest, container restart/recreation/missing,
+  watchdog disk low.
+- info: startup (once per boot id), periodic summary (default every 12 h;
+  the first run only sets the baseline), disk/container recovery.
+
+Events are deduplicated by `event_key` in `notifications`; info messages are
+paced by `EDZ_LITE_NOTIFY_MIN_INTERVAL`. Failed sends stay in the outbox and
+retry with backoff — a Telegram outage never blocks the pipeline.
+
+**Two-way commands** (only in the control chat, only group
+admins/creator verified by `getChatMember`, or IDs listed in
+`EDZ_LITE_CONTROL_ADMIN_IDS`; everyone else is denied):
+
+| Command | Effect |
+| --- | --- |
+| `/pause [reason]` | Sets `meta.control.paused=1`; the current unit finishes and the pipeline stops at the next unit boundary. Logs `control.pause`. |
+| `/resume` | Clears the operator pause flag (`control.resume`). Unit-level `paused` units (error/max attempts) stay paused and still need `run --retry-paused` / `resolve-part`. |
+| `/scan` | Sets every `scan_state.next_scan_at=now` and `meta.control.scan_pending=1` (`control.scan`); the runner yields at the next unit boundary, entrypoint scans, then resumes. |
+| `/status` | Read-only summary: queue, posted/duplicate/errors counts, part statuses, operator pause, paused units, notification counts, last scan. |
+| `/help`, `/start` | Command list. |
+
+**Check configuration and send a test message**:
+
+```bash
+# Preflight (reader, 4 bots, destination, notify getMe/getChat/getChatMember, control summary)
+docker run --rm --user 1000:1000 \
+  --env-file /home/oumijia/edz-lite/edz-lite.env \
+  -v /home/oumijia/edz-lite/data:/data \
+  --entrypoint python oumijia/edz-lite:dev -m edz_lite check-senders
+
+# Live test message (requires --confirm; sends one [TEST] message)
+docker exec edz-lite python -m edz_lite notify-test --confirm
+
+# Inspect the outbox and control section
+docker exec edz-lite python -m edz_lite status --db /data/control.sqlite3
+docker exec edz-lite python -m edz_lite notifications --db /data/control.sqlite3 --limit 20
+```
+
+**Host watchdog** (`scripts/edz-lite-watchdog.py`, stdlib only, runs outside
+the container):
+
+```bash
+# Dry-run: inspect container + disk, print JSON, no send and no state write
+/usr/bin/python3 /home/oumijia/edz-lite/repo/scripts/edz-lite-watchdog.py --dry-run
+
+# Install the 60-second timer from the repo templates
+sudo cp /home/oumijia/edz-lite/repo/scripts/systemd/edz-lite-watchdog.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now edz-lite-watchdog.timer
+systemctl list-timers edz-lite-watchdog.timer --no-pager
+journalctl -u edz-lite-watchdog.service -n 20 --no-pager
+```
+
+The watchdog reads the token/chat/threshold from
+`/home/oumijia/edz-lite/edz-lite.env` (never prints them) and keeps its JSON
+state + retrying alert outbox in `/home/oumijia/edz-lite/watchdog-state.json`
+(mode 600, next to the env file). It alerts when container `edz-lite` stops or
+is OOM-killed, when `RestartCount`, `StartedAt` or the container ID changes,
+when the container is missing, when free space on `/home/oumijia/edz-lite/data`
+drops below `EDZ_LITE_NOTIFY_DISK_MIN_GB` (daily reminder), and on recovery.
 
 ## 7. Incidents and recovery
 
@@ -280,6 +414,19 @@ python -m edz_lite resolve-part --db "$DB" --data-dir /home/oumijia/edz-lite/dat
     --part-id <id> --action retry
 ```
 
+### Operator pause / forced scan / watchdog alert
+
+- `/pause` is cooperative: let the current unit finish. While
+  `meta.control.paused=1` the entrypoint parks; `/resume` clears only that
+  flag. A `paused` unit still blocks the queue and must be handled with
+  `resolve-part` or `run --retry-paused`.
+- `/scan` only sets cursors due and a pending flag; it takes effect at the next
+  unit boundary. The entrypoint runs `scan --live` first, then `run`.
+- If the control group reports the `edz-lite` container down or the disk low,
+  check `docker ps -a`, `docker logs --tail 100 edz-lite`,
+  `journalctl -u edz-lite-watchdog.service -n 20`, and the JSON state file;
+  the watchdog retries undelivered alerts on later ticks.
+
 ## 8. Never do
 
 - Never modify/delete `/data/state-v2.sqlite3` or the production service.
@@ -290,3 +437,6 @@ python -m edz_lite resolve-part --db "$DB" --data-dir /home/oumijia/edz-lite/dat
 - Never write duplicate parts into `Uploads` or an XLSX sheet; use
   `duplicate_parts` only.
 - Never hand-edit old `Downloads` rows in the DB (append via scan only).
+- Never put bot tokens, API hashes or session paths into the repo, logs,
+  SQLite, or notification/control messages; the notifier redacts them and
+  `notifications`/`events`/`meta` store no secrets.

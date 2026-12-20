@@ -1003,6 +1003,60 @@ def test_unexpected_exception_pauses_in_place(tmp_path):
     conn.close()
 
 
+def test_operator_pause_check_before_first_unit_processes_nothing(tmp_path):
+    rows = [
+        make_download(1, C.KIND_EDZ, "PartA.edz", size_bytes=50, message_id=5),
+        make_download(2, C.KIND_EDZ, "PartB.edz", size_bytes=60, message_id=6),
+    ]
+    calls = []
+
+    def pause_check():
+        calls.append(1)
+        return "operator_pause"
+
+    pipeline, conn, transport, toolbox, clock = setup(tmp_path, rows, pause_check=pause_check)
+    report = pipeline.run()
+    assert report.stop_reason == "operator_pause"
+    assert report.processed == []
+    assert report.queue["by_status"] == {C.UNIT_PENDING: 2}
+    assert len(calls) == 1
+    statuses = [r["status"] for r in conn.execute("SELECT status FROM units ORDER BY unit_order")]
+    assert statuses == [C.UNIT_PENDING, C.UNIT_PENDING]
+    assert conn.execute("SELECT COUNT(*) FROM uploads").fetchone()[0] == 0
+    conn.close()
+
+
+def test_operator_pause_check_honoured_between_units_not_mid_unit(tmp_path):
+    rows = [
+        make_download(1, C.KIND_EDZ, "PartA.edz", size_bytes=50, message_id=5),
+        make_download(2, C.KIND_EDZ, "PartB.edz", size_bytes=60, message_id=6),
+        make_download(3, C.KIND_EDZ, "PartC.edz", size_bytes=70, message_id=7),
+    ]
+    state = {"calls": 0}
+
+    def pause_check():
+        state["calls"] += 1
+        # First boundary allows unit 1; second raises (must be ignored);
+        # third returns a yield reason so unit 2 never starts.
+        if state["calls"] == 2:
+            raise RuntimeError("transient sqlite glitch")
+        if state["calls"] >= 3:
+            return "scan_due"
+        return None
+
+    pipeline, conn, transport, toolbox, clock = setup(tmp_path, rows, pause_check=pause_check)
+    report = pipeline.run()
+    assert report.stop_reason == "scan_due"
+    assert [item["unit_key"] for item in report.processed] == ["row:1"]
+    assert report.processed[0]["outcome"] == "done"
+    statuses = {r["unit_key"]: r["status"] for r in conn.execute("SELECT unit_key, status FROM units")}
+    assert statuses == {"row:1": C.UNIT_DONE, "row:2": C.UNIT_PENDING, "row:3": C.UNIT_PENDING}
+    assert conn.execute("SELECT COUNT(*) FROM uploads").fetchone()[0] == 1
+    assert state["calls"] == 3
+    assert conn.execute("SELECT COUNT(*) FROM errors").fetchone()[0] == 0
+    conn.close()
+
+
 # ----------------------------------------------------------------------
 # Parallel posting (4 publisher bots)
 # ----------------------------------------------------------------------

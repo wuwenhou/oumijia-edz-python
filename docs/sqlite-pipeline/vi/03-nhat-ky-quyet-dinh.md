@@ -201,3 +201,81 @@ lý do để người bảo trì sau hiểu vì sao chứ không chỉ thấy g�
   chừng, lần thử lại phải list/test lại file 7z nguồn (các origin đã xong được
   bỏ qua nhờ `origin_items`), và archive dạng solid có thể bị giải nén lại
   từ đầu cho mỗi EDZ con.
+
+## Q18. Thông báo vận hành, điều khiển hai chiều và watchdog máy chủ
+
+- **Bối cảnh**: khi chạy live cần người vận hành nhìn thấy tình trạng và điều
+  khiển cơ bản mà không cần SSH. Yêu cầu: cảnh báo Telegram khi pause, retry
+  đến ngưỡng, có `Errors` mới, đĩa thấp, khởi động, tổng kết định kỳ và crash;
+  lệnh hai chiều `/pause [lý do]`, `/resume`, `/scan`, `/status` từ nhóm điều
+  khiển hiện có “OUMIJIA EDZ Control” (`-1004306762566`, token Bot 4). Nguyên
+  tắc cứng: chỉ Bot API, text thuần, tiếng Việt, ~3900 ký tự, không để lộ
+  token/session/API hash trong repo, chat, log hay SQLite; lỗi gửi thông báo
+  không bao giờ được làm dừng pipeline; không được thay đổi 3 bảng công khai,
+  bản xuất XLSX hay lịch sử dòng.
+- **Quyết định**:
+  - Thêm bảng nội bộ `notifications` (`SCHEMA_VERSION=2`) làm outbox bền vững:
+    `event_key UNIQUE`, `category`, `severity`, `unit_key`, `subject`, `body`,
+    `state` (`pending/sending/sent/failed`), sổ thử lại (`attempts`,
+    `next_attempt_at`, `last_error`) và mốc thời gian (`created_at`,
+    `updated_at`, `sent_at`, `sent_message_id`). Bảng không bao giờ được xuất
+    XLSX và không trộn với `downloads`/`uploads`/`errors`.
+  - `edz_lite/notify.py` gọi Bot API bằng `urllib` chuẩn (text thuần, không
+    `parse_mode`, cắt còn tối đa 3900 ký tự, che `<BOT_TOKEN>` trong mọi lỗi).
+    Thứ tự token: `EDZ_LITE_NOTIFY_TOKEN` → `TG_SENDER_4_TOKEN` →
+    `TG_SENDER_1_TOKEN`; chat đích mặc định `-1004306762566`
+    (`EDZ_LITE_NOTIFY_CHAT_ID`).
+  - Nguồn sự kiện và khóa chống lặp: `pause:<unit>:<event_id>` cho
+    `unit.manual_review` / `unit.paused_exhausted` / `unit.unexpected_error`
+    (critical); `retry:<unit>:<event_id>` cho `unit.retry_wait` chỉ khi
+    `attempts >= EDZ_LITE_NOTIFY_RETRY_THRESHOLD` (mặc định 3);
+    `errors:<first>-<last>` gom lỗi mới theo con trỏ `notify.error_cursor`
+    (lần đầu chỉ đặt con trỏ, trừ khi `EDZ_LITE_NOTIFY_BACKLOG=1`);
+    `disk:low:<ngày>` mỗi ngày UTC một lần và `disk:recovered:<iso>`;
+    `startup:<boot_id>` mỗi lần container khởi động; `summary:<bucket>` mỗi
+    `EDZ_LITE_NOTIFY_SUMMARY_HOURS` (mặc định 12 giờ, lần gọi đầu chỉ đặt mốc;
+    gọi thủ công thêm `:manual:<ts>`); `crash:<boot_id>:<ts>` khi `run` lỗi
+    bất ngờ.
+  - Gửi tin: lấy các dòng đến hạn theo mức ưu tiên (critical → warning → info),
+    giãn thông báo info qua `notify.last_info_at` + `EDZ_LITE_NOTIFY_MIN_INTERVAL`
+    (mặc định 300 giây), mỗi lượt tối đa `EDZ_LITE_NOTIFY_MAX_PER_RUN` (mặc
+    định 10), lỗi tạm thời thử lại có backoff (tôn trọng FloodWait
+    `retry_after`, tối đa `EDZ_LITE_NOTIFY_MAX_ATTEMPTS` mặc định 5), lỗi 4xx
+    vĩnh viễn đánh failed ngay, tự reset dòng `sending` kẹt; `tick()` cô lập
+    từng nguồn sự kiện để lỗi thông báo không bao giờ làm hỏng `run`.
+    Entrypoint chạy `notify-daemon` nền, xếp thông báo khởi động và bỏ qua lỗi
+    của helper.
+  - Điều khiển hai chiều (`edz_lite/control.py`, `control-bot`): long-poll Bot
+    API, offset lưu ở `meta.control.update_offset`. Chỉ nhận lệnh từ chat điều
+    khiển và chỉ từ admin/creator nhóm xác minh bằng `getChatMember` (cache
+    60 giây, fail closed) hoặc ID trong `EDZ_LITE_CONTROL_ADMIN_IDS`; chấp nhận
+    ID admin ẩn danh `1087968824` từ cùng chat. Bỏ qua chat khác, bot khác,
+    tin không phải lệnh và lệnh gửi cho bot khác; người không phải admin nhận
+    tin từ chối. Lệnh: `/pause [lý do]` đặt `meta.control.paused=1` (kèm
+    `paused_by/at/reason`, sự kiện `control.pause`); `/resume` chỉ xóa cờ điều
+    hành (sự kiện `control.resume`; unit `paused` do lỗi giữ nguyên); `/scan`
+    đặt mọi `scan_state.next_scan_at=now`, `meta.control.scan_pending=1` và sự
+    kiện `control.scan` (xóa bởi `cmd_scan` với sự kiện `control.scan_cleared`);
+    `/status` chỉ đọc; `/help` và `/start` trả danh sách lệnh.
+  - Phối hợp pipeline: `PipelineConfig.pause_check` được kiểm tra lúc bắt đầu
+    `run` và ở mỗi ranh giới unit, không bao giờ giữa unit; trả
+    `operator_pause` hoặc `scan_due`; lỗi bất ngờ bị bỏ qua. Unit hiện tại luôn
+    chạy xong. Entrypoint nghỉ chờ khi đang pause và chạy `scan` trước `run` kế
+    tiếp khi `/scan` đặt cờ chờ.
+  - Watchdog máy chủ: `scripts/edz-lite-watchdog.py` (chỉ stdlib) chạy từ
+    template `scripts/systemd/edz-lite-watchdog.service` + `.timer` mỗi 60
+    giây trên host Docker, đọc file env quyền 600, kiểm tra container
+    `edz-lite`, cảnh báo khi container dừng/OOM (nhắc mỗi ngày), RestartCount /
+    StartedAt / container ID thay đổi, mất container, đĩa dưới
+    `EDZ_LITE_NOTIFY_DISK_MIN_GB` (mặc định 20 GB, nhắc mỗi ngày) và khi phục
+    hồi. Trạng thái + outbox nằm ở `/home/oumijia/edz-lite/watchdog-state.json`;
+    gửi lỗi được thử lại có backoff; `--dry-run` không ghi state, không gửi.
+  - CLI/quan sát: `status` thêm `notifications`, `control`,
+    `recent_notifications`; lệnh chỉ đọc `notifications`; `notify-test
+    --confirm`, `notify-startup`, `notify-summary`, `notify-dispatch`,
+    `notify-daemon`, `control-bot`; `check-senders` thêm preflight thông báo
+    (`getMe`, `getChat`, `getChatMember` cảnh báo quyền admin, không gửi tin).
+- **Hệ quả**: người vận hành nhận cảnh báo chống lặp và có thể pause/resume/yêu
+  cầu quét ngay từ nhóm điều khiển hiện có; outbox kiểm tra được bằng SQLite;
+  3 bảng công khai, bản xuất XLSX và lịch sử dòng không bị đụng; Telegram lỗi
+  chỉ làm chậm cảnh báo chứ không chặn xử lý; token không bị lưu hay in ra.

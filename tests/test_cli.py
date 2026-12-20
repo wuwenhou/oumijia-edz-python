@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
@@ -196,7 +197,7 @@ def test_module_entrypoint_help():
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    for cmd in ("import", "export", "reconcile", "plan", "preview", "status", "duplicates", "scan", "run", "resolve-part", "check-tools", "check-senders", "login-live"):
+    for cmd in ("import", "export", "reconcile", "plan", "preview", "status", "duplicates", "scan", "run", "resolve-part", "check-tools", "check-senders", "login-live", "notifications", "notify-test", "notify-startup", "notify-summary", "notify-dispatch", "notify-daemon", "control-bot"):
         assert cmd in proc.stdout
 
 
@@ -236,6 +237,90 @@ def test_cli_duplicates_lists_and_filters_recorded_parts(tmp_path, capsys):
     cli.main(["status", "--db", str(db)])
     status = _json_out(capsys)
     assert status["duplicate_parts"] == 2
+
+
+def test_cli_notifications_status_and_control_commands_offline(tmp_path, capsys, monkeypatch):
+    for key in list(os.environ):
+        if key.startswith(("EDZ_LITE_NOTIFY_", "EDZ_LITE_CONTROL_", "TG_SENDER_", "TG_API_", "TG_SESSION")):
+            monkeypatch.delenv(key, raising=False)
+    xlsx, db = make_inputs(tmp_path)
+    cli.main(["import", "--xlsx", str(xlsx), "--db", str(db)])
+    capsys.readouterr()
+
+    rc = cli.main(["status", "--db", str(db)])
+    assert rc == 0
+    status = _json_out(capsys)
+    assert status["notifications"]["available"] is True
+    assert status["notifications"]["by_state"] == {}
+    assert status["notifications"]["pending_due"] == 0
+    assert status["control"]["paused"] is False
+    assert status["recent_notifications"] == []
+
+    rc = cli.main(["notifications", "--db", str(db)])
+    assert rc == 0
+    out = _json_out(capsys)
+    assert out == {"available": True, "total": 0, "counts": {}, "returned": 0, "notifications": []}
+
+    conn = dbm.open_store(db)
+    try:
+        with dbm.transaction(conn):
+            conn.execute(
+                "INSERT INTO notifications(event_key, category, severity, unit_key, subject, body, "
+                "created_at, updated_at) VALUES('errors:1-1', 'errors', 'warning', 'row:1', "
+                "'1 lỗi mới', 'chi tiết', '2026-12-19 10:00:00', '2026-12-19 10:00:00')"
+            )
+    finally:
+        conn.close()
+
+    rc = cli.main(["notifications", "--db", str(db), "--state", "pending", "--limit", "5"])
+    assert rc == 0
+    out = _json_out(capsys)
+    assert out["total"] == 1
+    assert out["counts"] == {"pending": 1}
+    assert out["notifications"][0]["event_key"] == "errors:1-1"
+    assert out["notifications"][0]["category"] == "errors"
+
+    cli.main(["status", "--db", str(db)])
+    status = _json_out(capsys)
+    assert status["notifications"]["by_state"] == {"pending": 1}
+    assert status["notifications"]["pending_due"] == 1
+    assert status["recent_notifications"][0]["event_key"] == "errors:1-1"
+
+    # notify-test requires --confirm.
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["notify-test"])
+    assert "--confirm" in str(exc.value)
+    capsys.readouterr()
+
+    # Unconfigured notify/control commands are safe no-ops (never touch Telegram).
+    rc = cli.main(["notify-dispatch", "--db", str(db)])
+    assert rc == 0
+    out = _json_out(capsys)
+    assert out["configured"] is False
+    assert out["dispatch"] == {"sent": 0, "failed": 0, "retried": 0, "skipped": 0}
+
+    rc = cli.main(["notify-startup", "--db", str(db), "--boot-id", "boot-test"])
+    assert rc == 0
+    out = _json_out(capsys)
+    assert out["configured"] is False
+    assert out["startup_key"] is None
+
+    rc = cli.main(["notify-daemon", "--db", str(db), "--once"])
+    assert rc == 0
+    out = _json_out(capsys)
+    assert out == {"notify_daemon": {"configured": False, "exited": True}}
+
+    rc = cli.main(["control-bot", "--db", str(db), "--once"])
+    assert rc == 0
+    out = _json_out(capsys)
+    assert out["exited"] is True
+    assert out["control"]["configured"] is False
+
+    # notify-test --confirm with no configuration reports an error, exit 1.
+    rc = cli.main(["notify-test", "--confirm"])
+    assert rc == 1
+    out = _json_out(capsys)
+    assert out["ok"] is False
 
 
 def test_cli_status_and_duplicates_tolerate_missing_duplicate_table(tmp_path, capsys):

@@ -32,9 +32,34 @@ def test_schema_creates_public_and_internal_tables(tmp_path):
         "downloads", "uploads", "errors",
         "meta", "upload_keys", "duplicate_parts", "units", "unit_members",
         "origin_items", "output_parts", "error_links", "scan_state", "events",
+        "notifications",
     }
     assert expected <= tables
     assert conn.execute("PRAGMA user_version").fetchone()[0] == C.SCHEMA_VERSION
+    conn.close()
+
+
+def test_notifications_table_is_internal_outbox_with_unique_event_key(tmp_path):
+    conn, _ = open_tmp_db(tmp_path)
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(notifications)")}
+    assert {
+        "event_key", "category", "severity", "unit_key", "subject", "body",
+        "state", "attempts", "next_attempt_at", "last_error", "created_at",
+        "updated_at", "sent_at", "sent_message_id",
+    } <= columns
+    with dbm.transaction(conn):
+        conn.execute(
+            "INSERT INTO notifications(event_key, category, severity, subject, body, "
+            "created_at, updated_at) VALUES('k', 'errors', 'warning', 's', 'b', 'now', 'now')"
+        )
+    with pytest.raises(sqlite3.IntegrityError):
+        with dbm.transaction(conn):
+            conn.execute(
+                "INSERT INTO notifications(event_key, category, severity, subject, body, "
+                "created_at, updated_at) VALUES('k', 'errors', 'warning', 's', 'b', 'now', 'now')"
+            )
+    # The public row counts and max STT helpers ignore the internal table.
+    assert dbm.table_counts(conn) == {"downloads": 0, "uploads": 0, "errors": 0}
     conn.close()
 
 

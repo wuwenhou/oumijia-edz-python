@@ -16,7 +16,11 @@ a report export.
 
 ## Code layout
 
-- `edz_lite/` — the pipeline package (CLI: `python -m edz_lite`).
+- `edz_lite/` — the pipeline package (CLI: `python -m edz_lite`), including
+  `notify.py` (alert outbox + Bot API sender) and `control.py` (two-way
+  `/pause` `/resume` `/scan` `/status`).
+- `scripts/edz-lite-watchdog.py` + `scripts/systemd/edz-lite-watchdog.service`
+  and `.timer` — stdlib host watchdog for container state and free disk.
 - `tests/` — `edz_lite` tests; files are prefixed to avoid colliding with the
   legacy `edzbot` suite (`test_names.py`, `test_db_schema.py`, …).
 - `edzbot/` — legacy production code; **not modified** by this work.
@@ -47,8 +51,15 @@ messages.
 Duplicate parts skipped before sending are recorded in SQLite only
 (`duplicate_parts`, read with `python -m edz_lite duplicates`) and never
 written to `Uploads` or the XLSX sheets. `python -m edz_lite check-senders`
-verifies the reader, the four sender bots and the destination channel without
-sending anything.
+verifies the reader, the four sender bots, the destination channel and the
+notify/control bot preflight without sending anything.
+
+Operator alerts and two-way commands `/pause` `/resume` `/scan` `/status` run
+through the Telegram Bot API (text only, Vietnamese) into the control group
+“OUMIJIA EDZ Control”. Notifications are stored in the internal
+`notifications` outbox table; a Telegram outage never stops the pipeline. See
+the handover doc section 6.6 for configuration, the host watchdog timer and
+the runbook.
 
 ## Safety rules
 
