@@ -1,0 +1,28 @@
+# edz_lite pipeline image (separate from the legacy edzbot production image).
+#
+# Build context: repository root.
+#   docker build -f Dockerfile.edz-lite -t oumijia/edz-lite:dev .
+#
+# The 7z and edzsplit binaries are NOT baked into the image; mount them
+# read-only at runtime (for example /tools/p7zip and /tools/bin) and point
+# EDZ_LITE_7Z / EDZ_LITE_EDZSPLIT at them.  Telegram credentials and the
+# Telethon session are runtime inputs only and never part of the image.
+FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /app
+
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt openpyxl
+
+COPY edz_lite ./edz_lite
+COPY scripts/edz-lite-entrypoint.sh /usr/local/bin/edz-lite-entrypoint
+RUN chmod +x /usr/local/bin/edz-lite-entrypoint
+
+# /data holds the SQLite DB, the dedicated session file, work/ and logs.
+VOLUME ["/data"]
+
+ENTRYPOINT ["/usr/local/bin/edz-lite-entrypoint"]

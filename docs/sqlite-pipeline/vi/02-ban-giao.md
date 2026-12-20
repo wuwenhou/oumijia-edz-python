@@ -133,6 +133,56 @@ python -m edz_lite export --db "$DB" --out <workbook.xlsx> --overwrite
 
 Luôn sao lưu workbook đích trước khi ghi đè.
 
+### 6.5 Chạy bằng Docker trên production
+
+Image được đóng gói từ `Dockerfile.edz-lite` (không chứa bí mật hay binary công cụ):
+
+```bash
+cd /home/oumijia/edz-lite/repo
+docker build -f Dockerfile.edz-lite -t oumijia/edz-lite:dev .
+```
+
+File môi trường runtime (quyền 600, nằm ngoài repo):
+`/home/oumijia/edz-lite/edz-lite.env`
+
+```text
+TG_API_ID=...
+TG_API_HASH=...
+TG_SESSION=/data/pipeline.session
+EDZ_LITE_DB=/data/control.sqlite3
+EDZ_LITE_DATA=/data
+EDZ_LITE_7Z=/tools/p7zip/7z
+EDZ_LITE_EDZSPLIT=/tools/bin/edzsplit
+EDZ_LITE_SEND_DELAY=0.5
+```
+
+Chạy container:
+
+```bash
+docker run -d --name edz-lite --restart unless-stopped \
+  --env-file /home/oumijia/edz-lite/edz-lite.env \
+  --user "$(id -u):$(id -g)" \
+  -v /home/oumijia/edz-lite/data:/data \
+  -v /home/oumijia/edz-lite/bin:/tools/bin:ro \
+  -v /home/oumijia/edz-lite/vendor/p7zip:/tools/p7zip:ro \
+  oumijia/edz-lite:dev
+```
+
+Entrypoint (`scripts/edz-lite-entrypoint.sh`) lặp: quét nguồn khi đến hạn
+(hàng tháng) → `run --live` → nghỉ. Unit `paused` làm vòng lặp backoff.
+
+Chuyển giao: dừng container cũ nhưng **giữ lại** để rollback.
+
+```bash
+docker stop edz-v2-production
+docker update --restart=no edz-v2-production
+# rollback:
+docker update --restart=unless-stopped edz-v2-production && docker start edz-v2-production
+docker stop edz-lite
+```
+
+Không chạy hai pipeline cùng lúc: cả hai đăng lên cùng kênh đích.
+
 ## 7. Sự cố và phục hồi
 
 | `stop_reason` | Ý nghĩa | Hành động |

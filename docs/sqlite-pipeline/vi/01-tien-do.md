@@ -13,7 +13,7 @@ Draft PR: [#16](https://github.com/wuwenhou/oumijia-edz-python/pull/16)
 | Bộ test `edz_lite` | 107 passed, 1 skipped (test workbook thật có gate; đã chạy riêng: 8/8 passed) |
 | Test legacy `edzbot` | Không hồi quy; 1 lỗi có sẵn (xem bên dưới) |
 | Pha 0: import / reconcile / export / plan / preview / status | Hoàn tất trên dữ liệu thật |
-| Chạy live Telegram | **Chưa** — chờ phê duyệt + session riêng |
+| Chạy live Telegram | Đã chạy thử `row:1` (1.008 part đăng); container `edz-lite` đang chạy trên production |
 
 ## Đã hoàn thành
 
@@ -66,6 +66,26 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
   đúng thứ tự Downloads.
 - `status`: `max_stt` downloads 15.248; `scan_state` đã seed đúng con trỏ 3 chat
   (4054 / 14056 / 1993), `due=true` vì chưa quét lần nào.
+
+### Chạy live thử (2026-12-19)
+
+- 15:24–17:44, `run --live --limit 10` trên server production (production tạm dừng).
+- `row:1` (`B&R Industrial Automation.7z`): **done** — 1.008 part đăng, 339 part
+  trùng bỏ qua, 0 lỗi.
+- `row:2` (`Bachmann Electronic.7z`): `retry_wait` — tải message 1945 bị Telegram
+  timeout 6 lần (lỗi tạm thời, không ghi `Errors`).
+- `Uploads` 396.710 → 397.718; `Errors` = 0; không có part kẹt `posting`.
+
+### Chuyển giao Docker (2026-12-20)
+
+- Image `oumijia/edz-lite:dev`; container `edz-lite` (`--restart unless-stopped`).
+- Container production cũ `edz-v2-production` **dừng nhưng giữ lại** để rollback
+  (`--restart=no`).
+- Lần quét nguồn đầu tiên trong container: +20 dòng mới (đều `Khác`) → 14.847
+  unit, 72 bỏ qua.
+- Tồn đọng cần theo dõi: tốc độ (~2 giờ/unit ở send-delay 3 giây; container dùng
+  0,5 giây), rủi ro trùng với các bài production đăng sau snapshot workbook,
+  chưa có guard dung lượng ổ đĩa.
 
 ## Lỗi có sẵn, không liên quan
 

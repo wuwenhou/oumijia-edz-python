@@ -13,7 +13,7 @@ Draft PR: [#16](https://github.com/wuwenhou/oumijia-edz-python/pull/16)
 | `edz_lite` test suite | 107 passed, 1 skipped (gated real-workbook test; run separately: 8/8 passed) |
 | Legacy `edzbot` tests | No regression; 1 pre-existing failure (see below) |
 | Phase 0: import / reconcile / export / plan / preview / status | Done on real data |
-| Live Telegram run | **Not yet** — awaiting approval + dedicated session |
+| Live Telegram run | Trial run of `row:1` (1,008 parts posted); container `edz-lite` now running on production |
 
 ## Completed
 
@@ -68,6 +68,26 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
   in exact Downloads order.
 - `status`: `max_stt` downloads 15,248; `scan_state` seeded with the 3 chat
   cursors (4054 / 14056 / 1993), `due=true` because no scan ran yet.
+
+### Live trial run (2026-12-19)
+
+- 15:24–17:44, `run --live --limit 10` on the production server (production paused).
+- `row:1` (`B&R Industrial Automation.7z`): **done** — 1,008 parts posted,
+  339 duplicates skipped, 0 errors.
+- `row:2` (`Bachmann Electronic.7z`): `retry_wait` — downloading message 1945
+  hit a Telegram timeout 6 times (transient, no `Errors` row).
+- `Uploads` 396,710 → 397,718; `Errors` = 0; no part stuck in `posting`.
+
+### Docker switchover (2026-12-20)
+
+- Image `oumijia/edz-lite:dev`; container `edz-lite` (`--restart unless-stopped`).
+- Old production container `edz-v2-production` **stopped but kept** for rollback
+  (`--restart=no`).
+- First source scan inside the container: +20 new rows (all `Khác`) → 14,847
+  units, 72 skipped.
+- Open follow-ups: throughput (~2 h/unit at a 3 s send delay; the container uses
+  0.5 s), duplicate risk against production posts made after the workbook
+  snapshot, no disk-space guard yet.
 
 ## Pre-existing, unrelated failure
 

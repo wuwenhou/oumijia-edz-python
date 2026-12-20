@@ -135,6 +135,56 @@ python -m edz_lite export --db "$DB" --out <workbook.xlsx> --overwrite
 
 Always back up the target workbook before overwriting it.
 
+### 6.5 Running in Docker on production
+
+The image is built from `Dockerfile.edz-lite` (no secrets or tool binaries inside):
+
+```bash
+cd /home/oumijia/edz-lite/repo
+docker build -f Dockerfile.edz-lite -t oumijia/edz-lite:dev .
+```
+
+Runtime env file (mode 600, outside the repo):
+`/home/oumijia/edz-lite/edz-lite.env`
+
+```text
+TG_API_ID=...
+TG_API_HASH=...
+TG_SESSION=/data/pipeline.session
+EDZ_LITE_DB=/data/control.sqlite3
+EDZ_LITE_DATA=/data
+EDZ_LITE_7Z=/tools/p7zip/7z
+EDZ_LITE_EDZSPLIT=/tools/bin/edzsplit
+EDZ_LITE_SEND_DELAY=0.5
+```
+
+Run the container:
+
+```bash
+docker run -d --name edz-lite --restart unless-stopped \
+  --env-file /home/oumijia/edz-lite/edz-lite.env \
+  --user "$(id -u):$(id -g)" \
+  -v /home/oumijia/edz-lite/data:/data \
+  -v /home/oumijia/edz-lite/bin:/tools/bin:ro \
+  -v /home/oumijia/edz-lite/vendor/p7zip:/tools/p7zip:ro \
+  oumijia/edz-lite:dev
+```
+
+The entrypoint (`scripts/edz-lite-entrypoint.sh`) loops: monthly source scan
+when due → `run --live` → sleep. A `paused` unit makes the loop back off.
+
+Switchover: stop the old container but **keep it** for rollback.
+
+```bash
+docker stop edz-v2-production
+docker update --restart=no edz-v2-production
+# rollback:
+docker update --restart=unless-stopped edz-v2-production && docker start edz-v2-production
+docker stop edz-lite
+```
+
+Never run both pipelines at once: they post to the same destination channel.
+
 ## 7. Incidents and recovery
 
 | `stop_reason` | Meaning | Action |
