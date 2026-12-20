@@ -1,0 +1,11 @@
+[Unit]
+Description=Run OUMIJIA EDZ Lite host watchdog every 60 seconds
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=edz-lite-watchdog.service
+
+[Install]
+WantedBy=timers.target
