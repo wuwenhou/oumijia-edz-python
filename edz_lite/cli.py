@@ -151,7 +151,26 @@ def _summary_counts(conn) -> dict[str, Any]:
             if _has_table(conn, "duplicate_parts")
             else 0
         ),
+        "library": _library_summary(conn),
     }
+
+
+def _library_summary(conn) -> dict[str, Any]:
+    if not _has_table(conn, "library_jobs"):
+        return {"available": False, "jobs": {}, "hashes": 0}
+    try:
+        jobs = {
+            row["status"]: int(row["n"])
+            for row in conn.execute("SELECT status, COUNT(*) AS n FROM library_jobs GROUP BY status")
+        }
+        hashes = (
+            int(conn.execute("SELECT COUNT(*) FROM library_hashes").fetchone()[0])
+            if _has_table(conn, "library_hashes")
+            else 0
+        )
+    except Exception:
+        return {"available": False, "jobs": {}, "hashes": 0}
+    return {"available": True, "jobs": jobs, "hashes": hashes}
 
 
 def _notification_summary(conn) -> dict[str, Any]:
@@ -512,6 +531,12 @@ def cmd_check_senders(args: argparse.Namespace) -> int:
             result["control"] = ControlConfig.from_env().safe_summary()
         except Exception as exc:
             result["control"] = {"error": redact_secrets(f"{type(exc).__name__}: {exc}")}
+        try:
+            from .library import LibraryConfig
+
+            result["library"] = LibraryConfig.from_env().safe_summary()
+        except Exception as exc:
+            result["library"] = {"error": redact_secrets(f"{type(exc).__name__}: {exc}")}
     except Exception as exc:
         result["notify"] = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
         result["ok"] = False
@@ -567,6 +592,37 @@ def _build_transport(*, include_senders: bool = True, send_delay: float = 0.0):
     from .sender_pool import build_transport_from_env
 
     return build_transport_from_env(send_delay=send_delay, include_senders=include_senders)
+
+
+def _start_library_api(db_path: Path, data_dir: Path, transport):
+    """Start the private EDZ library API next to the pipeline (never fatal)."""
+    from .library import LibraryApi, LibraryConfig
+    from .notify import redact_secrets
+
+    cfg = LibraryConfig.from_env()
+    if not cfg.configured:
+        return None
+    try:
+        api = LibraryApi(db_path, transport, cfg, data_dir)
+        port = api.start()
+        print(
+            json.dumps(
+                {"library_api": {**cfg.safe_summary(), "ok": True, "bound_port": port}},
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+        return api
+    except Exception as exc:
+        print(
+            json.dumps(
+                {"library_api": {"ok": False,
+                                 "error": redact_secrets(f"{type(exc).__name__}: {exc}")[:300]}},
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+        return None
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -628,6 +684,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             else:
                 cfg.max_parallel_posts = 1
             pipeline = Pipeline(conn, transport, toolbox, config=cfg)
+            library = _start_library_api(db_path, data_dir, transport)
             try:
                 report = pipeline.run(limit=args.limit, retry_paused=args.retry_paused)
             except BaseException as exc:
@@ -639,6 +696,9 @@ def cmd_run(args: argparse.Namespace) -> int:
                     except Exception:
                         pass
                 raise
+            finally:
+                if library is not None:
+                    library.stop()
             if notifier is not None:
                 try:
                     notifier.tick()

@@ -221,6 +221,37 @@ CREATE TABLE IF NOT EXISTS notifications (
 CREATE INDEX IF NOT EXISTS idx_notifications_due
     ON notifications(state, next_attempt_at, id);
 CREATE INDEX IF NOT EXISTS idx_notifications_state ON notifications(state, id);
+
+-- Internal: EDZ library download jobs for the Tool Oumijia add-in.  Files are
+-- downloaded from the destination channel and served with HTTP Range support;
+-- nothing here is exported to XLSX or mixed with the public tables.
+CREATE TABLE IF NOT EXISTS library_jobs (
+    job_id TEXT PRIMARY KEY,
+    upload_stt INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    bytes_done INTEGER NOT NULL DEFAULT 0,
+    file_name TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL DEFAULT '',
+    file_path TEXT,
+    error TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    expires_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_library_jobs_upload
+    ON library_jobs(upload_stt, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_library_jobs_expiry ON library_jobs(expires_at);
+
+-- Internal: SHA-256 cache for Uploads rows (Telegram does not store a content
+-- hash).  Filled from output_parts when known and from verified downloads.
+CREATE TABLE IF NOT EXISTS library_hashes (
+    upload_stt INTEGER PRIMARY KEY,
+    sha256 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    computed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_library_hashes_sha ON library_hashes(sha256);
 """
 
 
@@ -264,6 +295,20 @@ def init_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA_SQL)
     conn.execute(f"PRAGMA user_version={int(C.SCHEMA_VERSION)}")
     _backfill_duplicate_parts(conn)
+    _backfill_library_hashes(conn)
+
+
+def _backfill_library_hashes(conn: sqlite3.Connection) -> None:
+    """Cache SHA-256 values already known from posted output parts.
+
+    Idempotent: an existing cached hash is never overwritten here (a verified
+    download is authoritative), only missing Uploads rows are filled.
+    """
+    conn.execute(
+        "INSERT OR IGNORE INTO library_hashes(upload_stt, sha256, size_bytes, computed_at) "
+        "SELECT upload_stt, sha256, size_bytes, updated_at FROM output_parts "
+        "WHERE upload_stt IS NOT NULL AND sha256<>'' GROUP BY upload_stt"
+    )
 
 
 def _backfill_duplicate_parts(conn: sqlite3.Connection) -> None:

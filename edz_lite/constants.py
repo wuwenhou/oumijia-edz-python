@@ -5,7 +5,7 @@ Order matters: the exporter writes the same sheet names and column order.
 """
 from __future__ import annotations
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SHEET_DOWNLOADS = "Downloads"
 SHEET_UPLOADS = "Uploads"
