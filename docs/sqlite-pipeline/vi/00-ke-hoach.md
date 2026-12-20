@@ -58,18 +58,26 @@ một `BEGIN IMMEDIATE` duy nhất. Chạy lại planner là idempotent.
 - **Origin**: một file EDZ bên trong nguồn (EDZ trực tiếp, EDZ lồng trong 7z,
   hoặc EDZ con của bundle).
 - **Part**: một EDZ đầu ra có thể đăng, sau khi tách bằng `edzsplit split
-  --closure full --strict-part` (hoặc EDZ đã sẵn một part).
+  --closure full --strict-part --jobs 1` (hoặc EDZ đã sẵn một part).
 
-Luồng nội dung:
+Luồng nội dung (xử lý và đăng xen kẽ từng origin):
 
 1. Tải nguồn theo `(chat_id, message_id)` vào thư mục làm việc.
 2. `7z l` có kiểm soát đường dẫn thành viên + `7z t` cho file nguồn.
-3. Nếu 7z chứa EDZ lồng: giải nén từng EDZ bằng `7z x -so -spd`.
-4. Với mỗi EDZ: `edzsplit inspect --json`; nếu `partPackages == 1` → verify và
-   đăng nguyên file; nếu `> 1` → `edzsplit split`, rồi verify từng output
-   (7z test + `edzsplit verify` + inspect `partPackages == 1` + size > 0 +
-   sha256).
-5. Đăng từng part theo thứ tự tự nhiên của tên file.
+3. Với từng EDZ trong 7z (theo thứ tự): giải nén đúng EDZ đó bằng
+   `7z x -so -spd`, `edzsplit inspect --json`; nếu `partPackages == 1` →
+   verify và đăng nguyên file; nếu `> 1` → `edzsplit split --jobs 1`, rồi
+   verify từng output (7z test + `edzsplit verify` + inspect
+   `partPackages == 1` + size > 0 + sha256). Các part hợp lệ được ghi vào
+   `output_parts` ngay; bản EDZ lồng được xóa sau khi đăng ký xong.
+4. Sau mỗi origin, nếu số part `ready` đủ lấp đầy các làn gửi (hoặc đã hết
+   origin) thì đăng ngay các part đó theo thứ tự tự nhiên của tên file; part
+   đăng xong/trùng/lỗi bị xóa khỏi đĩa ngay. Với 1 làn: giải nén → tách →
+   đăng → giải nén EDZ kế tiếp. File nguồn trên cùng chỉ bị xóa khi unit kết
+   thúc.
+5. `content_done=1` được ghi ngay khi origin cuối cùng xử lý xong, **trước**
+   khi đăng lô cuối, để lỗi mạng/FloodWait khi đăng thử lại không phải tải
+   lại nguồn hay test lại 7z.
 
 ### Đăng song song 4 làn (sender pool)
 

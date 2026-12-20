@@ -61,18 +61,26 @@ idempotent.
 - **Origin**: one EDZ file inside a source (direct EDZ, EDZ nested in 7z, or a
   child EDZ of a bundle).
 - **Part**: one postable output EDZ, after `edzsplit split --closure full
-  --strict-part` (or an EDZ that already has a single part).
+  --strict-part --jobs 1` (or an EDZ that already has a single part).
 
-Content flow:
+Content flow (processing and posting are interleaved per origin):
 
 1. Download sources by `(chat_id, message_id)` into the work directory.
 2. Guarded `7z l` member listing + `7z t` integrity test of the source.
-3. If the 7z contains nested EDZ files: extract each with `7z x -so -spd`.
-4. For each EDZ: `edzsplit inspect --json`; if `partPackages == 1` → verify
-   and post as-is; if `> 1` → `edzsplit split`, then verify each output
-   (7z test + `edzsplit verify` + inspect `partPackages == 1` + size > 0 +
-   sha256).
-5. Post each part in natural filename order.
+3. For each EDZ inside the 7z, in order: extract just that EDZ with
+   `7z x -so -spd`, run `edzsplit inspect --json`; if `partPackages == 1` →
+   verify and post as-is; if `> 1` → `edzsplit split --jobs 1`, then verify
+   each output (7z test + `edzsplit verify` + inspect `partPackages == 1` +
+   size > 0 + sha256). Valid parts are registered in `output_parts`
+   immediately; the extracted nested EDZ copy is deleted after registration.
+4. After each origin, once enough `ready` parts exist to fill the sender lanes
+   (or no origins remain), post those parts in natural filename order; posted,
+   duplicate and failed part files are deleted from disk immediately. With one
+   lane this is extract → split → post → extract the next EDZ. The top-level
+   source file is only deleted when the unit finishes.
+5. `content_done=1` is written as soon as the last origin has been processed,
+   **before** posting the final batch, so a transient send failure retries at
+   posting without re-downloading or re-testing the archive.
 
 ### Parallel posting, 4 lanes (sender pool)
 

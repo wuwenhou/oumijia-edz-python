@@ -173,3 +173,31 @@ lý do để người bảo trì sau hiểu vì sao chứ không chỉ thấy g�
 - **Hệ quả**: dữ liệu trùng truy vấn được bằng SQL/CLI, không đụng 3 sheet công
   khai, không làm thay đổi `Uploads`/`Errors`; DB cũ tự backfill khi mở bằng
   bản mới.
+
+## Q17. Giải nén → tách → đăng xen kẽ theo từng origin
+
+- **Bối cảnh**: bản đầu của `edz-lite` giải nén/tách toàn bộ 7z rồi mới đăng,
+  nên 7z lớn (ví dụ `Balluff IEC+NFPA.7z` 1,78 GB) phải chờ hết mọi EDZ con
+  mới có bài đầu tiên và chiếm đĩa tạm bằng toàn bộ nội dung đã giải nén +
+  output split. Bản production cũ `edz-v2-production` đăng ký từng output bền
+  vững ngay và để publisher chạy độc lập, nên vừa đăng vừa xử lý tiếp.
+- **Quyết định**: trong một unit, xử lý từng origin một: giải nén đúng EDZ đó
+  (hoặc dùng EDZ trực tiếp), inspect/split (`--jobs 1` — lấy từ `split_one`
+  của bản cũ), verify, ghi `output_parts`; đăng ngay khi số part `ready` đủ
+  lấp đầy các làn gửi (hoặc sau origin cuối); xóa file part đã đăng/trùng/lỗi
+  và bản EDZ lồng ngay sau khi đăng ký. File nguồn cấp trên giữ đến khi
+  `_finish_unit` dọn cả cây. Đánh `content_done=1` ngay sau origin cuối, trước
+  khi đăng lô cuối, để retry lỗi gửi không tải lại nguồn/test lại 7z.
+- **Đã xem xét nhưng chưa lấy từ bản production cũ** (ứng viên cho vòng sau):
+  tách từng part bằng `edzsplit split --from-file --strict-part
+  --verify-structural --fix-refs never --jobs 1` (giảm thêm đỉnh đĩa trong một
+  EDZ nhiều part nhưng phải mở lại archive mỗi part); kiểm tra headroom đĩa
+  trước khi giải nén + trạng thái `deferred/held`; cooldown FloodWait lưu bền
+  (`flood_until` không rút ngắn); đối soát đích fail-closed theo caption
+  `^SHA-256: <64hex>$` + kích thước; chính sách delay/rate theo lịch.
+- **Hệ quả**: RAM gần như không đổi (Telethon/7z streaming theo chunk), nhưng
+  đỉnh đĩa tạm giảm còn xấp xỉ một EDZ + output split của nó thay vì toàn bộ
+  7z, và bài đầu tiên lên sớm hơn nhiều. Đánh đổi: nếu lỗi gửi tạm thời giữa
+  chừng, lần thử lại phải list/test lại file 7z nguồn (các origin đã xong được
+  bỏ qua nhờ `origin_items`), và archive dạng solid có thể bị giải nén lại
+  từ đầu cho mỗi EDZ con.

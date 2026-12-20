@@ -185,3 +185,35 @@ with its rationale so future maintainers understand *why*, not just *what*.
 - **Consequence**: duplicates are queryable via SQL/CLI, the three public sheets
   stay untouched, and `Uploads`/`Errors` are unchanged; older DBs backfill
   automatically the first time the new build opens them.
+
+## D17. Interleaved extract → split → post per origin
+
+- **Context**: the first `edz-lite` build extracted/split the whole 7z before
+  posting anything, so a large 7z (e.g. `Balluff IEC+NFPA.7z`, 1.78 GB) waited
+  for every nested EDZ before the first upload and used temporary disk for all
+  extracted content plus all split outputs. The legacy `edz-v2-production`
+  registered each durable output immediately and let its publisher run
+  independently, overlapping posting with processing.
+- **Decision**: inside a unit, process one origin at a time: extract just that
+  EDZ (or use the direct EDZ), inspect/split (`--jobs 1`, adopted from legacy
+  `split_one`), verify and record `output_parts`; post as soon as enough `ready`
+  parts exist to fill the sender lanes (or after the last origin); delete
+  posted/duplicate/failed part files and the extracted nested EDZ copy
+  immediately after registration. The top-level source stays until
+  `_finish_unit` removes the unit tree. `content_done=1` is written right after
+  the last origin, before the final posting batch, so a send retry never
+  re-downloads the source or re-tests the 7z.
+- **Reviewed but not adopted yet from legacy production** (candidates for a
+  later pass): per-part splitting with `edzsplit split --from-file
+  --strict-part --verify-structural --fix-refs never --jobs 1` (further cuts
+  peak disk inside one multi-part EDZ at the cost of reopening the archive per
+  part); disk-headroom admission before extract + `deferred/held` states;
+  persistent FloodWait cooldown (`flood_until`, never shortened); fail-closed
+  destination reconciliation by caption `^SHA-256: <64hex>$` + size; scheduled
+  delay/rate policy.
+- **Consequence**: RAM stays roughly flat (Telethon/7z stream in chunks), but
+  peak temporary disk drops to roughly one EDZ plus its split outputs instead
+  of the whole 7z, and the first upload starts much sooner. Trade-offs: after a
+  mid-unit transient send failure the retry must list/test the top-level 7z
+  again (finished origins are skipped via `origin_items`), and a solid 7z may
+  be decompressed from the start for each nested EDZ.

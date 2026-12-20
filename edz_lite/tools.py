@@ -288,6 +288,9 @@ class RealToolbox:
             "--out", str(out_dir),
             "--closure", "full",
             "--strict-part",
+            # One part writer at a time bounds peak memory and temporary disk
+            # use (same setting as production v23's split_one).
+            "--jobs", "1",
         ]
         if log_path is not None:
             args += ["--log", str(log_path)]

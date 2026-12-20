@@ -118,6 +118,31 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
   (attempt 2) lúc 02:44 UTC và đang tải lại từ đầu (~0,6 MB/giây, dự kiến
   khoảng 45 phút).
 
+### Giải nén → tách → đăng xen kẽ theo từng origin (2026-12-20)
+
+- Rà soát bản production cũ `edz-v2-production` (v23): lấy cách đăng ký từng
+  output bền vững và để publisher chạy độc lập (không chờ hết 7z). `edz-lite`
+  chuyển sang xử lý từng origin: giải nén đúng EDZ con (hoặc EDZ trực tiếp) →
+  inspect/split (`edzsplit split --jobs 1`) → verify/ghi `output_parts` → đăng
+  ngay khi số part `ready` đủ lấp đầy các làn gửi (hoặc sau origin cuối) → xóa
+  file part đã đăng/trùng/lỗi và bản EDZ lồng trước khi sang EDZ kế tiếp.
+  File nguồn trên cùng giữ đến khi unit kết thúc. `content_done=1` được ghi
+  ngay sau origin cuối, trước lô đăng cuối, nên retry lỗi gửi không phải tải
+  lại nguồn hay test lại 7z.
+- Test mới: với 1 làn, thứ tự là extract → post → extract → post; retry sau
+  FloodWait không giải nén lại origin đã xong và không sinh `Errors`.
+- Test máy chủ: `134 passed, 1 skipped` (các file test `edz_lite`, có đặt
+  `EDZ_LITE_7Z`/`EDZ_LITE_EDZSPLIT`); toàn repo `241 passed, 1 skipped`, chỉ
+  còn 1 lỗi legacy có sẵn.
+- Đã xem xét nhưng chưa đưa vào (ứng viên vòng sau, chi tiết ở Q17): tách
+  từng part bằng `--from-file` để giảm thêm đỉnh đĩa trong một EDZ nhiều part;
+  guard headroom đĩa trước khi giải nén; cooldown FloodWait lưu bền; đối soát
+  đích fail-closed theo caption SHA-256 + kích thước; chính sách delay/rate
+  theo lịch.
+- Lưu ý: container đang chạy vẫn là image build lúc 02:43 UTC (có 4 làn song
+  song, chưa có xử lý xen kẽ); `row:3` vẫn đang tải (~0,8 GB lúc 03:05 UTC).
+  Cần build lại image + tạo lại container sau khi `row:3` xong để dùng bản mới.
+
 ## Lỗi có sẵn, không liên quan
 
 - `tests/test_snapshot_watermark_golden.py` (legacy) fail vì thiếu
@@ -129,8 +154,9 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
 
 1. Theo dõi `row:3` chạy hết với 4 làn: xác nhận tốc độ, không có part kẹt
    `posting`, không sinh `Errors`, `Uploads`/`duplicate_parts` tăng đúng.
-2. Commit + push mã nguồn và tài liệu đã cập nhật lên nhánh
-   `feat/sqlite-control-pipeline` (PR #16 draft).
+2. Sau khi `row:3` xong (không cắt ngang lúc đang tải): build lại image
+   `oumijia/edz-lite:dev` + tạo lại container để chạy bản xử lý xen kẽ; xác
+   nhận 4 làn song song trên unit kế tiếp.
 3. Xuất workbook cập nhật sau khi sao lưu bản gốc; giữ `edz-v2-production`
    dừng để rollback đến khi chủ dự án xác nhận.
 4. Cân nhắc xoay vòng sudo password đã từng trao đổi trong chat.

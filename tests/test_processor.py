@@ -219,6 +219,88 @@ def test_7z_single_with_nested_edz_posts_each_in_order(tmp_path):
     conn.close()
 
 
+def test_nested_edz_extracts_and_posts_one_origin_at_a_time(tmp_path):
+    data1 = b"nested-edz-one"
+    data2 = b"nested-edz-two"
+    toolbox = StubToolbox()
+    n1 = ArchiveMember("sub/One.edz", len(data1))
+    n2 = ArchiveMember("other/Two.edz", len(data2))
+    toolbox.listings["Pack.7z"] = ArchiveListing(
+        members=[n1, n2], nested_edz=[n1, n2], total_size=len(data1) + len(data2),
+    )
+    toolbox.extracts[("Pack.7z", "sub/One.edz")] = data1
+    toolbox.extracts[("Pack.7z", "other/Two.edz")] = data2
+    events: list[tuple[str, str]] = []
+    original_extract = toolbox.extract_member
+
+    def recording_extract(archive, member_path, destination):
+        events.append(("extract", Path(member_path).name))
+        return original_extract(archive, member_path, destination)
+
+    rows = [make_download(1, C.KIND_7Z_SINGLE, "Pack.7z", size_bytes=50, message_id=10)]
+    pipeline, conn, transport, toolbox, clock = setup(tmp_path, rows, toolbox=toolbox)
+    toolbox.extract_member = recording_extract
+    original_send = transport.send_document
+
+    def recording_send(chat_id, path, file_name, caption=""):
+        events.append(("send", file_name))
+        return original_send(chat_id, path, file_name, caption)
+
+    transport.send_document = recording_send
+    report = pipeline.run()
+    assert report.processed[0]["posted"] == 2
+    # With one sender lane the first EDZ is uploaded (and deleted) before the
+    # next nested EDZ is even extracted from the top-level 7z.
+    assert events == [
+        ("extract", "One.edz"), ("send", "One.edz"),
+        ("extract", "Two.edz"), ("send", "Two.edz"),
+    ]
+    assert workdir(tmp_path, "row:1").exists() is False
+    conn.close()
+
+
+def test_nested_edz_transient_send_resumes_without_reextracting(tmp_path):
+    data1 = b"nested-edz-one"
+    data2 = b"nested-edz-two"
+    toolbox = StubToolbox()
+    n1 = ArchiveMember("One.edz", len(data1))
+    n2 = ArchiveMember("Two.edz", len(data2))
+    toolbox.listings["Pack.7z"] = ArchiveListing(
+        members=[n1, n2], nested_edz=[n1, n2], total_size=len(data1) + len(data2),
+    )
+    toolbox.extracts[("Pack.7z", "One.edz")] = data1
+    toolbox.extracts[("Pack.7z", "Two.edz")] = data2
+    rows = [make_download(1, C.KIND_7Z_SINGLE, "Pack.7z", size_bytes=50, message_id=10)]
+    pipeline, conn, transport, toolbox, clock = setup(
+        tmp_path, rows, toolbox=toolbox, backoff_base=1, backoff_max=5,
+    )
+    transport.send_actions = ["ok", TransientTransportError("FloodWait", retry_after=5)]
+    report = pipeline.run()
+    assert report.stop_reason == "retry_wait"
+    assert conn.execute("SELECT status FROM output_parts WHERE part_name='One.edz'").fetchone()[0] == C.PART_POSTED
+    assert conn.execute("SELECT status FROM output_parts WHERE part_name='Two.edz'").fetchone()[0] == C.PART_READY
+    assert conn.execute("SELECT COUNT(*) FROM errors").fetchone()[0] == 0
+
+    clock.advance(5)
+    report2 = pipeline.run()
+    assert report2.stop_reason == "queue_empty"
+    assert [c["file_name"] for c in transport.send_calls] == ["One.edz", "Two.edz", "Two.edz"]
+    assert [c for c in toolbox.calls if c == ("extract", "Pack.7z", "One.edz")] == [
+        ("extract", "Pack.7z", "One.edz")
+    ]
+    assert [c for c in toolbox.calls if c == ("extract", "Pack.7z", "Two.edz")] == [
+        ("extract", "Pack.7z", "Two.edz")
+    ]
+    unit = conn.execute("SELECT * FROM units WHERE unit_key='row:1'").fetchone()
+    assert unit["status"] == C.UNIT_DONE
+    assert unit["content_done"] == 1
+    assert unit["attempts"] == 2
+    assert conn.execute("SELECT COUNT(*) FROM uploads").fetchone()[0] == 2
+    assert conn.execute("SELECT COUNT(*) FROM errors").fetchone()[0] == 0
+    assert workdir(tmp_path, "row:1").exists() is False
+    conn.close()
+
+
 def test_7z_without_edz_records_error_and_deletes_source(tmp_path):
     toolbox = StubToolbox()
     toolbox.listings["Empty.7z"] = ArchiveListing(

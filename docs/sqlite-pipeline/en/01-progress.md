@@ -120,6 +120,34 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
   again (attempt 2) at 02:44 UTC and restarted its download from scratch
   (~0.6 MB/s, roughly 45 minutes expected).
 
+### Interleaved extract → split → post per origin (2026-12-20)
+
+- Reviewed legacy `edz-v2-production` (v23) and adopted its durable per-output
+  registration / independent publisher idea: `edz-lite` now handles one origin
+  at a time — extract just that nested EDZ (or use the direct EDZ) →
+  inspect/split (`edzsplit split --jobs 1`) → verify and record `output_parts`
+  → post as soon as enough `ready` parts fill the sender lanes (or after the
+  last origin) → delete posted/duplicate/failed part files and the extracted
+  EDZ copy before moving to the next EDZ. The top-level source stays until the
+  unit finishes. `content_done=1` is written right after the last origin,
+  before the final posting batch, so a send retry never re-downloads the source
+  or re-tests the 7z.
+- New tests: with one lane the event order is extract → post → extract → post;
+  a FloodWait retry does not re-extract finished origins and creates no
+  `Errors` row.
+- Server tests: `134 passed, 1 skipped` (the `edz_lite` test files with
+  `EDZ_LITE_7Z`/`EDZ_LITE_EDZSPLIT` set); whole repo `241 passed, 1 skipped`
+  with only the pre-existing legacy failure left.
+- Reviewed but not adopted yet (candidates for a later pass, see D17):
+  per-part splitting via `--from-file` to cut peak disk further inside one
+  multi-part EDZ; disk-headroom admission before extract; persistent FloodWait
+  cooldown; fail-closed destination reconciliation by SHA-256 caption + size;
+  scheduled delay/rate policy.
+- Note: the running container is still the image built at 02:43 UTC (4 lanes,
+  without interleaved processing); `row:3` is still downloading (~0.8 GB at
+  03:05 UTC). Rebuild the image and recreate the container after `row:3`
+  finishes to deploy the new behaviour.
+
 ## Pre-existing, unrelated failure
 
 - `tests/test_snapshot_watermark_golden.py` (legacy) fails because
@@ -131,8 +159,9 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
 
 1. Watch `row:3` finish with 4 lanes: confirm throughput, no stuck `posting`
    parts, no new `Errors`, and expected `Uploads`/`duplicate_parts` growth.
-2. Commit + push the updated code and docs to `feat/sqlite-control-pipeline`
-   (Draft PR #16).
+2. After `row:3` finishes (do not cut it mid-download): rebuild
+   `oumijia/edz-lite:dev` and recreate the container to deploy interleaved
+   processing; confirm 4-lane parallel posting on the next unit.
 3. Export the updated workbook after backing up the original; keep
    `edz-v2-production` stopped for rollback until the owner confirms.
 4. Consider rotating the sudo password previously shared in chat.

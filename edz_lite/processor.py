@@ -106,6 +106,7 @@ class OriginSpec:
     member_path: str | None
     display_name: str
     local_path: Path | None = None
+    size_bytes: int = 0
 
 
 def _safe_dirname(unit_key: str) -> str:
@@ -331,9 +332,12 @@ class Pipeline:
             )
             return self._finish_unit(unit_key, work, now)
 
-        # --- content: download sources, then extract / split / verify once --
-        # Once content_done=1 the sources and split outputs are already
-        # registered; resuming only needs to finish posting the ready parts.
+        stats: dict[str, int] = {"posted": 0, "duplicates": 0, "rejected": 0, "invalid": 0}
+
+        # --- content: download sources, then extract / split / verify one
+        # origin at a time.  Ready parts are posted between origins so a large
+        # 7z never has to be fully extracted before the first upload starts
+        # and already-posted parts are deleted from disk immediately.
         if not int(unit["content_done"]):
             if unit["kind"] == C.KIND_7Z_MULTI:
                 analysis = planner.unit_set_analysis(self.conn, unit_key)
@@ -341,76 +345,166 @@ class Pipeline:
                     self._record_missing_volume_error(unit, members, analysis, now)
                     return self._finish_unit(unit_key, work, now)
 
-            sources_dir = work.sources
-            sources_dir.mkdir(parents=True, exist_ok=True)
-            source_files: list[Path] = []
-            for m in members:
-                file_name = safe_basename(m["file_name"])
-                dest = sources_dir / file_name
-                expected = int(m["size_bytes"])
-                if dest.is_file() and dest.stat().st_size == expected:
-                    source_files.append(dest)
-                    continue
-                if dest.exists():
-                    dest.unlink()
-                try:
-                    got = self.transport.download_document(
-                        int(m["chat_id"]), int(m["message_id"]), dest
-                    )
-                except PermanentTransportError as exc:
-                    dest.unlink(missing_ok=True)
-                    if unit["kind"] == C.KIND_7Z_MULTI:
-                        self._record_archive_error(
-                            unit_key, unit["source_name"], int(m["message_id"]),
-                            C.ERR_GROUP_MISSING_VOLUME,
-                            f"Không tải được phần {m['file_name']}: {str(exc)[:1200]}",
-                            now, failing_part=m["file_name"],
-                        )
-                    else:
-                        self._record_archive_error(
-                            unit_key, m["file_name"], int(m["message_id"]),
-                            C.ERR_GROUP_CORRUPT,
-                            f"Không tải được file nguồn: {str(exc)[:1200]}",
-                            now, failing_part=m["file_name"],
-                        )
-                    return self._finish_unit(unit_key, work, now)
-                except TransientTransportError:
-                    dest.unlink(missing_ok=True)
-                    raise
-                if not dest.is_file() or dest.stat().st_size != expected or (
-                    got is not None and int(got) != expected
-                ):
-                    actual = dest.stat().st_size if dest.exists() else None
-                    dest.unlink(missing_ok=True)
-                    raise TransientTransportError(
-                        f"Kích thước tải về không khớp {m['file_name']}: mong đợi {expected}, "
-                        f"nhận {actual if actual is not None else got}"
-                    )
-                with dbm.transaction(self.conn):
-                    self.conn.execute(
-                        "UPDATE unit_members SET state='downloaded' WHERE unit_key=? AND download_stt=?",
-                        (unit_key, m["stt"]),
-                    )
-                source_files.append(dest)
+            source_files = self._ensure_sources(unit, members, work, now)
+            if source_files is None:
+                unit = self._reload_unit(unit_key)
+                self._merge_post_stats(stats, self._post_ready_parts(unit, members, work))
+                return self._finish_unit(unit_key, work, now, stats)
 
-            self._process_content(unit, members, source_files, work, now)
-            unit = self.conn.execute("SELECT * FROM units WHERE unit_key=?", (unit_key,)).fetchone()
+            prepared = self._prepare_content(unit, members, source_files, now)
+            if prepared is None:
+                unit = self._reload_unit(unit_key)
+                self._merge_post_stats(stats, self._post_ready_parts(unit, members, work))
+                return self._finish_unit(unit_key, work, now, stats)
 
-        # --- posting -------------------------------------------------------
-        post_stats = self._post_ready_parts(unit, members, work)
-        return self._finish_unit(unit_key, work, now, post_stats)
+            specs, nested, top_archive = prepared
+            info = self._source_info(unit, members)
+            existing = {
+                row["origin_key"]: row
+                for row in self.conn.execute(
+                    "SELECT * FROM origin_items WHERE unit_key=?", (unit_key,)
+                )
+            }
+            remaining = [
+                spec for spec in specs
+                if existing.get(spec.origin_key) is None
+                or existing[spec.origin_key]["status"] not in (
+                    C.ORIGIN_DONE, C.ORIGIN_EXPANDED, C.ORIGIN_FAILED,
+                )
+            ]
+            # Bounded lookahead: collect enough ready parts to fill every
+            # sender lane, then post that batch before extracting the next
+            # origins.  With one lane this is simply extract -> post -> extract.
+            lanes = max(1, int(self.cfg.max_parallel_posts or 1))
+            if not remaining:
+                self._mark_content_done(unit_key, len(specs))
+            for index, spec in enumerate(remaining):
+                self._process_origin_member(
+                    unit_key, spec, top_archive, nested, work,
+                    info["source_file"], info["source_mid"], now,
+                )
+                is_last = index == len(remaining) - 1
+                if is_last:
+                    # Mark content complete BEFORE posting the final batch so
+                    # a transient send failure resumes at posting without
+                    # re-downloading sources or re-testing the archive.
+                    self._mark_content_done(unit_key, len(specs))
+                ready = self._ready_or_posting_count(unit_key)
+                if ready > 0 and (is_last or ready >= lanes):
+                    self._merge_post_stats(
+                        stats, self._post_ready_parts(self._reload_unit(unit_key), members, work)
+                    )
+            unit = self._reload_unit(unit_key)
+
+        # --- posting: resume path (content_done=1) or final reconciliation.
+        self._merge_post_stats(stats, self._post_ready_parts(unit, members, work))
+        return self._finish_unit(unit_key, work, now, stats)
+
+    def _reload_unit(self, unit_key: str) -> sqlite3.Row:
+        return self.conn.execute("SELECT * FROM units WHERE unit_key=?", (unit_key,)).fetchone()
+
+    def _mark_content_done(self, unit_key: str, origins: int) -> None:
+        with dbm.transaction(self.conn):
+            self.conn.execute(
+                "UPDATE units SET content_done=1, updated_at=? WHERE unit_key=?",
+                (dbm.utc_now_str(self.cfg.now_ts()), unit_key),
+            )
+            dbm.log_event(
+                self.conn, "unit.content_done", unit_key=unit_key,
+                detail={"origins": origins},
+                now_ts=self.cfg.now_ts(),
+            )
+
+    @staticmethod
+    def _merge_post_stats(total: dict[str, int], stats: dict[str, int] | None) -> None:
+        for key, value in (stats or {}).items():
+            total[key] = int(total.get(key, 0)) + int(value)
+
+    def _ready_or_posting_count(self, unit_key: str) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM output_parts WHERE unit_key=? AND status IN (?, ?)",
+            (unit_key, C.PART_READY, C.PART_POSTING),
+        ).fetchone()
+        return int(row["n"])
 
     # ------------------------------------------------------------------
     # Content processing
     # ------------------------------------------------------------------
-    def _process_content(
+    def _ensure_sources(
+        self,
+        unit: sqlite3.Row,
+        members: list[sqlite3.Row],
+        work: UnitWorkDirs,
+        now: float,
+    ) -> list[Path] | None:
+        """Download every source row in order; ``None`` means a handled permanent failure."""
+        unit_key = unit["unit_key"]
+        sources_dir = work.sources
+        sources_dir.mkdir(parents=True, exist_ok=True)
+        source_files: list[Path] = []
+        for m in members:
+            file_name = safe_basename(m["file_name"])
+            dest = sources_dir / file_name
+            expected = int(m["size_bytes"])
+            if dest.is_file() and dest.stat().st_size == expected:
+                source_files.append(dest)
+                continue
+            if dest.exists():
+                dest.unlink()
+            try:
+                got = self.transport.download_document(
+                    int(m["chat_id"]), int(m["message_id"]), dest
+                )
+            except PermanentTransportError as exc:
+                dest.unlink(missing_ok=True)
+                if unit["kind"] == C.KIND_7Z_MULTI:
+                    self._record_archive_error(
+                        unit_key, unit["source_name"], int(m["message_id"]),
+                        C.ERR_GROUP_MISSING_VOLUME,
+                        f"Không tải được phần {m['file_name']}: {str(exc)[:1200]}",
+                        now, failing_part=m["file_name"],
+                    )
+                else:
+                    self._record_archive_error(
+                        unit_key, m["file_name"], int(m["message_id"]),
+                        C.ERR_GROUP_CORRUPT,
+                        f"Không tải được file nguồn: {str(exc)[:1200]}",
+                        now, failing_part=m["file_name"],
+                    )
+                return None
+            except TransientTransportError:
+                dest.unlink(missing_ok=True)
+                raise
+            if not dest.is_file() or dest.stat().st_size != expected or (
+                got is not None and int(got) != expected
+            ):
+                actual = dest.stat().st_size if dest.exists() else None
+                dest.unlink(missing_ok=True)
+                raise TransientTransportError(
+                    f"Kích thước tải về không khớp {m['file_name']}: mong đợi {expected}, "
+                    f"nhận {actual if actual is not None else got}"
+                )
+            with dbm.transaction(self.conn):
+                self.conn.execute(
+                    "UPDATE unit_members SET state='downloaded' WHERE unit_key=? AND download_stt=?",
+                    (unit_key, m["stt"]),
+                )
+            source_files.append(dest)
+        return source_files
+
+    def _prepare_content(
         self,
         unit: sqlite3.Row,
         members: list[sqlite3.Row],
         source_files: list[Path],
-        work: UnitWorkDirs,
         now: float,
-    ) -> None:
+    ) -> tuple[list[OriginSpec], bool, Path] | None:
+        """Validate the top-level source and list the origins to process.
+
+        Returns ``(specs, nested, top_archive)`` or ``None`` when an archive
+        level failure was recorded (with ``content_done`` already set).  No
+        extraction happens here; origins are processed one at a time.
+        """
         unit_key = unit["unit_key"]
         info = self._source_info(unit, members)
         source_file = info["source_file"]
@@ -422,7 +516,7 @@ class Pipeline:
                 unit_key, source_file, source_mid, C.ERR_GROUP_UNSUPPORTED,
                 f"Loại không hỗ trợ: {kind}", now,
             )
-            return
+            return None
 
         top_archive = source_files[0]
         top_is_edz = kind == C.KIND_EDZ
@@ -438,7 +532,7 @@ class Pipeline:
                 unit_key, source_file, source_mid, C.ERR_GROUP_CORRUPT,
                 f"Không đọc được / file hỏng: {str(exc)[:1200]}", now,
             )
-            return
+            return None
         try:
             test_ok, test_detail = self.toolbox.test_archive(top_archive)
         except ToolError as exc:
@@ -450,7 +544,7 @@ class Pipeline:
                 unit_key, source_file, source_mid, C.ERR_GROUP_CORRUPT,
                 f"7z test thất bại: {test_detail[:1200]}", now,
             )
-            return
+            return None
 
         if listing.nested_edz:
             # 7z archive or EDZ bundle containing ready-made EDZ files.
@@ -459,96 +553,76 @@ class Pipeline:
                     origin_key=f"o{idx:03d}",
                     member_path=member.path,
                     display_name=safe_basename(member.path),
+                    size_bytes=int(member.size),
                 )
                 for idx, member in enumerate(listing.nested_edz)
             ]
-            nested = True
-        elif top_is_edz:
-            specs = [
+            return specs, True, top_archive
+        if top_is_edz:
+            return [
                 OriginSpec(
                     origin_key="o000",
                     member_path=None,
                     display_name=top_display,
                     local_path=top_archive,
                 )
-            ]
-            nested = False
+            ], False, top_archive
+        self._record_archive_error(
+            unit_key, source_file, source_mid, C.ERR_GROUP_NO_EDZ,
+            "File 7z không chứa tệp EDZ nào", now,
+        )
+        return None
+
+    def _process_origin_member(
+        self,
+        unit_key: str,
+        spec: OriginSpec,
+        top_archive: Path,
+        nested: bool,
+        work: UnitWorkDirs,
+        source_file: str,
+        source_mid: int,
+        now: float,
+    ) -> None:
+        """Extract one nested EDZ member (or use the direct EDZ) and register its parts."""
+        origin_dir = work.origin_dir(spec.origin_key)
+        if origin_dir.exists():
+            shutil.rmtree(origin_dir)
+        origin_dir.mkdir(parents=True, exist_ok=True)
+        # Stale uncommitted outputs can exist after a crash mid-origin.
+        stale_parts = work.parts_dir(spec.origin_key)
+        if stale_parts.exists():
+            shutil.rmtree(stale_parts)
+        local_edz: Path
+        if nested:
+            member_path = spec.member_path or ""
+            local_edz = origin_dir / spec.display_name
+            try:
+                self.toolbox.extract_member(top_archive, member_path, local_edz)
+            except ToolError as exc:
+                if _is_infra_tool_error(exc):
+                    raise TransientTransportError(f"Lỗi công cụ khi giải nén {member_path}: {exc}") from exc
+                self._record_whole_origin_failure(
+                    unit_key, spec.origin_key, member_path, spec.display_name,
+                    source_file, source_mid, C.ERR_GROUP_CORRUPT,
+                    f"7z không giải nén được: {str(exc)[:1200]}", False, now,
+                )
+                return
+            if not local_edz.is_file() or local_edz.stat().st_size != spec.size_bytes:
+                local_edz.unlink(missing_ok=True)
+                self._record_whole_origin_failure(
+                    unit_key, spec.origin_key, member_path, spec.display_name,
+                    source_file, source_mid, C.ERR_GROUP_CORRUPT,
+                    "Kích thước EDZ giải nén không khớp danh sách 7z", False, now,
+                )
+                return
         else:
-            self._record_archive_error(
-                unit_key, source_file, source_mid, C.ERR_GROUP_NO_EDZ,
-                "File 7z không chứa tệp EDZ nào", now,
-            )
-            return
-
-        existing = {
-            row["origin_key"]: row
-            for row in self.conn.execute(
-                "SELECT * FROM origin_items WHERE unit_key=?", (unit_key,)
-            )
-        }
-        for spec in specs:
-            committed = existing.get(spec.origin_key)
-            if committed is not None and committed["status"] in (
-                C.ORIGIN_DONE, C.ORIGIN_EXPANDED, C.ORIGIN_FAILED,
-            ):
-                continue
-            origin_dir = work.origin_dir(spec.origin_key)
-            if origin_dir.exists():
-                shutil.rmtree(origin_dir)
-            origin_dir.mkdir(parents=True, exist_ok=True)
-            # Stale uncommitted outputs can exist after a crash mid-origin.
-            stale_parts = work.parts_dir(spec.origin_key)
-            if stale_parts.exists():
-                shutil.rmtree(stale_parts)
-            local_edz: Path
-            if nested:
-                member_path = spec.member_path or ""
-                member = next((m for m in listing.nested_edz if m.path == member_path), None)
-                if member is None:
-                    # Should not happen because specs come from the listing.
-                    self._record_whole_origin_failure(
-                        unit_key, spec.origin_key, spec.origin_key, spec.display_name,
-                        source_file, source_mid, C.ERR_GROUP_CORRUPT,
-                        "Không tìm thấy thành viên trong danh sách 7z", False, now,
-                    )
-                    continue
-                local_edz = origin_dir / spec.display_name
-                try:
-                    self.toolbox.extract_member(top_archive, member.path, local_edz)
-                except ToolError as exc:
-                    if _is_infra_tool_error(exc):
-                        raise TransientTransportError(f"Lỗi công cụ khi giải nén {member.path}: {exc}") from exc
-                    self._record_whole_origin_failure(
-                        unit_key, spec.origin_key, member.path, spec.display_name,
-                        source_file, source_mid, C.ERR_GROUP_CORRUPT,
-                        f"7z không giải nén được: {str(exc)[:1200]}", False, now,
-                    )
-                    continue
-                if not local_edz.is_file() or local_edz.stat().st_size != member.size:
-                    local_edz.unlink(missing_ok=True)
-                    self._record_whole_origin_failure(
-                        unit_key, spec.origin_key, member.path, spec.display_name,
-                        source_file, source_mid, C.ERR_GROUP_CORRUPT,
-                        "Kích thước EDZ giải nén không khớp danh sách 7z", False, now,
-                    )
-                    continue
-            else:
-                assert spec.local_path is not None
-                local_edz = spec.local_path
-            self._process_origin_edz(
-                unit_key, spec, local_edz, work, source_file, source_mid,
-                whole_failure_archive_level=(not nested and top_is_edz), now=now,
-            )
-
-        with dbm.transaction(self.conn):
-            self.conn.execute(
-                "UPDATE units SET content_done=1, updated_at=? WHERE unit_key=?",
-                (dbm.utc_now_str(self.cfg.now_ts()), unit_key),
-            )
-            dbm.log_event(
-                self.conn, "unit.content_done", unit_key=unit_key,
-                detail={"origins": len(specs)}, now_ts=self.cfg.now_ts(),
-            )
+            assert spec.local_path is not None
+            local_edz = spec.local_path
+        self._process_origin_edz(
+            unit_key, spec, local_edz, work, source_file, source_mid,
+            whole_failure_archive_level=(not nested and top_archive == spec.local_path), now=now,
+        )
 
     def _process_origin_edz(
         self,
