@@ -30,8 +30,8 @@ def test_schema_creates_public_and_internal_tables(tmp_path):
     }
     expected = {
         "downloads", "uploads", "errors",
-        "meta", "upload_keys", "units", "unit_members", "origin_items",
-        "output_parts", "error_links", "scan_state", "events",
+        "meta", "upload_keys", "duplicate_parts", "units", "unit_members",
+        "origin_items", "output_parts", "error_links", "scan_state", "events",
     }
     assert expected <= tables
     assert conn.execute("PRAGMA user_version").fetchone()[0] == C.SCHEMA_VERSION
@@ -210,3 +210,81 @@ def test_open_store_without_create_requires_existing(tmp_path):
 def test_utc_formatting():
     assert dbm.utc_now_str(0) == "1970-01-01 00:00:00"
     assert dbm.utc_now_str(FIXED_NOW_TS) == "2026-12-19 10:00:00"
+
+
+def test_record_duplicate_normalizes_resolves_upload_and_is_idempotent(tmp_path):
+    conn, _ = open_tmp_db(tmp_path)
+    insert_uploads(conn, [
+        make_upload(1, "Dir/PartA.edz", message_id=77),
+        make_upload(2, "other.edz", message_id=78),
+    ])
+    with dbm.transaction(conn):
+        first_id = dbm.record_duplicate(
+            conn,
+            unit_key="row:5",
+            part_name="sub/PARTA.EDZ",
+            source_file="Bundle.edz",
+            size_bytes=123,
+            detected_at="2026-12-19 10:00:00",
+        )
+        second_id = dbm.record_duplicate(
+            conn,
+            unit_key="row:5",
+            part_name="PartA.edz",
+            source_file="Bundle.edz",
+            size_bytes=123,
+            detected_at="2026-12-19 11:00:00",
+        )
+    assert first_id == second_id > 0
+    rows = conn.execute("SELECT * FROM duplicate_parts").fetchall()
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["unit_key"] == "row:5"
+    assert row["part_name"] == "sub/PARTA.EDZ"
+    assert row["part_name_norm"] == "parta.edz"
+    assert row["source_file"] == "Bundle.edz"
+    assert row["size_bytes"] == 123
+    assert row["matched_upload_stt"] == 1
+    assert row["matched_message_id"] == 77
+    assert row["detected_at"] == "2026-12-19 10:00:00"
+    # Uploads/Errors are untouched by the audit table.
+    assert conn.execute("SELECT COUNT(*) FROM uploads").fetchone()[0] == 2
+    assert conn.execute("SELECT COUNT(*) FROM errors").fetchone()[0] == 0
+    conn.close()
+
+
+def test_init_schema_backfills_existing_duplicate_parts_idempotently(tmp_path):
+    conn, db_path = open_tmp_db(tmp_path)
+    insert_uploads(conn, [make_upload(3, "Old.edz", message_id=99)])
+    with dbm.transaction(conn):
+        conn.execute(
+            "INSERT INTO output_parts(unit_key, origin_key, origin_member, part_name, "
+            "part_name_norm, source_file, local_path, size_bytes, sha256, status, "
+            "updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "row:7", "o000", "", "OLD.edz", "old.edz", "Pack.7z",
+                "/tmp/old.edz", 555, "", C.PART_DUPLICATE, "2026-12-18 09:00:00",
+            ),
+        )
+        conn.execute("DELETE FROM duplicate_parts")
+    assert conn.execute("SELECT COUNT(*) FROM duplicate_parts").fetchone()[0] == 0
+    conn.close()
+
+    # Re-opening runs the additive migration + idempotent backfill.
+    conn2 = dbm.open_store(db_path)
+    rows = conn2.execute("SELECT * FROM duplicate_parts").fetchall()
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["unit_key"] == "row:7"
+    assert row["part_name"] == "OLD.edz"
+    assert row["part_name_norm"] == "old.edz"
+    assert row["source_file"] == "Pack.7z"
+    assert row["size_bytes"] == 555
+    assert row["matched_upload_stt"] == 3
+    assert row["matched_message_id"] == 99
+    assert row["detected_at"] == "2026-12-18 09:00:00"
+    conn2.close()
+
+    conn3 = dbm.open_store(db_path)
+    assert conn3.execute("SELECT COUNT(*) FROM duplicate_parts").fetchone()[0] == 1
+    conn3.close()

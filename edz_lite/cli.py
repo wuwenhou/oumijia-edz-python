@@ -112,6 +112,15 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
     return 0 if report["ok"] else 1
 
 
+def _has_table(conn, name: str) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1", (name,)
+        ).fetchone()
+        is not None
+    )
+
+
 def _summary_counts(conn) -> dict[str, Any]:
     counts = dbm.table_counts(conn)
     return {
@@ -137,6 +146,11 @@ def _summary_counts(conn) -> dict[str, Any]:
             row["status"]: int(row["n"])
             for row in conn.execute("SELECT status, COUNT(*) AS n FROM output_parts GROUP BY status")
         },
+        "duplicate_parts": (
+            int(conn.execute("SELECT COUNT(*) FROM duplicate_parts").fetchone()[0])
+            if _has_table(conn, "duplicate_parts")
+            else 0
+        ),
     }
 
 
@@ -184,6 +198,36 @@ def cmd_preview(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_duplicates(args: argparse.Namespace) -> int:
+    db_path = _resolve_db(args)
+    conn = dbm.open_store(db_path, readonly=True)
+    try:
+        if not _has_table(conn, "duplicate_parts"):
+            # Old database not yet opened read-write by the new build.
+            rows: list[dict[str, Any]] = []
+            total = 0
+        else:
+            where = ""
+            params: list[Any] = []
+            if args.unit:
+                where = " WHERE unit_key=?"
+                params.append(args.unit)
+            total = int(
+                conn.execute("SELECT COUNT(*) FROM duplicate_parts" + where, params).fetchone()[0]
+            )
+            rows = [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT * FROM duplicate_parts" + where + " ORDER BY id DESC LIMIT ?",
+                    (*params, int(args.limit)),
+                )
+            ]
+    finally:
+        conn.close()
+    _print_json({"total": total, "returned": len(rows), "duplicates": rows})
+    return 0
+
+
 def cmd_check_tools(args: argparse.Namespace) -> int:
     toolbox = RealToolbox(args.sevenzip, args.edzsplit)
     info = toolbox.tool_versions()
@@ -193,10 +237,68 @@ def cmd_check_tools(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
-def _build_transport():
-    from .telethon_transport import TelethonTransport
+def cmd_check_senders(args: argparse.Namespace) -> int:
+    """Verify reader + sender bots can see the destination (never sends)."""
+    from .sender_pool import SenderPoolTransport, build_transport_from_env
 
-    return TelethonTransport.from_env()
+    transport = build_transport_from_env(send_delay=0.0, include_senders=True)
+    result: dict[str, Any] = {
+        "ok": True,
+        "destination": {"chat_id": C.DEST_CHAT_ID},
+        "senders": [],
+    }
+    try:
+        is_pool = isinstance(transport, SenderPoolTransport)
+        reader = transport.reader if is_pool else transport
+        try:
+            result["reader"] = {"ok": True, **reader.identity()}
+            try:
+                chat = reader.check_chat(C.DEST_CHAT_ID)
+                result["destination"].update({"ok": True, **chat})
+            except Exception as exc:
+                result["destination"]["ok"] = False
+                result["destination"]["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+                result["ok"] = False
+        except Exception as exc:
+            result["reader"] = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+            result["destination"]["ok"] = False
+            result["ok"] = False
+
+        senders = transport.senders if is_pool else []
+        for slot, sender in enumerate(senders, 1):
+            item: dict[str, Any] = {"slot": slot, "ok": True}
+            try:
+                ident = sender.identity()
+                item.update(ident)
+                if not ident.get("bot"):
+                    item["ok"] = False
+                    item["error"] = "Session không phải tài khoản bot"
+                try:
+                    chat = sender.check_chat(C.DEST_CHAT_ID)
+                    item["destination_ok"] = True
+                    item["destination_title"] = chat.get("title")
+                except Exception as exc:
+                    item["destination_ok"] = False
+                    item["error"] = (
+                        f"Không thấy kênh đích: {type(exc).__name__}: {str(exc)[:200]}"
+                    )
+                    item["ok"] = False
+            except Exception as exc:
+                item["ok"] = False
+                item["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+            if not item["ok"]:
+                result["ok"] = False
+            result["senders"].append(item)
+    finally:
+        transport.close()
+    _print_json(result)
+    return 0 if result["ok"] else 1
+
+
+def _build_transport(*, include_senders: bool = True, send_delay: float = 0.0):
+    from .sender_pool import build_transport_from_env
+
+    return build_transport_from_env(send_delay=send_delay, include_senders=include_senders)
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -216,12 +318,25 @@ def cmd_run(args: argparse.Namespace) -> int:
         backoff_max=float(args.backoff_max),
         send_delay=float(args.send_delay),
         caption_template=args.caption_template,
+        max_parallel_posts=int(args.parallel_posts),
     )
     with _run_lock(data_dir):
         conn = dbm.open_store(db_path)
         transport = None
         try:
-            transport = _build_transport()
+            transport = _build_transport(include_senders=True, send_delay=cfg.send_delay)
+            # Every submitted part is marked 'posting' before it reaches a
+            # worker, so never submit more parts than there are senders that
+            # can transmit immediately.  Without a sender pool the single
+            # dedicated session stays strictly sequential.
+            from .sender_pool import SenderPoolTransport
+
+            if isinstance(transport, SenderPoolTransport):
+                cfg.max_parallel_posts = max(
+                    1, min(int(cfg.max_parallel_posts or 1), len(transport.senders))
+                )
+            else:
+                cfg.max_parallel_posts = 1
             pipeline = Pipeline(conn, transport, toolbox, config=cfg)
             report = pipeline.run(limit=args.limit, retry_paused=args.retry_paused)
         finally:
@@ -251,7 +366,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         conn = dbm.open_store(db_path)
         transport = None
         try:
-            transport = _build_transport()
+            transport = _build_transport(include_senders=False)
             report = scanner.run_scan(conn, transport, now_fn=time.time)
         finally:
             if transport is not None:
@@ -337,10 +452,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=10)
     p.set_defaults(func=cmd_preview)
 
+    p = sub.add_parser("duplicates", help="List duplicate parts recorded in SQLite (read-only)")
+    p.add_argument("--db", required=True)
+    p.add_argument("--unit", default=None)
+    p.add_argument("--limit", type=int, default=50)
+    p.set_defaults(func=cmd_duplicates)
+
     p = sub.add_parser("check-tools", help="Check 7z and edzsplit paths")
     p.add_argument("--sevenzip", default=None)
     p.add_argument("--edzsplit", default=None)
     p.set_defaults(func=cmd_check_tools)
+
+    p = sub.add_parser("check-senders", help="Verify reader + sender bots and destination (no sends)")
+    p.set_defaults(func=cmd_check_senders)
 
     p = sub.add_parser("run", help="Process units in strict order (requires --live)")
     p.add_argument("--db", required=True)
@@ -352,6 +476,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--backoff-base", type=float, default=30.0)
     p.add_argument("--backoff-max", type=float, default=1800.0)
     p.add_argument("--send-delay", type=float, default=3.0)
+    p.add_argument("--parallel-posts", type=int, default=1)
     p.add_argument("--caption-template", default="{file_name}")
     p.add_argument("--sevenzip", default=None)
     p.add_argument("--edzsplit", default=None)

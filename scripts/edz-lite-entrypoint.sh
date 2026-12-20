@@ -21,6 +21,7 @@ set -u
 SLEEP_IDLE="${EDZ_LITE_SLEEP_IDLE:-60}"
 SLEEP_ERROR="${EDZ_LITE_SLEEP_ERROR:-300}"
 SEND_DELAY="${EDZ_LITE_SEND_DELAY:-0.5}"
+PARALLEL_POSTS="${EDZ_LITE_PARALLEL_POSTS:-4}"
 
 log() { echo "[$(date -u '+%Y-%m-%d %H:%M:%S')] $*"; }
 
@@ -51,9 +52,9 @@ while true; do
         fi
     fi
 
-    log "run start"
+    log "run start (parallel_posts=$PARALLEL_POSTS send_delay=$SEND_DELAY)"
     python -m edz_lite run --db "$EDZ_LITE_DB" --data-dir "$EDZ_LITE_DATA" \
-        --live --send-delay "$SEND_DELAY"
+        --live --send-delay "$SEND_DELAY" --parallel-posts "$PARALLEL_POSTS"
     rc=$?
     paused=$(count_query "SELECT COUNT(*) FROM units WHERE status='paused'" 2>/dev/null || echo 1)
     if [ "$rc" -ne 0 ] || [ "${paused:-1}" -gt 0 ]; then

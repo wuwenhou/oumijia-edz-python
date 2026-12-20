@@ -20,7 +20,8 @@ with its rationale so future maintainers understand *why*, not just *what*.
   UNIQUE constraint on `file_name` because the original data must be preserved.
 - **Decision**: duplicate key = basename + NFC + casefold, exactly the legacy
   guard identity (spec V.2), stored in the internal `upload_keys` table. An
-  existing name is skipped even when the size differs.
+  existing name is skipped even when the size differs. Every skipped duplicate
+  part is also recorded in the internal `duplicate_parts` table (see D16).
 - **Consequence**: original `Uploads` rows stay untouched while future
   case/Unicode variants are still caught. For the current data, normalization
   yields exactly the same groups as raw comparison.
@@ -75,7 +76,10 @@ with its rationale so future maintainers understand *why*, not just *what*.
   posted; not found → keep `posting`, pause, wait for
   `resolve-part --action posted|retry`.
 - **Consequence**: retries can never double-post; the operator makes the final
-  call when the outcome is unknown.
+  call when the outcome is unknown. With parallel posting (D15) the main thread
+  still performs this protocol one part at a time; a clean transient failure is
+  reset to `ready` only after all in-flight sends have been drained and
+  recorded.
 
 ## D8. Append-only source queue, Message-ID scan cursor
 
@@ -107,9 +111,17 @@ with its rationale so future maintainers understand *why*, not just *what*.
 ## D11. Credentials only through environment variables
 
 - **Decision**: Telethon uses `TG_API_ID`, `TG_API_HASH`, `TG_SESSION`; never
-  printed and never stored in SQLite, logs or the repo. The production session
-  is never reused.
-- **Consequence**: logs and the database never contain secrets.
+  printed and never stored in SQLite, logs or the repo. The reader session stays
+  a dedicated user session and never reuses a production user session.
+- **Owner-approved exception (2026-12-20)**: the four production publisher bot
+  accounts (`publisher-v2-1..4.session` plus their tokens) are reused as the
+  sender pool for parallel posting, configured through `TG_SENDER_COUNT`,
+  `TG_SENDER_<n>_SESSION`, `TG_SENDER_<n>_TOKEN` (optional
+  `TG_SENDER_API_ID` / `TG_SENDER_API_HASH`), supplied from an env file outside
+  the repo (mode 600) or runtime secrets. The bots only send; they never
+  download or scan.
+- **Consequence**: logs and the database never contain secrets, and the reader
+  remains fully separate from the posting accounts.
 
 ## D12. XLSX floats compared at 16-significant-digit precision
 
@@ -133,3 +145,43 @@ with its rationale so future maintainers understand *why*, not just *what*.
 - **Decision**: work on `feat/sqlite-control-pipeline` and open a Draft PR
   against `main`; merge only with owner approval; never change `main` directly.
 - **Consequence**: the change is tracked and reviewed before landing.
+
+## D15. Parallel posting with 4 lanes inside each unit
+
+- **Context**: a single unit (e.g. `row:1`) can contain thousands of parts;
+  posting sequentially with a 0.5 s `send_delay` still takes about 2 hours per
+  unit. The owner already runs 4 stable publisher bots in the legacy production
+  system.
+- **Decision**: reuse those 4 bots as a sender pool (`SenderPoolTransport`): a
+  thread-safe queue of 4 senders, each lane owning its own Telethon client and
+  sleeping `send_delay` after a send before returning to the pool
+  (`paces_sends = True`, so the processor does not sleep again). A dedicated
+  reader session handles downloads, scans and destination lookups. Unit order
+  stays strict; parts inside one unit post concurrently up to
+  `--parallel-posts` (capped by the number of live senders; strictly sequential
+  without a pool). The main thread owns all SQLite writes; on a transient or
+  ambiguous failure it stops submitting new parts, drains in-flight sends and
+  records their outcomes before pausing/retrying.
+- **Consequence**: much higher throughput without relaxing inter-unit ordering
+  or sharing a Telethon client across threads. Run `check-senders` before a
+  live run to verify the reader, all 4 bots and the destination channel.
+
+## D16. Duplicate parts recorded in SQLite (`duplicate_parts`), not XLSX
+
+- **Context**: duplicates were only flagged internally
+  (`output_parts.status='duplicate'`), which was hard to query and audit; the
+  owner asked for every duplicate part to be stored explicitly in SQLite but
+  **not** as a new workbook sheet/column and **not** in `Uploads`.
+- **Decision**: add the internal table `duplicate_parts(id, unit_key,
+  part_name, part_name_norm, source_file, size_bytes, matched_upload_stt,
+  matched_message_id, detected_at)` with UNIQUE `(unit_key, part_name_norm)`.
+  Whenever a part is skipped as a duplicate, the processor inserts one row via
+  `record_duplicate()` (including the first matching `Uploads` STT/message_id).
+  When the schema is opened read-write, `_backfill_duplicate_parts()` fills in
+  older duplicate parts with `INSERT OR IGNORE` (idempotent, keeps the first
+  `detected_at`). The read-only `duplicates` command lists/filters by unit;
+  `status` adds `duplicate_parts` (reported as 0 for an older DB lacking the
+  table).
+- **Consequence**: duplicates are queryable via SQL/CLI, the three public sheets
+  stay untouched, and `Uploads`/`Errors` are unchanged; older DBs backfill
+  automatically the first time the new build opens them.

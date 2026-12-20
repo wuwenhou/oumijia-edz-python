@@ -38,13 +38,23 @@ export EDZ_LITE_EDZSPLIT=/home/oumijia/edz-lite/bin/edzsplit
 /home/oumijia/edz-lite/venv/bin/python -m edz_lite status --db data/control.sqlite3
 ```
 
-Live Telegram work is opt-in only (`--live`) and requires a separate Telethon
-session plus owner approval. Nothing in this repository deletes Telegram
+Live Telegram work is opt-in only (`--live`). The reader session is a
+dedicated Telethon user session; sending is done by a pool of the four
+production publisher bot accounts (`TG_SENDER_*`, approved reuse for sending
+only — see the handover doc). Nothing in this repository deletes Telegram
 messages.
+
+Duplicate parts skipped before sending are recorded in SQLite only
+(`duplicate_parts`, read with `python -m edz_lite duplicates`) and never
+written to `Uploads` or the XLSX sheets. `python -m edz_lite check-senders`
+verifies the reader, the four sender bots and the destination channel without
+sending anything.
 
 ## Safety rules
 
 - Never modify the legacy `/data/state-v2.sqlite3` or the production service.
 - No secrets in the repository, chat, logs or SQLite.
+- Reader session stays dedicated; only the four publisher bot sessions are
+  reused for sending, as runtime inputs from outside the repo.
 - Back up the workbook before exporting over it.
 - Live runs only after a reviewed dry-run and explicit approval.

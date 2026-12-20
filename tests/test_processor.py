@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 import pytest
@@ -148,7 +149,44 @@ def test_single_edz_duplicate_skips_send_and_upload(tmp_path):
     assert conn.execute("SELECT status FROM output_parts").fetchone()[0] == C.PART_DUPLICATE
     assert conn.execute("SELECT COUNT(*) FROM errors").fetchone()[0] == 0
     assert conn.execute("SELECT status FROM units").fetchone()[0] == C.UNIT_DONE
+    dup = conn.execute("SELECT * FROM duplicate_parts").fetchall()
+    assert len(dup) == 1
+    assert dup[0]["unit_key"] == "row:1"
+    assert dup[0]["part_name"] == "PartA.edz"
+    assert dup[0]["part_name_norm"] == "parta.edz"
+    assert dup[0]["source_file"] == "PartA.edz"
+    assert dup[0]["size_bytes"] == 100
+    assert dup[0]["matched_upload_stt"] == 1
+    assert dup[0]["matched_message_id"] == 77
+    assert dup[0]["detected_at"] == clock.utc()
     assert workdir(tmp_path, "row:1").exists() is False
+    conn.close()
+
+
+def test_duplicate_part_reprocessed_is_recorded_once(tmp_path):
+    rows = [make_download(1, C.KIND_EDZ, "PartA.edz", size_bytes=100, message_id=100)]
+    uploads = [make_upload(1, "pArTa.EDZ", message_id=77)]
+    pipeline, conn, transport, toolbox, clock = setup(tmp_path, rows, uploads)
+    assert pipeline.run().stop_reason == "queue_empty"
+    # Simulate a unit re-open: the part is classified again and the local
+    # output is already gone, but the duplicate check runs first.
+    with dbm.transaction(conn):
+        conn.execute(
+            "UPDATE output_parts SET status=? WHERE unit_key='row:1'", (C.PART_READY,)
+        )
+        conn.execute(
+            "UPDATE units SET status=?, content_done=1 WHERE unit_key='row:1'",
+            (C.UNIT_PENDING,),
+        )
+    clock.advance(60)
+    report = pipeline.run()
+    assert report.stop_reason == "queue_empty"
+    assert report.processed[0]["duplicates"] == 1
+    assert transport.send_calls == []
+    dup = conn.execute("SELECT * FROM duplicate_parts").fetchall()
+    assert len(dup) == 1
+    assert dup[0]["detected_at"] == "2026-12-19 10:00:00"
+    assert conn.execute("SELECT COUNT(*) FROM uploads").fetchone()[0] == 1
     conn.close()
 
 
@@ -880,4 +918,319 @@ def test_unexpected_exception_pauses_in_place(tmp_path):
     assert report.processed[0]["pause_kind"] == "unexpected"
     assert conn.execute("SELECT status FROM units").fetchone()[0] == C.UNIT_PAUSED
     assert conn.execute("SELECT COUNT(*) FROM errors").fetchone()[0] == 0
+    conn.close()
+
+
+# ----------------------------------------------------------------------
+# Parallel posting (4 publisher bots)
+# ----------------------------------------------------------------------
+class ControlledFakeTransport(FakeTransport):
+    """Thread-safe FakeTransport with a per-filename hook for parallel tests."""
+
+    def __init__(self, *, hook=None, **kwargs):
+        super().__init__(**kwargs)
+        self._lock = threading.RLock()
+        self._hook = hook
+        self._active_sends = 0
+        self.max_active_sends = 0
+
+    def send_document(self, chat_id, path, file_name, caption=""):
+        with self._lock:
+            self._active_sends += 1
+            self.max_active_sends = max(self.max_active_sends, self._active_sends)
+        try:
+            outcome = self._hook(self, file_name) if self._hook is not None else None
+            with self._lock:
+                if outcome is None:
+                    return super().send_document(chat_id, path, file_name, caption)
+                self.send_calls.append({
+                    "chat_id": chat_id, "path": str(path),
+                    "file_name": file_name, "caption": caption,
+                })
+                if outcome == "ambiguous_delivered":
+                    self._deliver(chat_id, Path(path), file_name, caption)
+                    raise AmbiguousSendError(f"send timeout: {file_name}")
+                if outcome == "ambiguous_not_delivered":
+                    raise AmbiguousSendError(f"send timeout: {file_name}")
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                raise AssertionError(f"Unknown hook outcome: {outcome!r}")
+        finally:
+            with self._lock:
+                self._active_sends -= 1
+
+    def find_message_by_filename(self, chat_id, file_name, *, limit=100):
+        with self._lock:
+            return super().find_message_by_filename(chat_id, file_name, limit=limit)
+
+
+def make_split_toolbox(n):
+    toolbox = StubToolbox()
+    toolbox.inspects["Bundle.edz"] = EdzInspection(part_packages=n)
+    outputs = {f"P.{i:03d}.edz": f"part-{i}".encode() for i in range(1, n + 1)}
+    toolbox.splits["Bundle.edz"] = {"rc": 0, "outputs": outputs}
+    return toolbox, outputs
+
+
+def attach_controlled(pipeline, tmp_path, clock, base_transport, hook=None):
+    transport = ControlledFakeTransport(
+        files=base_transport.files,
+        sandbox=tmp_path / "destination",
+        now_fn=clock.utc,
+        hook=hook,
+    )
+    pipeline.transport = transport
+    return transport
+
+
+def test_parallel_posting_runs_sends_concurrently(tmp_path):
+    toolbox, outputs = make_split_toolbox(4)
+    rows = [make_download(1, C.KIND_EDZ, "Bundle.edz", size_bytes=500, message_id=55)]
+    pipeline, conn, base, toolbox, clock = setup(
+        tmp_path, rows, toolbox=toolbox, max_parallel_posts=4
+    )
+    barrier = threading.Barrier(4)
+
+    def hook(_transport, _file_name):
+        barrier.wait(timeout=5)
+        return None
+
+    transport = attach_controlled(pipeline, tmp_path, clock, base, hook)
+    report = pipeline.run()
+    assert report.stop_reason == "queue_empty"
+    assert report.processed[0]["outcome"] == "done"
+    assert report.processed[0]["posted"] == 4
+    assert transport.max_active_sends == 4
+    assert len(transport.send_calls) == 4
+    ups = conn.execute("SELECT file_name FROM uploads ORDER BY stt").fetchall()
+    assert sorted(u["file_name"] for u in ups) == sorted(outputs)
+    parts = conn.execute("SELECT status FROM output_parts").fetchall()
+    assert {p["status"] for p in parts} == {C.PART_POSTED}
+    assert conn.execute("SELECT COUNT(*) FROM errors").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM duplicate_parts").fetchone()[0] == 0
+    assert workdir(tmp_path, "row:1").exists() is False
+    conn.close()
+
+
+def test_parallel_posting_keeps_unit_order(tmp_path):
+    toolbox = StubToolbox()
+    for unit_name in ("A.edz", "B.edz"):
+        toolbox.inspects[unit_name] = EdzInspection(part_packages=2)
+        toolbox.splits[unit_name] = {
+            "rc": 0,
+            "outputs": {
+                f"{unit_name[0]}.001.edz": f"{unit_name}-one".encode(),
+                f"{unit_name[0]}.002.edz": f"{unit_name}-two".encode(),
+            },
+        }
+    rows = [
+        make_download(1, C.KIND_EDZ, "A.edz", size_bytes=500, message_id=55),
+        make_download(2, C.KIND_EDZ, "B.edz", size_bytes=500, message_id=56),
+    ]
+    pipeline, conn, base, toolbox, clock = setup(
+        tmp_path, rows, toolbox=toolbox, max_parallel_posts=2
+    )
+    transport = attach_controlled(pipeline, tmp_path, clock, base)
+    report = pipeline.run()
+    assert report.stop_reason == "queue_empty"
+    assert [p["unit_key"] for p in report.processed] == ["row:1", "row:2"]
+    sent_names = [c["file_name"] for c in transport.send_calls]
+    assert set(sent_names[:2]) == {"A.001.edz", "A.002.edz"}
+    assert set(sent_names[2:]) == {"B.001.edz", "B.002.edz"}
+    ups = conn.execute("SELECT file_name FROM uploads ORDER BY stt").fetchall()
+    assert set(u["file_name"] for u in ups) == {"A.001.edz", "A.002.edz", "B.001.edz", "B.002.edz"}
+    conn.close()
+
+
+def test_parallel_transient_failure_drains_inflight_and_retries_remaining(tmp_path):
+    toolbox, outputs = make_split_toolbox(6)
+    rows = [make_download(1, C.KIND_EDZ, "Bundle.edz", size_bytes=500, message_id=55)]
+    pipeline, conn, base, toolbox, clock = setup(
+        tmp_path, rows, toolbox=toolbox, max_parallel_posts=2,
+        backoff_base=10.0, backoff_max=10.0,
+    )
+    p1_entered = threading.Event()
+    p2_failed = threading.Event()
+    state = {"block": True}
+
+    def hook(_transport, file_name):
+        if not state["block"]:
+            return None
+        if file_name == "P.001.edz":
+            p1_entered.set()
+            assert p2_failed.wait(timeout=5)
+            return None
+        if file_name == "P.002.edz":
+            assert p1_entered.wait(timeout=5)
+            state["block"] = False
+            p2_failed.set()
+            return TransientTransportError("FloodWait")
+        return None
+
+    transport = attach_controlled(pipeline, tmp_path, clock, base, hook)
+    report = pipeline.run()
+    assert report.stop_reason == "retry_wait"
+    assert report.processed[0]["outcome"] == "retry_wait"
+    names = sorted(c["file_name"] for c in transport.send_calls)
+    assert names == ["P.001.edz", "P.002.edz"]
+    ups = conn.execute("SELECT file_name FROM uploads").fetchall()
+    assert [u["file_name"] for u in ups] == ["P.001.edz"]
+    statuses = {p["part_name"]: p["status"] for p in conn.execute("SELECT * FROM output_parts")}
+    assert statuses["P.001.edz"] == C.PART_POSTED
+    assert all(statuses[n] == C.PART_READY for n in statuses if n != "P.001.edz")
+    assert conn.execute("SELECT COUNT(*) FROM output_parts WHERE status='posting'").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM errors").fetchone()[0] == 0
+    unit = conn.execute("SELECT * FROM units WHERE unit_key='row:1'").fetchone()
+    assert unit["status"] == C.UNIT_RETRY_WAIT
+    assert workdir(tmp_path, "row:1").exists() is True
+
+    clock.advance(10)
+    report2 = pipeline.run()
+    assert report2.stop_reason == "queue_empty"
+    assert report2.processed[0]["outcome"] == "done"
+    ups = conn.execute("SELECT file_name FROM uploads ORDER BY stt").fetchall()
+    assert sorted(u["file_name"] for u in ups) == sorted(outputs)
+    assert conn.execute("SELECT COUNT(*) FROM uploads").fetchone()[0] == 6
+    assert {p["status"] for p in conn.execute("SELECT status FROM output_parts")} == {C.PART_POSTED}
+    assert conn.execute("SELECT COUNT(*) FROM errors").fetchone()[0] == 0
+    assert conn.execute("SELECT status FROM units WHERE unit_key='row:1'").fetchone()[0] == C.UNIT_DONE
+    assert workdir(tmp_path, "row:1").exists() is False
+    conn.close()
+
+
+def test_parallel_permanent_rejection_records_error_and_continues(tmp_path):
+    toolbox, outputs = make_split_toolbox(4)
+    rows = [make_download(1, C.KIND_EDZ, "Bundle.edz", size_bytes=500, message_id=55)]
+    pipeline, conn, base, toolbox, clock = setup(
+        tmp_path, rows, toolbox=toolbox, max_parallel_posts=2
+    )
+
+    def hook(_transport, file_name):
+        if file_name == "P.002.edz":
+            return PermanentTransportError("FilePartsInvalidError")
+        return None
+
+    transport = attach_controlled(pipeline, tmp_path, clock, base, hook)
+    report = pipeline.run()
+    assert report.stop_reason == "queue_empty"
+    assert report.processed[0]["outcome"] == "done"
+    ups = conn.execute("SELECT file_name FROM uploads ORDER BY stt").fetchall()
+    assert sorted(u["file_name"] for u in ups) == ["P.001.edz", "P.003.edz", "P.004.edz"]
+    errors = conn.execute("SELECT * FROM errors").fetchall()
+    assert len(errors) == 1
+    assert errors[0]["error_group"] == C.ERR_GROUP_TELEGRAM_REJECTED
+    assert errors[0]["file_part"] == "P.002.edz"
+    assert errors[0]["status"] == C.ERR_STATUS_PART_AND_SOURCE_DELETED
+    parts = {p["part_name"]: p["status"] for p in conn.execute("SELECT * FROM output_parts")}
+    assert parts == {
+        "P.001.edz": C.PART_POSTED, "P.002.edz": C.PART_ERROR_DELETED,
+        "P.003.edz": C.PART_POSTED, "P.004.edz": C.PART_POSTED,
+    }
+    assert conn.execute("SELECT status FROM units WHERE unit_key='row:1'").fetchone()[0] == C.UNIT_DONE
+    assert workdir(tmp_path, "row:1").exists() is False
+    conn.close()
+
+
+def test_parallel_ambiguous_delivered_is_reconciled_without_resend(tmp_path):
+    toolbox, outputs = make_split_toolbox(2)
+    rows = [make_download(1, C.KIND_EDZ, "Bundle.edz", size_bytes=500, message_id=55)]
+    pipeline, conn, base, toolbox, clock = setup(
+        tmp_path, rows, toolbox=toolbox, max_parallel_posts=2
+    )
+    state = {"ambiguous": True}
+
+    def hook(_transport, file_name):
+        if file_name == "P.002.edz" and state["ambiguous"]:
+            state["ambiguous"] = False
+            return "ambiguous_delivered"
+        return None
+
+    transport = attach_controlled(pipeline, tmp_path, clock, base, hook)
+    report = pipeline.run()
+    assert report.stop_reason == "queue_empty"
+    assert report.processed[0]["outcome"] == "done"
+    assert report.processed[0]["posted"] == 2
+    assert sorted(c["file_name"] for c in transport.send_calls) == ["P.001.edz", "P.002.edz"]
+    assert len(transport.send_calls) == 2
+    assert len(transport.find_calls) == 1
+    assert transport.find_calls[0] == (DEST, "P.002.edz")
+    ups = conn.execute("SELECT file_name FROM uploads ORDER BY stt").fetchall()
+    assert sorted(u["file_name"] for u in ups) == sorted(outputs)
+    assert {p["status"] for p in conn.execute("SELECT status FROM output_parts")} == {C.PART_POSTED}
+    assert conn.execute("SELECT COUNT(*) FROM errors").fetchone()[0] == 0
+    assert workdir(tmp_path, "row:1").exists() is False
+    conn.close()
+
+
+def test_parallel_ambiguous_not_found_pauses_then_manual_retry_completes(tmp_path):
+    toolbox, outputs = make_split_toolbox(2)
+    rows = [make_download(1, C.KIND_EDZ, "Bundle.edz", size_bytes=500, message_id=55)]
+    pipeline, conn, base, toolbox, clock = setup(
+        tmp_path, rows, toolbox=toolbox, max_parallel_posts=2
+    )
+    state = {"ambiguous": True}
+
+    def hook(_transport, file_name):
+        if file_name == "P.002.edz" and state["ambiguous"]:
+            state["ambiguous"] = False
+            return "ambiguous_not_delivered"
+        return None
+
+    transport = attach_controlled(pipeline, tmp_path, clock, base, hook)
+    report = pipeline.run()
+    assert report.stop_reason == "paused"
+    assert report.processed[0]["pause_kind"] == "manual_review"
+    parts = {p["part_name"]: p for p in conn.execute("SELECT * FROM output_parts")}
+    assert parts["P.001.edz"]["status"] == C.PART_POSTED
+    assert parts["P.002.edz"]["status"] == C.PART_POSTING
+    assert Path(parts["P.002.edz"]["local_path"]).is_file()
+    ups = conn.execute("SELECT file_name FROM uploads").fetchall()
+    assert [u["file_name"] for u in ups] == ["P.001.edz"]
+    assert conn.execute("SELECT COUNT(*) FROM errors").fetchone()[0] == 0
+    unit = conn.execute("SELECT * FROM units WHERE unit_key='row:1'").fetchone()
+    assert unit["status"] == C.UNIT_PAUSED
+    assert "posting" in unit["last_error"]
+
+    resolved = pipeline.resolve_part(int(parts["P.002.edz"]["id"]), action="retry")
+    assert resolved["status"] == C.PART_READY
+    final = pipeline.run()
+    assert final.stop_reason == "queue_empty"
+    assert final.processed[0]["outcome"] == "done"
+    assert len(transport.send_calls) == 3  # P.001 once, P.002 ambiguous once, P.002 retry once
+    ups = conn.execute("SELECT file_name FROM uploads ORDER BY stt").fetchall()
+    assert sorted(u["file_name"] for u in ups) == sorted(outputs)
+    assert {p["status"] for p in conn.execute("SELECT status FROM output_parts")} == {C.PART_POSTED}
+    assert conn.execute("SELECT status FROM units WHERE unit_key='row:1'").fetchone()[0] == C.UNIT_DONE
+    assert workdir(tmp_path, "row:1").exists() is False
+    conn.close()
+
+
+def test_parallel_duplicate_part_recorded_and_other_part_posted(tmp_path):
+    toolbox, outputs = make_split_toolbox(2)
+    uploads = [make_upload(1, "p.001.EDZ", message_id=77)]
+    rows = [make_download(1, C.KIND_EDZ, "Bundle.edz", size_bytes=500, message_id=55)]
+    pipeline, conn, base, toolbox, clock = setup(
+        tmp_path, rows, uploads, toolbox=toolbox, max_parallel_posts=2
+    )
+    transport = attach_controlled(pipeline, tmp_path, clock, base)
+    report = pipeline.run()
+    assert report.stop_reason == "queue_empty"
+    assert report.processed[0]["duplicates"] == 1
+    assert report.processed[0]["posted"] == 1
+    assert [c["file_name"] for c in transport.send_calls] == ["P.002.edz"]
+    ups = conn.execute("SELECT file_name FROM uploads ORDER BY stt").fetchall()
+    assert [u["file_name"] for u in ups] == ["p.001.EDZ", "P.002.edz"]
+    dup = conn.execute("SELECT * FROM duplicate_parts").fetchall()
+    assert len(dup) == 1
+    assert dup[0]["unit_key"] == "row:1"
+    assert dup[0]["part_name"] == "P.001.edz"
+    assert dup[0]["part_name_norm"] == "p.001.edz"
+    assert dup[0]["source_file"] == "Bundle.edz"
+    assert dup[0]["size_bytes"] == len(b"part-1")
+    assert dup[0]["matched_upload_stt"] == 1
+    assert dup[0]["matched_message_id"] == 77
+    parts = {p["part_name"]: p["status"] for p in conn.execute("SELECT * FROM output_parts")}
+    assert parts == {"P.001.edz": C.PART_DUPLICATE, "P.002.edz": C.PART_POSTED}
+    assert conn.execute("SELECT COUNT(*) FROM errors").fetchone()[0] == 0
+    assert workdir(tmp_path, "row:1").exists() is False
     conn.close()

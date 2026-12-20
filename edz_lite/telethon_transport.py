@@ -3,8 +3,9 @@
 Safety notes:
   * credentials are read from environment variables at runtime and never
     printed or written to SQLite/logs;
-  * this module requires an already-authorized, separate Telethon session
-    file.  It never reuses the legacy production session;
+  * the default reader session is a dedicated Telethon user session.  The
+    optional sender pool (``TG_SENDER_n_SESSION`` / ``TG_SENDER_n_TOKEN``) may
+    reuse the four production publisher bot sessions, which only ever send;
   * FloodWait is always respected (raised as a transient error carrying
     ``retry_after``) and send timeouts are reported as ambiguous so the
     processor checks the destination channel before any resend.
@@ -83,6 +84,7 @@ class TelethonTransport:
         api_id: int,
         api_hash: str,
         session_path: str | Path,
+        bot_token: str | None = None,
         flood_sleep_threshold: int = 0,
         send_timeout: float = 1800.0,
         download_timeout: float = 6 * 3600.0,
@@ -91,6 +93,7 @@ class TelethonTransport:
             from telethon import TelegramClient  # lazy import
         except Exception as exc:  # pragma: no cover - optional dependency
             raise RuntimeError("Telethon is not installed in this environment") from exc
+        self._bot_token = (bot_token or "").strip() or None
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, name="edz-lite-telethon", daemon=True)
         self._thread.start()
@@ -124,13 +127,44 @@ class TelethonTransport:
         return cls(api_id=api_id_int, api_hash=api_hash, session_path=session)
 
     async def _connect(self) -> None:
-        await self._client.connect()
+        if self._bot_token:
+            await self._client.start(bot_token=self._bot_token)
+        else:
+            await self._client.connect()
         if not await self._client.is_user_authorized():
             await self._client.disconnect()
             raise RuntimeError(
                 "Telethon session chưa được đăng nhập. Hãy tạo session riêng cho edz-lite "
                 "(không dùng session production) trước khi chạy --live."
             )
+        if self._bot_token:
+            me = await self._client.get_me()
+            if me is None or not getattr(me, "bot", False):
+                await self._client.disconnect()
+                raise RuntimeError("Session gửi phải là tài khoản bot đã được cấp quyền đăng kênh đích.")
+
+    def identity(self) -> dict[str, Any]:
+        """Return non-secret identity details for preflight logging."""
+        return self._call(self._identity())
+
+    async def _identity(self) -> dict[str, Any]:
+        me = await self._client.get_me()
+        return {
+            "id": int(getattr(me, "id", 0) or 0),
+            "username": getattr(me, "username", None),
+            "bot": bool(getattr(me, "bot", False)),
+        }
+
+    def check_chat(self, chat_id: int) -> dict[str, Any]:
+        """Resolve a chat and return non-secret details (no message is sent)."""
+        return self._call(self._check_chat(int(chat_id)))
+
+    async def _check_chat(self, chat_id: int) -> dict[str, Any]:
+        entity = await self._entity(chat_id)
+        return {
+            "chat_id": int(chat_id),
+            "title": getattr(entity, "title", None) or getattr(entity, "first_name", None),
+        }
 
     def _call(self, coro):
         return asyncio.run_coroutine_threadsafe(coro, self._loop).result()

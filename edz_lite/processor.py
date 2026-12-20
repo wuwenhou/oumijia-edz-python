@@ -25,6 +25,7 @@ import re
 import shutil
 import sqlite3
 import time
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -71,6 +72,7 @@ class PipelineConfig:
     sleep_fn: Callable[[float], None] = time.sleep
     max_files: int = 200_000
     max_unpack_bytes: int = 500 * 1024 * 1024 * 1024
+    max_parallel_posts: int = 1
 
     def now_ts(self) -> float:
         return float(self.now_fn())
@@ -1013,6 +1015,13 @@ class Pipeline:
     def _post_ready_parts(
         self, unit: sqlite3.Row, members: list[sqlite3.Row], work: UnitWorkDirs
     ) -> dict[str, int]:
+        if int(self.cfg.max_parallel_posts or 1) > 1:
+            return self._post_ready_parts_parallel(unit, members)
+        return self._post_ready_parts_sequential(unit, members)
+
+    def _post_ready_parts_sequential(
+        self, unit: sqlite3.Row, members: list[sqlite3.Row]
+    ) -> dict[str, int]:
         unit_key = unit["unit_key"]
         info = self._source_info(unit, members)
         source_mid = info["source_mid"]
@@ -1031,79 +1040,25 @@ class Pipeline:
 
             # --- reconcile posting/ambiguous state first ------------------
             if part["status"] == C.PART_POSTING:
-                try:
-                    found = self.transport.find_message_by_filename(self.cfg.dest_chat_id, part_name)
-                except TransientTransportError:
-                    raise
-                if found is None:
-                    raise ManualReviewError(
-                        f"Tệp '{part_name}' đang ở trạng thái posting nhưng không tìm thấy trên kênh đích; "
-                        "cần kiểm tra thủ công trước khi gửi lại (edz-lite resolve-part)."
-                    )
-                self._record_posted(unit_key, members, part, int(found), None, source_file=source_file)
-                self._delete_local(part)
+                self._reconcile_posting_part(unit_key, members, part, source_file)
                 stats["posted"] += 1
                 self._sleep_between_posts()
                 continue
 
-            # --- duplicate check immediately before sending ---------------
-            if dbm.is_name_uploaded(self.conn, part_name):
-                with dbm.transaction(self.conn):
-                    self.conn.execute(
-                        "UPDATE output_parts SET status=?, updated_at=? WHERE id=? AND status=?",
-                        (C.PART_DUPLICATE, now_text, int(part["id"]), C.PART_READY),
-                    )
-                    dbm.log_event(
-                        self.conn, "part.duplicate", unit_key=unit_key, part_name=part_name,
-                        message_id=source_mid,
-                        detail={"part_id": int(part["id"]), "source_file": source_file},
-                        now_ts=self.cfg.now_ts(),
-                    )
-                self._delete_local(part)
+            kind, local_path, caption = self._prepare_part_for_send(
+                unit_key, members, part, source_file, source_mid, now_text
+            )
+            if kind == "duplicate":
                 stats["duplicates"] += 1
                 continue
-
-            # --- defensive integrity check of the local output ------------
-            local_path = Path(part["local_path"])
-            problem: str | None = None
-            if not local_path.is_file():
-                problem = "Tệp output cục bộ không tồn tại"
-            elif local_path.stat().st_size != int(part["size_bytes"]):
-                problem = "Kích thước output cục bộ thay đổi"
-            elif part["sha256"] and sha256_file(local_path) != part["sha256"]:
-                problem = "SHA-256 output cục bộ thay đổi"
-            if problem is not None:
-                self._record_output_failure(
-                    unit_key, members, part, C.ERR_GROUP_INVALID_OUTPUT, problem,
-                    archive_level_final=False,
-                )
-                self._delete_local(part)
+            if kind == "invalid":
                 stats["invalid"] += 1
                 continue
+            assert local_path is not None and caption is not None
 
             # --- mark posting before the network call ---------------------
-            try:
-                caption = self.cfg.caption_template.format(
-                    file_name=part_name,
-                    source_file=source_file,
-                    sha256=part["sha256"],
-                    size_bytes=int(part["size_bytes"]),
-                )
-            except Exception as exc:
-                raise ValueError(f"caption_template lỗi: {exc}") from exc
-            with dbm.transaction(self.conn):
-                cur = self.conn.execute(
-                    "UPDATE output_parts SET status=?, post_cursor=COALESCE(post_cursor, 0)+1, "
-                    "updated_at=? WHERE id=? AND status=?",
-                    (C.PART_POSTING, now_text, int(part["id"]), C.PART_READY),
-                )
-                if cur.rowcount == 0:
-                    continue
-                dbm.log_event(
-                    self.conn, "part.sending", unit_key=unit_key, part_name=part_name,
-                    message_id=source_mid, detail={"part_id": int(part["id"])},
-                    now_ts=self.cfg.now_ts(),
-                )
+            if not self._mark_posting(unit_key, part, source_mid, now_text):
+                continue
 
             try:
                 sent: SentMessage = self.transport.send_document(
@@ -1139,11 +1094,7 @@ class Pipeline:
                 continue
             except TransientTransportError:
                 # Clean transient rejection: part was not delivered, retry later.
-                with dbm.transaction(self.conn):
-                    self.conn.execute(
-                        "UPDATE output_parts SET status=?, updated_at=? WHERE id=? AND status=?",
-                        (C.PART_READY, dbm.utc_now_str(self.cfg.now_ts()), int(part["id"]), C.PART_POSTING),
-                    )
+                self._reset_part_ready(part)
                 raise
 
             self._record_posted(
@@ -1155,7 +1106,268 @@ class Pipeline:
             self._sleep_between_posts()
         return stats
 
+    def _post_ready_parts_parallel(
+        self, unit: sqlite3.Row, members: list[sqlite3.Row]
+    ) -> dict[str, int]:
+        """Post parts concurrently while keeping DB writes on the main thread.
+
+        Worker threads only perform the network send; checking duplicates,
+        marking ``posting``, recording results and cleanup all happen here.
+        """
+        unit_key = unit["unit_key"]
+        info = self._source_info(unit, members)
+        source_mid = info["source_mid"]
+        source_file = info["source_file"]
+        stats = {"posted": 0, "duplicates": 0, "rejected": 0, "invalid": 0}
+        max_workers = max(1, int(self.cfg.max_parallel_posts))
+        rows = self.conn.execute(
+            "SELECT * FROM output_parts WHERE unit_key=? AND status IN (?, ?) ORDER BY origin_key, id",
+            (unit_key, C.PART_READY, C.PART_POSTING),
+        ).fetchall()
+
+        pending: list[sqlite3.Row] = []
+        for initial in rows:
+            part = self.conn.execute(
+                "SELECT * FROM output_parts WHERE id=?", (int(initial["id"]),)
+            ).fetchone()
+            if part["status"] == C.PART_POSTING:
+                self._reconcile_posting_part(unit_key, members, part, source_file)
+                stats["posted"] += 1
+                self._sleep_between_posts()
+            elif part["status"] == C.PART_READY:
+                pending.append(part)
+
+        deferred: list[sqlite3.Row] = []
+        active: dict[Future, tuple[sqlite3.Row, str]] = {}
+        active_names: set[str] = set()
+        first_error: BaseException | None = None
+        stop = False
+        pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="edz-post")
+
+        def submit_part(part: sqlite3.Row) -> str:
+            """Return 'submitted', 'consumed' or 'deferred'."""
+            if stop or len(active) >= max_workers:
+                return "deferred"
+            norm = part["part_name_norm"]
+            if norm in active_names:
+                return "deferred"
+            now_text = dbm.utc_now_str(self.cfg.now_ts())
+            kind, local_path, caption = self._prepare_part_for_send(
+                unit_key, members, part, source_file, source_mid, now_text
+            )
+            if kind == "duplicate":
+                stats["duplicates"] += 1
+                return "consumed"
+            if kind == "invalid":
+                stats["invalid"] += 1
+                return "consumed"
+            assert local_path is not None and caption is not None
+            if not self._mark_posting(unit_key, part, source_mid, now_text):
+                return "consumed"
+            try:
+                future = pool.submit(
+                    self.transport.send_document,
+                    self.cfg.dest_chat_id, local_path, part["part_name"], caption,
+                )
+            except Exception:
+                self._reset_part_ready(part)
+                raise
+            active[future] = (part, norm)
+            active_names.add(norm)
+            return "submitted"
+
+        def pump() -> None:
+            i = 0
+            while not stop and len(active) < max_workers and i < len(pending):
+                outcome = submit_part(pending[i])
+                if outcome == "deferred":
+                    deferred.append(pending.pop(i))
+                    continue
+                pending.pop(i)
+            j = 0
+            while not stop and len(active) < max_workers and j < len(deferred):
+                outcome = submit_part(deferred[j])
+                if outcome == "deferred":
+                    j += 1
+                    continue
+                deferred.pop(j)
+
+        try:
+            pump()
+            while active:
+                done, _ = wait(list(active.keys()), return_when=FIRST_COMPLETED)
+                for future in done:
+                    part, norm = active.pop(future)
+                    active_names.discard(norm)
+                    part_name = part["part_name"]
+                    try:
+                        sent = future.result()
+                    except AmbiguousSendError as exc:
+                        stop = True
+                        try:
+                            found = self.transport.find_message_by_filename(
+                                self.cfg.dest_chat_id, part_name
+                            )
+                        except TransientTransportError as lookup_exc:
+                            if first_error is None:
+                                first_error = lookup_exc
+                            continue
+                        if found is None:
+                            if not isinstance(first_error, ManualReviewError):
+                                first_error = ManualReviewError(
+                                    f"Gửi '{part_name}' bị mơ hồ ({str(exc)[:300]}) và chưa thấy trên "
+                                    "kênh đích; part đang ở trạng thái posting, cần kiểm tra thủ công "
+                                    "trước khi gửi lại (edz-lite resolve-part)."
+                                )
+                            continue
+                        self._record_posted(
+                            unit_key, members, part, int(found), None, source_file=source_file
+                        )
+                        self._delete_local(part)
+                        stats["posted"] += 1
+                    except PermanentTransportError as exc:
+                        self._record_output_failure(
+                            unit_key, members, part, C.ERR_GROUP_TELEGRAM_REJECTED,
+                            f"Telegram từ chối vĩnh viễn: {str(exc)[:1200]}",
+                            archive_level_final=False,
+                        )
+                        self._delete_local(part)
+                        stats["rejected"] += 1
+                    except TransientTransportError as exc:
+                        stop = True
+                        self._reset_part_ready(part)
+                        if first_error is None:
+                            first_error = exc
+                    except Exception as exc:  # unexpected: leave posting for reconcile
+                        stop = True
+                        if first_error is None:
+                            first_error = exc
+                    else:
+                        self._record_posted(
+                            unit_key, members, part, int(sent.message_id), sent.sent_utc,
+                            source_file=source_file,
+                        )
+                        self._delete_local(part)
+                        stats["posted"] += 1
+                if not stop:
+                    pump()
+        finally:
+            pool.shutdown(wait=True)
+        if first_error is not None:
+            raise first_error
+        return stats
+
+    def _reconcile_posting_part(
+        self, unit_key: str, members: list[sqlite3.Row], part: sqlite3.Row, source_file: str
+    ) -> int:
+        part_name = part["part_name"]
+        found = self.transport.find_message_by_filename(self.cfg.dest_chat_id, part_name)
+        if found is None:
+            raise ManualReviewError(
+                f"Tệp '{part_name}' đang ở trạng thái posting nhưng không tìm thấy trên kênh đích; "
+                "cần kiểm tra thủ công trước khi gửi lại (edz-lite resolve-part)."
+            )
+        self._record_posted(unit_key, members, part, int(found), None, source_file=source_file)
+        self._delete_local(part)
+        return int(found)
+
+    def _reset_part_ready(self, part: sqlite3.Row) -> None:
+        with dbm.transaction(self.conn):
+            self.conn.execute(
+                "UPDATE output_parts SET status=?, updated_at=? WHERE id=? AND status=?",
+                (
+                    C.PART_READY, dbm.utc_now_str(self.cfg.now_ts()),
+                    int(part["id"]), C.PART_POSTING,
+                ),
+            )
+
+    def _prepare_part_for_send(
+        self,
+        unit_key: str,
+        members: list[sqlite3.Row],
+        part: sqlite3.Row,
+        source_file: str,
+        source_mid: int,
+        now_text: str,
+    ) -> tuple[str, Path | None, str | None]:
+        """Classify and prepare one ready part (main thread only)."""
+        part_name = part["part_name"]
+
+        # --- duplicate check immediately before sending ---------------
+        if dbm.is_name_uploaded(self.conn, part_name):
+            with dbm.transaction(self.conn):
+                self.conn.execute(
+                    "UPDATE output_parts SET status=?, updated_at=? WHERE id=? AND status=?",
+                    (C.PART_DUPLICATE, now_text, int(part["id"]), C.PART_READY),
+                )
+                dbm.record_duplicate(
+                    self.conn,
+                    unit_key=unit_key,
+                    part_name=part_name,
+                    source_file=source_file,
+                    size_bytes=int(part["size_bytes"]),
+                    detected_at=now_text,
+                )
+                dbm.log_event(
+                    self.conn, "part.duplicate", unit_key=unit_key, part_name=part_name,
+                    message_id=source_mid,
+                    detail={"part_id": int(part["id"]), "source_file": source_file},
+                    now_ts=self.cfg.now_ts(),
+                )
+            self._delete_local(part)
+            return "duplicate", None, None
+
+        # --- defensive integrity check of the local output ------------
+        local_path = Path(part["local_path"])
+        problem: str | None = None
+        if not local_path.is_file():
+            problem = "Tệp output cục bộ không tồn tại"
+        elif local_path.stat().st_size != int(part["size_bytes"]):
+            problem = "Kích thước output cục bộ thay đổi"
+        elif part["sha256"] and sha256_file(local_path) != part["sha256"]:
+            problem = "SHA-256 output cục bộ thay đổi"
+        if problem is not None:
+            self._record_output_failure(
+                unit_key, members, part, C.ERR_GROUP_INVALID_OUTPUT, problem,
+                archive_level_final=False,
+            )
+            self._delete_local(part)
+            return "invalid", None, None
+
+        try:
+            caption = self.cfg.caption_template.format(
+                file_name=part_name,
+                source_file=source_file,
+                sha256=part["sha256"],
+                size_bytes=int(part["size_bytes"]),
+            )
+        except Exception as exc:
+            raise ValueError(f"caption_template lỗi: {exc}") from exc
+        return "ready", local_path, caption
+
+    def _mark_posting(
+        self, unit_key: str, part: sqlite3.Row, source_mid: int, now_text: str
+    ) -> bool:
+        with dbm.transaction(self.conn):
+            cur = self.conn.execute(
+                "UPDATE output_parts SET status=?, post_cursor=COALESCE(post_cursor, 0)+1, "
+                "updated_at=? WHERE id=? AND status=?",
+                (C.PART_POSTING, now_text, int(part["id"]), C.PART_READY),
+            )
+            if cur.rowcount == 0:
+                return False
+            dbm.log_event(
+                self.conn, "part.sending", unit_key=unit_key, part_name=part["part_name"],
+                message_id=source_mid, detail={"part_id": int(part["id"])},
+                now_ts=self.cfg.now_ts(),
+            )
+        return True
+
     def _sleep_between_posts(self) -> None:
+        # A sender pool paces each lane itself; sleeping here would double
+        # the configured delay (and block the DB thread while workers idle).
+        if getattr(self.transport, "paces_sends", False):
+            return
         if self.cfg.send_delay and self.cfg.send_delay > 0:
             self.cfg.sleep_fn(self.cfg.send_delay)
 

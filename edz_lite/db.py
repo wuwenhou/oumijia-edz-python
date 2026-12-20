@@ -3,8 +3,8 @@
 Public tables:
   downloads, uploads, errors  -> exported 1:1 to the three XLSX sheets.
 Internal tables:
-  meta, upload_keys, units, unit_members, origin_items, output_parts,
-  error_links, scan_state, events.
+  meta, upload_keys, duplicate_parts, units, unit_members, origin_items,
+  output_parts, error_links, scan_state, events.
 
 All writes are explicit transactions (``BEGIN IMMEDIATE``).  Helper functions
 such as ``insert_upload`` never open their own transaction; callers compose
@@ -84,6 +84,22 @@ CREATE TABLE IF NOT EXISTS upload_keys (
     first_upload_stt INTEGER NOT NULL,
     occurrences INTEGER NOT NULL DEFAULT 1
 );
+
+-- Internal: every part skipped because its normalized name already exists in
+-- Uploads.  This is an audit trail only; it never feeds the duplicate index.
+CREATE TABLE IF NOT EXISTS duplicate_parts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    unit_key TEXT NOT NULL,
+    part_name TEXT NOT NULL,
+    part_name_norm TEXT NOT NULL,
+    source_file TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    matched_upload_stt INTEGER,
+    matched_message_id INTEGER,
+    detected_at TEXT NOT NULL,
+    UNIQUE(unit_key, part_name_norm)
+);
+CREATE INDEX IF NOT EXISTS idx_duplicate_parts_unit ON duplicate_parts(unit_key, id);
 
 -- Internal: one processing unit per single download row or full multipart set.
 CREATE TABLE IF NOT EXISTS units (
@@ -224,6 +240,28 @@ def connect(path: str | Path, *, readonly: bool = False) -> sqlite3.Connection:
 def init_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA_SQL)
     conn.execute(f"PRAGMA user_version={int(C.SCHEMA_VERSION)}")
+    _backfill_duplicate_parts(conn)
+
+
+def _backfill_duplicate_parts(conn: sqlite3.Connection) -> None:
+    """Populate the duplicate audit table from already-classified parts.
+
+    Idempotent: the unique ``(unit_key, part_name_norm)`` constraint keeps the
+    first detection time when the schema is opened repeatedly.
+    """
+    conn.execute(
+        "INSERT OR IGNORE INTO duplicate_parts("
+        "unit_key, part_name, part_name_norm, source_file, size_bytes, "
+        "matched_upload_stt, matched_message_id, detected_at) "
+        "SELECT p.unit_key, p.part_name, p.part_name_norm, p.source_file, p.size_bytes, "
+        "k.first_upload_stt, "
+        "(SELECT u.message_id FROM uploads u WHERE u.stt=k.first_upload_stt), "
+        "p.updated_at "
+        "FROM output_parts p "
+        "LEFT JOIN upload_keys k ON k.name_norm=p.part_name_norm "
+        "WHERE p.status=?",
+        (C.PART_DUPLICATE,),
+    )
 
 
 def open_store(path: str | Path, *, readonly: bool = False, create: bool = True) -> sqlite3.Connection:
@@ -301,6 +339,52 @@ def is_name_uploaded(conn: sqlite3.Connection, file_name: str) -> bool:
         ).fetchone()
         is not None
     )
+
+
+def record_duplicate(
+    conn: sqlite3.Connection,
+    *,
+    unit_key: str,
+    part_name: str,
+    source_file: str,
+    size_bytes: int,
+    detected_at: str,
+    matched_upload_stt: int | None = None,
+    matched_message_id: int | None = None,
+) -> int:
+    """Record one duplicate part (audit only). Caller must hold a transaction.
+
+    Returns the duplicate row id.  Re-processing the same unit/part keeps the
+    first detection row instead of creating a second one.
+    """
+    norm = normalize_name(part_name)
+    if matched_upload_stt is None:
+        row = conn.execute(
+            "SELECT first_upload_stt FROM upload_keys WHERE name_norm=?", (norm,)
+        ).fetchone()
+        if row is not None:
+            matched_upload_stt = int(row["first_upload_stt"])
+    if matched_message_id is None and matched_upload_stt is not None:
+        row = conn.execute(
+            "SELECT message_id FROM uploads WHERE stt=?", (matched_upload_stt,)
+        ).fetchone()
+        if row is not None:
+            matched_message_id = int(row["message_id"])
+    conn.execute(
+        "INSERT OR IGNORE INTO duplicate_parts("
+        "unit_key, part_name, part_name_norm, source_file, size_bytes, "
+        "matched_upload_stt, matched_message_id, detected_at) "
+        "VALUES(?,?,?,?,?,?,?,?)",
+        (
+            unit_key, part_name, norm, source_file, int(size_bytes),
+            matched_upload_stt, matched_message_id, detected_at,
+        ),
+    )
+    row = conn.execute(
+        "SELECT id FROM duplicate_parts WHERE unit_key=? AND part_name_norm=?",
+        (unit_key, norm),
+    ).fetchone()
+    return int(row["id"]) if row is not None else 0
 
 
 def rebuild_upload_keys(conn: sqlite3.Connection) -> dict[str, int]:

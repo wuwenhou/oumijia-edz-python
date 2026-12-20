@@ -31,10 +31,17 @@ freeze panes, autofilter).
    unit to preserve order.
 6. **Duplicate safety**: before sending, check the canonical name
    (basename + NFC + casefold) against the `upload_keys` index built from
-   `Uploads`. An existing name is skipped even if the size differs.
+   `Uploads`. An existing name is skipped even if the size differs. Every
+   skipped duplicate part is recorded as a row in the internal SQLite table
+   `duplicate_parts` (audit only; nothing is written to `Uploads` or to any
+   XLSX sheet).
 7. **Ambiguous sends are reconciled before resending**: a part is marked
    `posting` before the network call; on timeout/crash the destination channel
    is searched for the filename first, never a blind resend.
+8. **Parallel posting within a unit, strict unit order**: up to 4 send lanes
+   (the 4 publisher bot accounts) post parts of the same unit concurrently; no
+   unit may overtake an earlier one. All SQLite work, duplicate checks,
+   `posting` marks and result recording happen on the main thread.
 
 ## Processing model
 
@@ -66,6 +73,26 @@ Content flow:
    (7z test + `edzsplit verify` + inspect `partPackages == 1` + size > 0 +
    sha256).
 5. Post each part in natural filename order.
+
+### Parallel posting, 4 lanes (sender pool)
+
+- The **reader** (dedicated user session, `TG_SESSION`) only downloads sources,
+  runs the monthly source scan and looks up the destination channel.
+- The **sender pool** holds up to 4 publisher bots (`TG_SENDER_COUNT=4`,
+  `TG_SENDER_<n>_SESSION` + `TG_SENDER_<n>_TOKEN`) that post parts of the same
+  unit concurrently; each lane sleeps `send_delay` after a send before it
+  returns to the pool. No Telethon client is ever shared across threads.
+- The main thread owns all SQLite writes: duplicate checks, `posting` marks,
+  `Uploads` / `duplicate_parts` / `Errors` recording and local file cleanup.
+  Worker threads only perform the network send.
+- On a transient or ambiguous error the main thread stops submitting new
+  parts, drains and records the in-flight sends, resets the unsent failed part
+  to `ready`, then pauses/retries.
+- `--parallel-posts` is capped by the number of live senders (strictly
+  sequential without a pool) so no part is marked `posting` while waiting for a
+  lane.
+- `check-senders` verifies the reader, all 4 bots and the destination channel
+  without sending any message.
 
 ### Work layout
 
@@ -131,5 +158,8 @@ the final status when the unit is cleaned up.
 - Import/export/reconcile: 15,247 Downloads + 396,710 Uploads match cell by cell.
 - `plan`: 14,827 units = 14,775 pending + 49 `Khác` + 3 oversized sets skipped.
 - First unit is row STT 1 (`B&R Industrial Automation.7z`).
+- Every duplicate part is recorded in `duplicate_parts` (nothing added to
+  `Uploads` or XLSX); 4 bots post in parallel within each unit while unit
+  order stays strict.
 - Nothing deletes Telegram messages or touches `state-v2.sqlite3`.
 - The `edz_lite` test suite is green on the server with no legacy regressions.

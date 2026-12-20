@@ -35,10 +35,19 @@ export EDZ_LITE_EDZSPLIT=/home/oumijia/edz-lite/bin/edzsplit
 | `EDZ_LITE_DATA` | Default data directory (instead of `--data-dir`) |
 | `EDZ_LITE_7Z` | `7z` path |
 | `EDZ_LITE_EDZSPLIT` | `edzsplit` path |
-| `TG_API_ID` / `TG_API_HASH` | Telethon credentials (live only, never printed) |
-| `TG_SESSION` | Dedicated Telethon session for the pipeline |
+| `EDZ_LITE_SEND_DELAY` | Per-lane pause between sends (entrypoint default: 0.5 s) |
+| `EDZ_LITE_PARALLEL_POSTS` | Concurrent send lanes per unit (default 4, capped by sender count) |
+| `EDZ_LITE_SLEEP_IDLE` / `EDZ_LITE_SLEEP_ERROR` | Entrypoint sleep seconds when idle / on error or a `paused` unit |
+| `TG_API_ID` / `TG_API_HASH` | Telethon credentials for the reader (live only, never printed) |
+| `TG_SESSION` | Dedicated user Telethon session for the reader (downloads, scans, destination lookups) |
+| `TG_SENDER_COUNT` | Number of sender bots (0 or unset = sequential posting with the reader as before) |
+| `TG_SENDER_<n>_SESSION` | Session path of sender bot `n` (e.g. `/data/senders/publisher-v2-1.session`) |
+| `TG_SENDER_<n>_TOKEN` | Bot token of sender bot `n` (used with `bot.start(bot_token=...)`) |
+| `TG_SENDER_API_ID` / `TG_SENDER_API_HASH` | Optional API ID/hash for sender bots; falls back to `TG_API_ID`/`TG_API_HASH` |
 
-Never put secrets in the repository, logs or SQLite.
+Never put secrets in the repository, logs or SQLite. The reader always uses a
+dedicated session; the only approved exception is reusing the four production
+publisher bots as the sender pool (send only, never download or scan).
 
 ## 4. CLI reference
 
@@ -49,11 +58,14 @@ python -m edz_lite reconcile --db <sqlite> --xlsx <file>          # rc=1 on mism
 python -m edz_lite plan --db <sqlite>
 python -m edz_lite preview --db <sqlite> [--limit N]
 python -m edz_lite status --db <sqlite>
+python -m edz_lite duplicates --db <sqlite> [--unit UNIT_KEY] [--limit N]
 python -m edz_lite check-tools [--sevenzip P] [--edzsplit P]
+python -m edz_lite check-senders                                 # verify reader + bots + destination, no sends
 python -m edz_lite scan --db <sqlite> (--preview | --live) [--data-dir D]
 python -m edz_lite run --db <sqlite> --data-dir D --live [--limit N]
                    [--retry-paused] [--max-attempts N]
                    [--backoff-base S] [--backoff-max S] [--send-delay S]
+                   [--parallel-posts N]
                    [--caption-template T] [--sevenzip P] [--edzsplit P]
 python -m edz_lite resolve-part --db <sqlite> --data-dir D \
                    --part-id N --action (posted|retry) [--message-id M]
@@ -70,8 +82,19 @@ Public tables (exported to XLSX with the original column order):
 - `uploads` (primary key `stt`; `(chat_id, message_id)` UNIQUE)
 - `errors` (primary key `stt`)
 
-Internal tables: `meta`, `upload_keys`, `units`, `unit_members`,
-`origin_items`, `output_parts`, `error_links`, `scan_state`, `events`.
+Internal tables: `meta`, `upload_keys`, `duplicate_parts`, `units`,
+`unit_members`, `origin_items`, `output_parts`, `error_links`, `scan_state`,
+`events`.
+
+- `duplicate_parts(id, unit_key, part_name, part_name_norm, source_file,
+  size_bytes, matched_upload_stt, matched_message_id, detected_at)` — audit log
+  of every part skipped because its name already exists in `Uploads`; UNIQUE
+  `(unit_key, part_name_norm)`. It is queryable only, **not** exported to XLSX
+  and **not** written into `Uploads`. Older duplicate parts
+  (`output_parts.status='duplicate'`) are backfilled idempotently whenever the
+  DB is opened read-write. Inspect with `python -m edz_lite duplicates`.
+- `status` adds a `duplicate_parts` count (reported as 0 for an older DB
+  without the table).
 
 Writes always run inside `BEGIN IMMEDIATE`; the DB uses WAL +
 `synchronous=FULL`.
@@ -112,15 +135,20 @@ first unit is STT 1 `B&R Industrial Automation.7z`.
 Mandatory conditions:
 
 1. Dry-run reviewed and approved by the project owner.
-2. A **dedicated** Telethon session, logged in via `login-live` (never the
-   production session).
-3. Caption confirmed (default `{file_name}`).
+2. The reader uses a **dedicated** Telethon user session, logged in via
+   `login-live` (never the production user session). The four production
+   publisher bots may be reused as the sender pool (send only) when
+   `TG_SENDER_*` is configured.
+3. `python -m edz_lite check-senders` returns `ok=true` (reader, every sender
+   bot and the destination channel all see each other; the command sends
+   nothing).
+4. Caption confirmed (default `{file_name}`).
 
 Start small:
 
 ```bash
 python -m edz_lite run --db "$DB" --data-dir /home/oumijia/edz-lite/data \
-    --live --limit 10
+    --live --limit 10 --parallel-posts 4
 python -m edz_lite status --db "$DB"
 ```
 
@@ -151,12 +179,26 @@ Runtime env file (mode 600, outside the repo):
 TG_API_ID=...
 TG_API_HASH=...
 TG_SESSION=/data/pipeline.session
+TG_SENDER_COUNT=4
+TG_SENDER_1_SESSION=/data/senders/publisher-v2-1.session
+TG_SENDER_1_TOKEN=...
+TG_SENDER_2_SESSION=/data/senders/publisher-v2-2.session
+TG_SENDER_2_TOKEN=...
+TG_SENDER_3_SESSION=/data/senders/publisher-v2-3.session
+TG_SENDER_3_TOKEN=...
+TG_SENDER_4_SESSION=/data/senders/publisher-v2-4.session
+TG_SENDER_4_TOKEN=...
 EDZ_LITE_DB=/data/control.sqlite3
 EDZ_LITE_DATA=/data
 EDZ_LITE_7Z=/tools/p7zip/7z
 EDZ_LITE_EDZSPLIT=/tools/bin/edzsplit
 EDZ_LITE_SEND_DELAY=0.5
+EDZ_LITE_PARALLEL_POSTS=4
 ```
+
+Put the four bot session files in `/home/oumijia/edz-lite/data/senders/`
+(directory mode 700, files mode 600, owner `1000:1000`, mounted at
+`/data/senders`). Never copy sessions or tokens into the repo or the image.
 
 Run the container:
 
@@ -170,8 +212,22 @@ docker run -d --name edz-lite --restart unless-stopped \
   oumijia/edz-lite:dev
 ```
 
+Verify the reader, the four bots and the destination before running (one-off
+container, sends nothing):
+
+```bash
+docker run --rm --user 1000:1000 \
+  --env-file /home/oumijia/edz-lite/edz-lite.env \
+  -v /home/oumijia/edz-lite/data:/data \
+  --entrypoint python oumijia/edz-lite:dev -m edz_lite check-senders
+```
+
 The entrypoint (`scripts/edz-lite-entrypoint.sh`) loops: monthly source scan
-when due → `run --live` → sleep. A `paused` unit makes the loop back off.
+when due → `run --live --send-delay "$EDZ_LITE_SEND_DELAY" --parallel-posts
+"$EDZ_LITE_PARALLEL_POSTS"` → sleep. A `paused` unit makes the loop back off.
+Before building a new image, tag the currently running one for rollback (e.g.
+`oumijia/edz-lite:rollback-<commit>-<date>`) so the previous container can be
+recreated if needed.
 
 Switchover: stop the old container but **keep it** for rollback.
 
@@ -195,6 +251,19 @@ Never run both pipelines at once: they post to the same destination channel.
 | `paused` | `max_attempts` exhausted or unexpected error | Inspect `last_error`; `run --retry-paused` |
 | `unit_paused` | A paused unit blocks the queue | Same as above |
 
+With 4-lane parallel posting, if one part hits a transient error (FloodWait,
+timeout, network), the main thread stops submitting new parts, waits for all
+in-flight sends to finish and records their outcomes, resets only the cleanly
+failed part to `ready`, and only then pauses the unit. An ambiguous send is
+looked up on the destination first; if not found it stays `posting` and waits
+for `resolve-part` as below. Quick inspection of `posting`/`ready` parts and
+recorded duplicates:
+
+```bash
+python -m edz_lite status --db "$DB"
+python -m edz_lite duplicates --db "$DB" --unit "<unit_key>" --limit 20
+```
+
 ### Part stuck in `posting`
 
 When a send is ambiguous and the filename is not visible on the destination,
@@ -215,6 +284,9 @@ python -m edz_lite resolve-part --db "$DB" --data-dir /home/oumijia/edz-lite/dat
 
 - Never modify/delete `/data/state-v2.sqlite3` or the production service.
 - Never delete Telegram messages.
-- Never commit `.env`, sessions, DBs, EDZ/7z samples or logs.
-- Never run live without approval; never reuse the production session.
+- Never commit `.env`, sessions, tokens, DBs, EDZ/7z samples or logs.
+- Never run live without approval; the reader never uses a production user
+  session; production bots are used only for sending as described in D11.
+- Never write duplicate parts into `Uploads` or an XLSX sheet; use
+  `duplicate_parts` only.
 - Never hand-edit old `Downloads` rows in the DB (append via scan only).

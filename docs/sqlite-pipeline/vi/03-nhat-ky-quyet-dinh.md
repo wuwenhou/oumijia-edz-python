@@ -19,7 +19,8 @@ lý do để người bảo trì sau hiểu vì sao chứ không chỉ thấy g�
   được có ràng buộc UNIQUE trên `file_name` vì phải giữ nguyên dữ liệu gốc.
 - **Quyết định**: khóa trùng = basename + NFC + casefold, đúng như guard legacy
   (spec V.2), lưu trong bảng nội bộ `upload_keys`. Tên đã tồn tại → bỏ qua kể
-  cả khi kích thước khác.
+  cả khi kích thước khác. Mỗi part bị bỏ qua được ghi thêm một dòng vào bảng
+  nội bộ `duplicate_parts` (xem Q16).
 - **Hệ quả**: dữ liệu `Uploads` gốc bất biến; vẫn chống được biến thể hoa
   thường/Unicode trong tương lai. Trong dữ liệu hiện tại, chuẩn hóa cho ra đúng
   các nhóm trùng như so sánh thô.
@@ -71,7 +72,10 @@ lý do để người bảo trì sau hiểu vì sao chứ không chỉ thấy g�
   đích; thấy → ghi nhận đã đăng; không thấy → giữ `posting`, pause, chờ
   `resolve-part --action posted|retry`.
 - **Hệ quả**: không bao giờ gửi trùng do retry mù; người vận hành là người
-  quyết định cuối cùng khi không chắc chắn.
+  quyết định cuối cùng khi không chắc chắn. Khi đăng song song (Q15), giao thức
+  này vẫn do luồng chính thực hiện tuần tự cho từng part; part gửi lỗi tạm thời
+  chưa được ghi nhận sẽ được đưa về `ready` sau khi các lời gọi đang bay kết
+  thúc.
 
 ## Q8. Nguồn tải chỉ được nối thêm, con trỏ quét theo Message ID
 
@@ -100,8 +104,16 @@ lý do để người bảo trì sau hiểu vì sao chứ không chỉ thấy g�
 ## Q11. Thông tin xác thực chỉ qua biến môi trường
 
 - **Quyết định**: Telethon dùng `TG_API_ID`, `TG_API_HASH`, `TG_SESSION`;
-  không in, không ghi vào SQLite/log/repo. Không dùng lại session production.
-- **Hệ quả**: logs và DB không bao giờ chứa bí mật.
+  không in, không ghi vào SQLite/log/repo. Session reader luôn là session user
+  riêng, không dùng lại session production.
+- **Ngoại lệ được chủ dự án phê duyệt (2026-12-20)**: 4 tài khoản bot publisher
+  production (`publisher-v2-1..4.session` + token tương ứng) được dùng lại làm
+  sender pool để đăng song song; cấu hình qua `TG_SENDER_COUNT`,
+  `TG_SENDER_<n>_SESSION`, `TG_SENDER_<n>_TOKEN` (tùy chọn
+  `TG_SENDER_API_ID`/`TG_SENDER_API_HASH`), nạp từ file env ngoài repo (quyền
+  600) hoặc secret runtime. Các bot chỉ được dùng để gửi, không tải/quét.
+- **Hệ quả**: logs và DB không bao giờ chứa bí mật; reader vẫn tách biệt hoàn
+  toàn với các tài khoản đăng.
 
 ## Q12. Số thực trong XLSX so sánh theo độ chính xác 16 chữ số
 
@@ -124,3 +136,40 @@ lý do để người bảo trì sau hiểu vì sao chứ không chỉ thấy g�
 - **Quyết định**: làm trên `feat/sqlite-control-pipeline`, mở Draft PR vào
   `main`; chỉ merge khi chủ dự án phê duyệt; không thay đổi `main` trực tiếp.
 - **Hệ quả**: thay đổi được theo dõi và review trước khi vào nhánh chính.
+
+## Q15. Đăng song song 4 làn trong từng unit
+
+- **Bối cảnh**: một unit (ví dụ `row:1`) có hàng nghìn part; đăng tuần tự với
+  `send_delay` 0,5 giây vẫn mất khoảng 2 giờ/unit. Chủ dự án đã có sẵn 4 bot
+  publisher hoạt động ổn định trong hệ production cũ.
+- **Quyết định**: dùng lại 4 bot đó làm sender pool (`SenderPoolTransport`):
+  hàng đợi thread-safe gồm 4 sender, mỗi làn độc quyền một Telethon client;
+  mỗi làn tự nghỉ `send_delay` sau khi gửi trước khi trả lại pool
+  (`paces_sends = True` nên processor không nghỉ thêm). Reader session riêng
+  đảm nhiệm tải/quét/tra cứu. Thứ tự unit vẫn nghiêm ngặt; trong cùng một unit
+  các part được gửi đồng thời tối đa `--parallel-posts` (bị chặn trên bởi số
+  sender; không có pool thì tuần tự). Luồng chính giữ toàn bộ ghi SQLite; khi
+  có lỗi tạm thời/mơ hồ thì ngừng nạp part mới, gom kết quả các lời gọi đang
+  bay rồi mới pause/retry.
+- **Hệ quả**: tăng thông lượng đáng kể mà không thay đổi thứ tự tải/đăng giữa
+  các unit và không chia sẻ client Telethon giữa các luồng. Cần chạy
+  `check-senders` trước khi chạy live để xác minh đủ 4 bot + reader + kênh đích.
+
+## Q16. Ghi nhận part trùng trong SQLite (`duplicate_parts`), không ghi XLSX
+
+- **Bối cảnh**: trước đây part trùng chỉ được đánh dấu nội bộ
+  (`output_parts.status='duplicate'`), khó truy vấn và đối soát; chủ dự án yêu
+  cầu mọi part trùng phải được lưu rõ ràng trong SQLite nhưng **không** thêm
+  sheet/cột vào workbook và không ghi vào `Uploads`.
+- **Quyết định**: thêm bảng nội bộ `duplicate_parts(id, unit_key, part_name,
+  part_name_norm, source_file, size_bytes, matched_upload_stt,
+  matched_message_id, detected_at)` với ràng buộc UNIQUE
+  `(unit_key, part_name_norm)`. Mỗi lần part bị bỏ qua vì trùng, processor ghi
+  một dòng qua `record_duplicate()` (kèm STT/message_id của dòng `Uploads` khớp
+  đầu tiên). Khi schema được mở ở chế độ đọc-ghi, `_backfill_duplicate_parts()`
+  tự bù các part trùng cũ bằng `INSERT OR IGNORE` (idempotent, giữ
+  `detected_at` lần đầu). Lệnh chỉ đọc `duplicates` liệt kê/lọc theo unit;
+  `status` trả thêm `duplicate_parts` (trả 0 nếu DB cũ chưa có bảng).
+- **Hệ quả**: dữ liệu trùng truy vấn được bằng SQL/CLI, không đụng 3 sheet công
+  khai, không làm thay đổi `Uploads`/`Errors`; DB cũ tự backfill khi mở bằng
+  bản mới.

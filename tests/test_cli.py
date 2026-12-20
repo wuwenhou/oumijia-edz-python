@@ -6,6 +6,7 @@ import pytest
 
 from edz_lite import cli
 from edz_lite import constants as C
+from edz_lite import db as dbm
 from edz_lite_helpers import make_download, make_error, make_upload, make_workbook
 
 
@@ -86,6 +87,7 @@ def test_full_cli_flow(tmp_path, capsys):
     assert len(status["scan_state"]) == 3
     assert status["errors_status"] == {C.ERR_STATUS_SOURCE_DELETED: 1}
     assert status["parts_status"] == {}
+    assert status["duplicate_parts"] == 0
 
     rc = cli.main(["preview", "--db", str(db), "--limit", "5"])
     assert rc == 0
@@ -194,5 +196,63 @@ def test_module_entrypoint_help():
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    for cmd in ("import", "export", "reconcile", "plan", "preview", "status", "scan", "run", "resolve-part", "check-tools", "login-live"):
+    for cmd in ("import", "export", "reconcile", "plan", "preview", "status", "duplicates", "scan", "run", "resolve-part", "check-tools", "check-senders", "login-live"):
         assert cmd in proc.stdout
+
+
+def test_cli_duplicates_lists_and_filters_recorded_parts(tmp_path, capsys):
+    xlsx, db = make_inputs(tmp_path)
+    cli.main(["import", "--xlsx", str(xlsx), "--db", str(db)])
+    capsys.readouterr()
+    conn = dbm.open_store(db)
+    try:
+        with dbm.transaction(conn):
+            dbm.record_duplicate(
+                conn, unit_key="row:1", part_name="Old.edz", source_file="a.edz",
+                size_bytes=100, detected_at="2026-12-19 10:00:00",
+            )
+            dbm.record_duplicate(
+                conn, unit_key="row:2", part_name="OLD.EDZ", source_file="b.edz",
+                size_bytes=200, detected_at="2026-12-19 10:05:00",
+            )
+    finally:
+        conn.close()
+
+    rc = cli.main(["duplicates", "--db", str(db), "--limit", "1"])
+    assert rc == 0
+    out = _json_out(capsys)
+    assert out["total"] == 2
+    assert out["returned"] == 1
+    assert out["duplicates"][0]["unit_key"] == "row:2"
+    assert out["duplicates"][0]["matched_upload_stt"] == 1
+    assert out["duplicates"][0]["matched_message_id"] == 100
+
+    rc = cli.main(["duplicates", "--db", str(db), "--unit", "row:1"])
+    assert rc == 0
+    out = _json_out(capsys)
+    assert out["total"] == 1
+    assert [d["part_name"] for d in out["duplicates"]] == ["Old.edz"]
+
+    cli.main(["status", "--db", str(db)])
+    status = _json_out(capsys)
+    assert status["duplicate_parts"] == 2
+
+
+def test_cli_status_and_duplicates_tolerate_missing_duplicate_table(tmp_path, capsys):
+    xlsx, db = make_inputs(tmp_path)
+    cli.main(["import", "--xlsx", str(xlsx), "--db", str(db)])
+    capsys.readouterr()
+    conn = dbm.open_store(db)
+    try:
+        with dbm.transaction(conn):
+            conn.execute("DROP TABLE duplicate_parts")
+    finally:
+        conn.close()
+
+    rc = cli.main(["duplicates", "--db", str(db)])
+    assert rc == 0
+    out = _json_out(capsys)
+    assert out == {"total": 0, "returned": 0, "duplicates": []}
+
+    cli.main(["status", "--db", str(db)])
+    assert _json_out(capsys)["duplicate_parts"] == 0

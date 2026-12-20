@@ -1,6 +1,6 @@
 # 01 — Progress
 
-Updated: 2026-12-19 (server time).
+Updated: 2026-12-20 (server time).
 
 Draft PR: [#16](https://github.com/wuwenhou/oumijia-edz-python/pull/16)
 (branch `feat/sqlite-control-pipeline`, merge only after owner approval).
@@ -10,10 +10,10 @@ Draft PR: [#16](https://github.com/wuwenhou/oumijia-edz-python/pull/16)
 | Item | Status |
 | --- | --- |
 | `edz_lite` source | Complete, runs on the server |
-| `edz_lite` test suite | 107 passed, 1 skipped (gated real-workbook test; run separately: 8/8 passed) |
+| `edz_lite` test suite | 123 passed, 8 skipped on the server (gated real-workbook test; whole repo 232 passed, 1 pre-existing legacy failure) |
 | Legacy `edzbot` tests | No regression; 1 pre-existing failure (see below) |
 | Phase 0: import / reconcile / export / plan / preview / status | Done on real data |
-| Live Telegram run | Trial run of `row:1` (1,008 parts posted); container `edz-lite` now running on production |
+| Live Telegram run | `row:1` (1,008 parts) and `row:2` (161 duplicate parts) done; container `edz-lite` running on production with 4 parallel sender bots; `duplicate_parts` backfilled with 500 rows |
 
 ## Completed
 
@@ -43,13 +43,14 @@ Workbook `SQ_Lite_EDZ_2026-12-19.xlsx`
 ### Code and tests
 
 - `edz_lite/` package: `constants`, `names`, `db`, `excel`, `tools`,
-  `planner`, `transport`, `telethon_transport`, `scanner`, `processor`,
-  `cli`, `__main__`.
+  `planner`, `transport`, `telethon_transport`, `sender_pool`, `scanner`,
+  `processor`, `cli`, `__main__`.
 - Tests: `test_names`, `test_db_schema`, `test_excel_roundtrip`,
-  `test_planner`, `test_processor`, `test_scanner`, `test_tools`,
-  `test_tools_integration`, `test_cli`, fixture `synthetic-two-parts.b64`
-  (a synthetic two-part EDZ produced by `edzsplit selftest`, stored as base64
-  because the selftest temp directory is deleted).
+  `test_planner`, `test_processor`, `test_sender_pool`, `test_scanner`,
+  `test_tools`, `test_tools_integration`, `test_cli`, fixture
+  `synthetic-two-parts.b64` (a synthetic two-part EDZ produced by
+  `edzsplit selftest`, stored as base64 because the selftest temp directory is
+  deleted).
 
 ### Phase 0 — dry run on real data (2026-12-19)
 
@@ -85,9 +86,39 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
   (`--restart=no`).
 - First source scan inside the container: +20 new rows (all `Khác`) → 14,847
   units, 72 skipped.
-- Open follow-ups: throughput (~2 h/unit at a 3 s send delay; the container uses
-  0.5 s), duplicate risk against production posts made after the workbook
-  snapshot, no disk-space guard yet.
+- Open follow-ups: throughput (~2 h/unit at a 3 s send delay, now addressed by
+  the 0.5 s delay and 4 parallel sender bots), duplicate risk against production
+  posts made after the workbook snapshot, no disk-space guard yet.
+
+### Duplicate audit in SQLite + 4 parallel sender bots (2026-12-20)
+
+- `duplicate_parts`: internal table added with idempotent backfill from
+  `output_parts.status='duplicate'` whenever the DB is opened read-write. On
+  the live DB it created exactly **500 rows** (`row:1`: 339, `row:2`: 161),
+  100% resolved to `matched_upload_stt` + `matched_message_id`; nothing added
+  to `Uploads` (still 397,718) or `Errors` (still 0), no new XLSX sheet. The
+  `duplicates` command and the `duplicate_parts` key in `status` work on the
+  live DB.
+- 4-bot sender pool: copied `publisher-v2-1..4.session` from
+  `/opt/oumijia/edz/data/` to `/home/oumijia/edz-lite/data/senders/` (dir 700,
+  files 600, owner `1000:1000`, SHA-256 verified); added `TG_SENDER_COUNT=4` +
+  `TG_SENDER_<n>_SESSION/TOKEN` to `/home/oumijia/edz-lite/edz-lite.env` (mode
+  600, backup `.bak-20261220`; `TG_API_ID/HASH` equals production
+  `API_ID_1/HASH_1`).
+- Server tests: `123 passed, 8 skipped` (the edz_lite test files); whole repo
+  232 passed with only the pre-existing legacy failure left.
+- Build: tagged the old image `oumijia/edz-lite:rollback-bffee15-20261220`,
+  rebuilt `oumijia/edz-lite:dev`.
+- Stopped the old container at 02:43 UTC (no `posting` rows), ran one-off
+  `check-senders`: `ok=true` — the reader (`omegaxz`) and all 4 bots
+  (`OUMIJIA_EDZ_01_bot`, `OUMIJIA_EDZ_03_bot`, `OUMIJIA_EDZ_02_bot`,
+  `OUMIJIA_EDZ_Control_bot`) see the destination `Eplan EDZ Data Portal`;
+  nothing was sent.
+- Recreated the `edz-lite` container (new image, same mounts/env,
+  `--restart unless-stopped`): log `run start (parallel_posts=4 send_delay=0.5)`;
+  `row:3` (`Balluff IEC+NFPA.7z`, 1,778,963,654 bytes ≈ 1.78 GB) was picked up
+  again (attempt 2) at 02:44 UTC and restarted its download from scratch
+  (~0.6 MB/s, roughly 45 minutes expected).
 
 ## Pre-existing, unrelated failure
 
@@ -98,9 +129,10 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
 
 ## Pending / next steps
 
-1. Review the dry-run results and accept the plan.
-2. Owner approval for the live run + caption confirmation (default `{file_name}`).
-3. Create a dedicated Telethon session (`login-live`) with
-   `TG_API_ID`/`TG_API_HASH`.
-4. `run --live --limit 10`, inspect, then raise the limit; export the updated
-   workbook after backing up the original.
+1. Watch `row:3` finish with 4 lanes: confirm throughput, no stuck `posting`
+   parts, no new `Errors`, and expected `Uploads`/`duplicate_parts` growth.
+2. Commit + push the updated code and docs to `feat/sqlite-control-pipeline`
+   (Draft PR #16).
+3. Export the updated workbook after backing up the original; keep
+   `edz-v2-production` stopped for rollback until the owner confirms.
+4. Consider rotating the sudo password previously shared in chat.

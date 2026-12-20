@@ -1,6 +1,6 @@
 # 01 — Tiến độ
 
-Cập nhật: 2026-12-19 (giờ máy chủ).
+Cập nhật: 2026-12-20 (giờ máy chủ).
 
 Draft PR: [#16](https://github.com/wuwenhou/oumijia-edz-python/pull/16)
 (nhánh `feat/sqlite-control-pipeline`, chỉ merge sau khi chủ dự án phê duyệt).
@@ -10,10 +10,10 @@ Draft PR: [#16](https://github.com/wuwenhou/oumijia-edz-python/pull/16)
 | Hạng mục | Trạng thái |
 | --- | --- |
 | Mã nguồn `edz_lite` | Hoàn tất, đã chạy được trên máy chủ |
-| Bộ test `edz_lite` | 107 passed, 1 skipped (test workbook thật có gate; đã chạy riêng: 8/8 passed) |
+| Bộ test `edz_lite` | 123 passed, 8 skipped trên máy chủ (test workbook thật có gate; toàn repo 232 passed, 1 lỗi legacy có sẵn) |
 | Test legacy `edzbot` | Không hồi quy; 1 lỗi có sẵn (xem bên dưới) |
 | Pha 0: import / reconcile / export / plan / preview / status | Hoàn tất trên dữ liệu thật |
-| Chạy live Telegram | Đã chạy thử `row:1` (1.008 part đăng); container `edz-lite` đang chạy trên production |
+| Chạy live Telegram | `row:1` (1.008 part) + `row:2` (161 part trùng) xong; container `edz-lite` đang chạy production với 4 bot đăng song song; `duplicate_parts` đã backfill 500 dòng |
 
 ## Đã hoàn thành
 
@@ -43,11 +43,13 @@ Workbook `SQ_Lite_EDZ_2026-12-19.xlsx`
 ### Mã nguồn và test
 
 - Gói `edz_lite/`: `constants`, `names`, `db`, `excel`, `tools`, `planner`,
-  `transport`, `telethon_transport`, `scanner`, `processor`, `cli`, `__main__`.
+  `transport`, `telethon_transport`, `sender_pool`, `scanner`, `processor`,
+  `cli`, `__main__`.
 - Test: `test_names`, `test_db_schema`, `test_excel_roundtrip`, `test_planner`,
-  `test_processor`, `test_scanner`, `test_tools`, `test_tools_integration`,
-  `test_cli`, fixtures `synthetic-two-parts.b64` (EDZ 2 phần tổng hợp do
-  `edzsplit selftest` tạo, lưu base64 vì thư mục tạm của selftest tự xóa).
+  `test_processor`, `test_sender_pool`, `test_scanner`, `test_tools`,
+  `test_tools_integration`, `test_cli`, fixtures `synthetic-two-parts.b64`
+  (EDZ 2 phần tổng hợp do `edzsplit selftest` tạo, lưu base64 vì thư mục tạm
+  của selftest tự xóa).
 
 ### Pha 0 — chạy khô trên dữ liệu thật (2026-12-19)
 
@@ -83,9 +85,38 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
   (`--restart=no`).
 - Lần quét nguồn đầu tiên trong container: +20 dòng mới (đều `Khác`) → 14.847
   unit, 72 bỏ qua.
-- Tồn đọng cần theo dõi: tốc độ (~2 giờ/unit ở send-delay 3 giây; container dùng
-  0,5 giây), rủi ro trùng với các bài production đăng sau snapshot workbook,
-  chưa có guard dung lượng ổ đĩa.
+- Tồn đọng cần theo dõi: tốc độ (~2 giờ/unit ở send-delay 3 giây; đã giảm nhờ
+  send-delay 0,5 giây và 4 bot đăng song song), rủi ro trùng với các bài
+  production đăng sau snapshot workbook, chưa có guard dung lượng ổ đĩa.
+
+### Ghi part trùng vào SQLite + 4 bot đăng song song (2026-12-20)
+
+- `duplicate_parts`: thêm bảng nội bộ + backfill idempotent từ
+  `output_parts.status='duplicate'` khi mở DB đọc-ghi. Trên DB thật đã tạo đủ
+  **500 dòng** (`row:1`: 339, `row:2`: 161), 100% resolve được
+  `matched_upload_stt` + `matched_message_id`; không ghi thêm gì vào `Uploads`
+  (vẫn 397.718) hay `Errors` (vẫn 0), không thêm sheet XLSX. Lệnh
+  `duplicates` và khóa `duplicate_parts` trong `status` hoạt động trên DB thật.
+- Sender pool 4 bot: copy `publisher-v2-1..4.session` từ
+  `/opt/oumijia/edz/data/` sang `/home/oumijia/edz-lite/data/senders/`
+  (thư mục 700, file 600, chủ `1000:1000`, đối chiếu SHA-256); thêm
+  `TG_SENDER_COUNT=4` + `TG_SENDER_<n>_SESSION/TOKEN` vào
+  `/home/oumijia/edz-lite/edz-lite.env` (mode 600, backup
+  `.bak-20261220`; `TG_API_ID/HASH` trùng `API_ID_1/HASH_1` của production).
+- Test trên máy chủ: `123 passed, 8 skipped` (các file test edz_lite); toàn bộ
+  repo 232 passed, chỉ còn 1 lỗi legacy có sẵn.
+- Build: gắn tag rollback `oumijia/edz-lite:rollback-bffee15-20261220` cho
+  image cũ, build lại `oumijia/edz-lite:dev`.
+- Dừng container cũ lúc 02:43 UTC (không có part nào ở `posting`), chạy
+  `check-senders` one-off: `ok=true` — reader (`omegaxz`) và cả 4 bot
+  (`OUMIJIA_EDZ_01_bot`, `OUMIJIA_EDZ_03_bot`, `OUMIJIA_EDZ_02_bot`,
+  `OUMIJIA_EDZ_Control_bot`) đều thấy kênh đích `Eplan EDZ Data Portal`,
+  không gửi tin nào.
+- Tạo lại container `edz-lite` (image mới, cùng mount/env, `--restart
+  unless-stopped`): log `run start (parallel_posts=4 send_delay=0.5)`;
+  `row:3` (`Balluff IEC+NFPA.7z`, 1.778.963.654 bytes ≈ 1,78 GB) tự nhận lại
+  (attempt 2) lúc 02:44 UTC và đang tải lại từ đầu (~0,6 MB/giây, dự kiến
+  khoảng 45 phút).
 
 ## Lỗi có sẵn, không liên quan
 
@@ -96,8 +127,10 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
 
 ## Đang chờ / bước tiếp theo
 
-1. Rà soát kết quả khô và chấp nhận kế hoạch.
-2. Chủ dự án phê duyệt chạy live + xác nhận caption (mặc định `{file_name}`).
-3. Tạo session Telethon **riêng** (`login-live`) bằng `TG_API_ID`/`TG_API_HASH`.
-4. `run --live --limit 10`, kiểm tra, rồi tăng dần; xuất workbook cập nhật sau
-   khi sao lưu bản gốc.
+1. Theo dõi `row:3` chạy hết với 4 làn: xác nhận tốc độ, không có part kẹt
+   `posting`, không sinh `Errors`, `Uploads`/`duplicate_parts` tăng đúng.
+2. Commit + push mã nguồn và tài liệu đã cập nhật lên nhánh
+   `feat/sqlite-control-pipeline` (PR #16 draft).
+3. Xuất workbook cập nhật sau khi sao lưu bản gốc; giữ `edz-v2-production`
+   dừng để rollback đến khi chủ dự án xác nhận.
+4. Cân nhắc xoay vòng sudo password đã từng trao đổi trong chat.

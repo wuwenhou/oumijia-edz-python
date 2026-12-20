@@ -30,10 +30,16 @@ gốc: tiêu đề, màu, độ rộng cột, number format, freeze panes, autof
    giữ nguyên thứ tự.
 6. **Chống trùng tuyệt đối**: trước khi gửi, kiểm tra tên chuẩn hóa
    (basename + NFC + casefold) trong chỉ mục `upload_keys` dựng từ `Uploads`.
-   Tên đã tồn tại → bỏ qua, kể cả khi kích thước khác.
+   Tên đã tồn tại → bỏ qua, kể cả khi kích thước khác. Mọi part bị bỏ qua vì
+   trùng đều được ghi thành một dòng trong bảng nội bộ `duplicate_parts` của
+   SQLite (chỉ để đối soát; không ghi vào `Uploads`, không thêm sheet XLSX).
 7. **Gửi mơ hồ được đối soát trước khi gửi lại**: part được đánh dấu `posting`
    trước khi gửi; khi timeout/crash, tìm tên file trên kênh đích trước, không
    bao giờ gửi mù.
+8. **Đăng song song trong một unit, giữ nguyên thứ tự unit**: tối đa 4 làn gửi
+   (4 tài khoản bot publisher) hoạt động đồng thời cho các part của cùng một
+   unit; unit sau không được vượt unit trước. Mọi thao tác với SQLite, kiểm tra
+   trùng, đánh dấu `posting` và ghi kết quả do luồng chính thực hiện.
 
 ## Kiến trúc xử lý
 
@@ -64,6 +70,22 @@ Luồng nội dung:
    (7z test + `edzsplit verify` + inspect `partPackages == 1` + size > 0 +
    sha256).
 5. Đăng từng part theo thứ tự tự nhiên của tên file.
+
+### Đăng song song 4 làn (sender pool)
+
+- **Reader** (session user riêng `TG_SESSION`) chỉ tải nguồn, quét nguồn hàng
+  tháng và tra cứu kênh đích.
+- **Sender pool** gồm tới 4 bot publisher (`TG_SENDER_COUNT=4`,
+  `TG_SENDER_<n>_SESSION` + `TG_SENDER_<n>_TOKEN`) đăng part song song trong
+  cùng một unit; mỗi làn tự nghỉ `send_delay` sau khi gửi xong mới được trả
+  lại pool. Không chia sẻ một Telethon client giữa các luồng.
+- Luồng chính giữ toàn bộ ghi SQLite: kiểm tra trùng, đánh dấu `posting`, ghi
+  `Uploads`/`duplicate_parts`/`Errors` và dọn file cục bộ. Worker chỉ gọi mạng.
+- Lỗi tạm thời hoặc gửi mơ hồ: ngừng nạp part mới, chờ các lời gọi đang bay
+  kết thúc và ghi nhận, đưa part chưa gửi được về `ready` rồi mới pause/retry.
+- `--parallel-posts` bị chặn trên bởi số sender thực tế (không có pool thì
+  luôn tuần tự), tránh đánh dấu `posting` cho part còn phải chờ làn gửi.
+- `check-senders` xác minh reader + 4 bot + kênh đích mà không gửi tin nào.
 
 ### Thư mục làm việc
 
@@ -127,5 +149,7 @@ nhật thành trạng thái cuối.
 - Import/export/reconcile: 15.247 Downloads + 396.710 Uploads khớp từng ô.
 - `plan`: 14.827 unit = 14.775 chờ xử lý + 49 `Khác` + 3 bộ quá lớn bị bỏ qua.
 - Unit đầu tiên là dòng STT 1 (`B&R Industrial Automation.7z`).
+- Mọi part trùng được ghi đủ trong `duplicate_parts` (không ghi vào `Uploads`
+  hay XLSX); 4 bot đăng song song trong unit, giữ nguyên thứ tự unit.
 - Không có thao tác nào xóa tin nhắn Telegram hay đụng `state-v2.sqlite3`.
 - Bộ test `edz_lite` xanh trên máy chủ; không hồi quy test legacy.
