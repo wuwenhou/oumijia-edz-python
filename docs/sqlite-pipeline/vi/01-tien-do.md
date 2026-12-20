@@ -10,7 +10,7 @@ Draft PR: [#16](https://github.com/wuwenhou/oumijia-edz-python/pull/16)
 | Hạng mục | Trạng thái |
 | --- | --- |
 | Mã nguồn `edz_lite` | Hoàn tất, đã chạy được trên máy chủ |
-| Bộ test `edz_lite` | 185 passed, 8 skipped ở máy local; toàn repo trên máy chủ: 294 passed, 1 skipped (1 lỗi legacy có sẵn) |
+| Bộ test `edz_lite` | 178 passed, 8 skipped ở máy local; toàn repo trên máy chủ: 294 passed, 1 skipped (1 lỗi legacy có sẵn) |
 | Test legacy `edzbot` | Không hồi quy; 1 lỗi có sẵn (xem bên dưới) |
 | Pha 0: import / reconcile / export / plan / preview / status | Hoàn tất trên dữ liệu thật |
 | Chạy live Telegram | `row:1` (1.008 part) + `row:2` (161 part trùng) xong; container `edz-lite` đang chạy production với 4 bot đăng song song; `duplicate_parts` đã backfill 500 dòng |

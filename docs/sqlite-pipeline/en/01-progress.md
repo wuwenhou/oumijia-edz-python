@@ -10,7 +10,7 @@ Draft PR: [#16](https://github.com/wuwenhou/oumijia-edz-python/pull/16)
 | Item | Status |
 | --- | --- |
 | `edz_lite` source | Complete, runs on the server |
-| `edz_lite` test suite | 185 passed, 8 skipped locally; whole repo on the server: 294 passed, 1 skipped (1 pre-existing legacy failure) |
+| `edz_lite` test suite | 178 passed, 8 skipped locally; whole repo on the server: 294 passed, 1 skipped (1 pre-existing legacy failure) |
 | Legacy `edzbot` tests | No regression; 1 pre-existing failure (see below) |
 | Phase 0: import / reconcile / export / plan / preview / status | Done on real data |
 | Live Telegram run | `row:1` (1,008 parts) and `row:2` (161 duplicate parts) done; container `edz-lite` running on production with 4 parallel sender bots; `duplicate_parts` backfilled with 500 rows |
