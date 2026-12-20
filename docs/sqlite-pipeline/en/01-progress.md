@@ -214,6 +214,21 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
   `EdzUiSmoke` passed, the add-in was installed on the EPLAN Electric P8
   2022.0.3 machine and `OumijiaSelfTest` passed.
 
+### Production deploy of notifications, control and library API (2026-12-20)
+
+- Container recreated at 06:08 UTC from `oumijia/edz-lite:dev` built on this
+  branch (rebuilt at 06:17 with the FloodWait/retry-wait fix), publishing
+  `127.0.0.1:19475` for the library API; the previous image stays tagged
+  `oumijia/edz-lite:rollback-8744230-20261220`.
+- Startup/retry alerts delivered to the control group (`notify-test
+  --confirm` message 5154), control bot polling, and
+  `edz-lite-watchdog.timer` enabled with a clean dry-run.
+- Live Kho EDZ check through the SSH tunnel: health, search, verified download
+  of `BAL.BCC0CPR.edz` (117,395 bytes; server-computed SHA-256 re-checked on
+  Windows), cached hash exposed afterwards.
+- `row:3` resumed mid-unit and posts interleaved: 4 lanes busy, 124 posted at
+  06:18 UTC, 0 errors.
+
 ## Pre-existing, unrelated failure
 
 - `tests/test_snapshot_watermark_golden.py` (legacy) fails because
@@ -225,19 +240,9 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
 
 1. Watch `row:3` finish: confirm throughput, no stuck `posting` parts, no new
    `Errors`, and expected `Uploads`/`duplicate_parts` growth.
-2. After `row:3` finishes (do not cut it mid-unit): tag the running image for
-   rollback, rebuild `oumijia/edz-lite:dev`, add the notify/control keys to the
-   mode-600 env file, recreate the `edz-lite` container, and verify:
-   `run start (parallel_posts=4 send_delay=0.5)`, startup alert in the control
-   group, `posting` ≤ 4, interleaved processing on the next unit, no stuck rows
-   or new `Errors`; then `check-senders`, `notify-test --confirm`, control
-   smoke test (`/status`, `/pause`, `/resume`, `/scan`), and install/enable
-   `edz-lite-watchdog.timer`.
+2. Tool Oumijia GUI UAT in EPLAN with the owner (Kho EDZ: search, Tải EDZ,
+   Tải & nhập EPLAN on a test Parts Database) and the control-group smoke
+   test (`/status`, `/pause`, `/resume`, `/scan`).
 3. Export the updated workbook after backing up the original; keep
    `edz-v2-production` stopped for rollback until the owner confirms.
-4. Tool Oumijia connection: the edz-lite library API is implemented and
-   pushed (`e281c75`), the Windows client patch builds and the add-in is
-   installed on the EPLAN machine. Remaining: deploy the API with the new
-   image, configure the token/connection, and run the GUI UAT with the
-   owner.
-5. Consider rotating the sudo password previously shared in chat.
+4. Consider rotating the sudo password previously shared in chat.

@@ -103,6 +103,7 @@ python -m edz_lite run --db <sqlite> --data-dir D --live [--limit N]
                    [--backoff-base S] [--backoff-max S] [--send-delay S]
                    [--parallel-posts N]
                    [--caption-template T] [--sevenzip P] [--edzsplit P]
+                   [--retry-wait-max S]   # vẫn phục vụ qua các lần chờ ngắn
                    # phục vụ API kho EDZ (Tool Oumijia) trong lúc chạy
                    # khi có EDZ_LITE_LIBRARY_TOKEN
 python -m edz_lite resolve-part --db <sqlite> --data-dir D \

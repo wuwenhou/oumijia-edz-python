@@ -315,3 +315,21 @@ lý do để người bảo trì sau hiểu vì sao chứ không chỉ thấy g�
   Thời gian phục vụ đi theo tiến trình `run` (API chỉ chạy khi pipeline chạy);
   có thể tách thành service riêng sau. Không thêm dependency, không mở
   listener công khai, không có bí mật trong repo/log/SQLite.
+
+## D20. FloodWait không bao giờ làm cạn lượt thử; chờ ngắn chạy trong cùng tiến trình
+
+- **Bối cảnh**: unit 4168 part gặp FloodWait của Telegram hai lần ngay sau khi
+  triển khai bản đăng xen kẽ; mỗi lần tăng `attempts`, và lần thứ năm sẽ pause
+  cả hàng đợi để can thiệp thủ công dù giới hạn tốc độ chỉ là tạm thời và bình
+  thường ở unit cỡ này. edzbot cũ coi FloodWait là cooldown toàn cục và vẫn
+  tiếp tục nhận việc.
+- **Quyết định**: `TransientTransportError` có `retry_after` (FloodWait, file
+  reference hết hạn) không bao giờ kích hoạt pause do `max_attempts`; nó thử
+  lại với cooldown giới hạn `min(max(retry_after, 15 giây), backoff_max)`. Các
+  lỗi tạm thời khác giữ chính sách 5 lượt. `run` còn ngủ tới khi `retry_wait`
+  ngắn đến hạn (`--retry-wait-max`, mặc định 900 giây) rồi chạy tiếp trong
+  cùng tiến trình, nhờ đó session reader và API kho EDZ vẫn phục vụ thay vì
+  quay vòng qua entrypoint mỗi 60 giây.
+- **Hệ quả**: giới hạn tốc độ thông thường không thể "đỗ" một unit lớn; người
+  vận hành vẫn nhận cảnh báo `unit.retry_wait` sau ngưỡng cấu hình. Một lần
+  gửi kẹt thật vẫn pause qua nhánh lỗi không phải FloodWait hoặc manual review.

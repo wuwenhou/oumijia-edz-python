@@ -334,3 +334,22 @@ with its rationale so future maintainers understand *why*, not just *what*.
   credentials to Windows. Availability follows the `run` process (the API is
   served while the pipeline runs); a future service split can decouple it. No
   new dependency, no public listener, no secret in the repo, logs or SQLite.
+
+## D20. FloodWait never exhausts a unit; short retry waits stay in-process
+
+- **Context**: a 4168-part unit hit Telegram FloodWait twice in the first
+  minutes after the interleaved deploy; every hit incremented `attempts`, and
+  the fifth would have paused the whole queue for manual intervention even
+  though rate limiting is temporary and expected at this unit size. The old
+  edzbot treated FloodWait as a global cooldown and kept intake running.
+- **Decision**: a `TransientTransportError` carrying `retry_after` (FloodWait,
+  expired file reference) never triggers the `max_attempts` pause; it retries
+  with a bounded cooldown `min(max(retry_after, 15 s), backoff_max)`. Other
+  transient errors keep the 5-attempt policy. `run` additionally sleeps until
+  a short `retry_wait` is due (`--retry-wait-max`, default 900 s) and resumes
+  in the same process, so the reader session and the EDZ library API stay
+  available instead of bouncing through the entrypoint every 60 s.
+- **Consequence**: ordinary rate limiting can no longer park a large unit; the
+  operator still receives `unit.retry_wait` alerts past the configured
+  threshold. A genuinely stuck send still pauses through the non-FloodWait
+  path or manual review.

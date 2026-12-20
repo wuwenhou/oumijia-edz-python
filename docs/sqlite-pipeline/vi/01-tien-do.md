@@ -209,6 +209,21 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
   `EdzUiSmoke` đạt, add-in đã cài trên máy EPLAN Electric P8 2022.0.3 và
   `OumijiaSelfTest` đạt.
 
+### Triển khai production: thông báo, điều khiển và API kho EDZ (2026-12-20)
+
+- Container được tạo lại lúc 06:08 UTC từ `oumijia/edz-lite:dev` build trên
+  nhánh này (build lại lúc 06:17 với bản sửa FloodWait/retry-wait), publish
+  `127.0.0.1:19475` cho API kho EDZ; image cũ vẫn giữ tag
+  `oumijia/edz-lite:rollback-8744230-20261220`.
+- Cảnh báo khởi động/thử lại đã gửi vào nhóm điều khiển (`notify-test
+  --confirm` tin 5154), control bot đang poll, `edz-lite-watchdog.timer` đã bật
+  và dry-run sạch.
+- Kiểm tra Kho EDZ thật qua SSH tunnel: health, tìm kiếm, tải có xác minh
+  `BAL.BCC0CPR.edz` (117.395 byte; SHA-256 do server tính được kiểm lại trên
+  Windows), hash được cache và hiển thị sau đó.
+- `row:3` tiếp tục giữa unit và đăng xen kẽ: 4 làn bận, 124 part đã đăng lúc
+  06:18 UTC, 0 lỗi.
+
 ## Lỗi có sẵn, không liên quan
 
 - `tests/test_snapshot_watermark_golden.py` (legacy) fail vì thiếu
@@ -220,18 +235,9 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
 
 1. Theo dõi `row:3` chạy hết: xác nhận tốc độ, không có part kẹt `posting`,
    không sinh `Errors`, `Uploads`/`duplicate_parts` tăng đúng.
-2. Sau khi `row:3` xong (không cắt ngang unit): gắn tag rollback cho image đang
-   chạy, build lại `oumijia/edz-lite:dev`, thêm khóa thông báo/điều khiển vào
-   file env quyền 600, tạo lại container `edz-lite`, rồi kiểm tra: log
-   `run start (parallel_posts=4 send_delay=0.5)`, cảnh báo khởi động trong
-   nhóm điều khiển, `posting` ≤ 4, xử lý xen kẽ ở unit kế tiếp, không kẹt dòng
-   hay sinh `Errors` mới; sau đó chạy `check-senders`, `notify-test --confirm`,
-   smoke test điều khiển (`/status`, `/pause`, `/resume`, `/scan`) và cài/bật
-   `edz-lite-watchdog.timer`.
+2. UAT giao diện Tool Oumijia trong EPLAN với chủ dự án (Kho EDZ: tìm,
+   Tải EDZ, Tải & nhập EPLAN trên Parts Database thử nghiệm) và smoke test
+   nhóm điều khiển (`/status`, `/pause`, `/resume`, `/scan`).
 3. Xuất workbook cập nhật sau khi sao lưu bản gốc; giữ `edz-v2-production`
    dừng để rollback đến khi chủ dự án xác nhận.
-4. Kết nối Tool Oumijia: API kho EDZ trên edz-lite đã làm xong và push
-   (`e281c75`), bản vá client Windows build được và add-in đã cài trên máy
-   EPLAN. Còn lại: triển khai API cùng image mới, cấu hình token/kết nối và
-   chạy UAT giao diện với chủ dự án.
-5. Cân nhắc xoay vòng sudo password đã từng trao đổi trong chat.
+4. Cân nhắc xoay vòng sudo password đã từng trao đổi trong chat.
