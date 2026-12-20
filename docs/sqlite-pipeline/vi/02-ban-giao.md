@@ -66,6 +66,7 @@ export EDZ_LITE_EDZSPLIT=/home/oumijia/edz-lite/bin/edzsplit
 | `EDZ_LITE_LIBRARY_MAX_DOWNLOADS` | Số lượt tải Telegram song song cho job thư viện (mặc định 2, khoảng 1-4) |
 | `EDZ_LITE_LIBRARY_JOB_HOURS` | Thời gian giữ cache file đã xác minh (mặc định 24 giờ) |
 | `EDZ_LITE_LIBRARY_DISK_RESERVE_GB` | Dung lượng trống giữ lại khi tải file thư viện (mặc định 5 GB) |
+| `EDZ_LITE_LIBRARY_ALLOW_NON_LOOPBACK` | `1` cho phép bind `0.0.0.0` trong container chỉ publish cổng ra loopback của host (mặc định 0) |
 | `TG_API_ID` / `TG_API_HASH` | Thông tin Telethon cho reader (chỉ live, không bao giờ in ra) |
 | `TG_SESSION` | Session Telethon user riêng cho reader (tải, quét, tra cứu kênh đích) |
 | `TG_SENDER_COUNT` | Số bot gửi (0 hoặc bỏ trống = đăng tuần tự bằng reader như cũ) |
@@ -397,7 +398,10 @@ và tải đúng tin nhắn trên kênh đích qua session reader. Nó nằm tro
 
 - Bind: chỉ loopback (`127.0.0.1:19475` mặc định). Từ Windows truy cập qua SSH
   tunnel (Bitvise `stnlc`) hoặc Tailscale Serve; không bao giờ mở listener
-  công khai.
+  công khai. Trong Docker, API bind `0.0.0.0` bên trong container
+  (`EDZ_LITE_LIBRARY_ALLOW_NON_LOOPBACK=1`) và container chỉ publish ra
+  loopback của host: `-p 127.0.0.1:19475:19475`; không bao giờ publish
+  `0.0.0.0:19475`.
 - Xác thực: `Authorization: Bearer <EDZ_LITE_LIBRARY_TOKEN>` cho mọi request.
 - Endpoint: `GET /api/v1/health`, `GET /api/v1/edz?q=&brand=&limit=&offset=`,
   `GET /api/v1/edz/<artifact_id>`, `POST /api/v1/downloads`

@@ -69,6 +69,10 @@ class LibraryConfig:
     job_hours: float = 24.0
     disk_reserve_bytes: int = 5 * 1024**3
     enabled: bool = True
+    # Docker bridge containers cannot be reached on host loopback unless the
+    # API listens on the container interface and Docker publishes the port
+    # with a 127.0.0.1 host binding.  This opt-in is required for that case.
+    allow_non_loopback: bool = False
 
     @classmethod
     def from_env(cls) -> "LibraryConfig":
@@ -83,6 +87,7 @@ class LibraryConfig:
                 _env_number("EDZ_LITE_LIBRARY_DISK_RESERVE_GB", 5.0, float) * 1024**3
             ),
             enabled=enabled,
+            allow_non_loopback=_env_bool("EDZ_LITE_LIBRARY_ALLOW_NON_LOOPBACK", False),
         )
 
     @property
@@ -93,9 +98,15 @@ class LibraryConfig:
         if len(self.token) < 32:
             raise LibraryError("EDZ_LITE_LIBRARY_TOKEN phải có ít nhất 32 ký tự")
         if self.host not in LOOPBACK_HOSTS:
-            raise LibraryError(
-                "EDZ Library API chỉ được bind loopback; dùng SSH tunnel hoặc Tailscale Serve"
-            )
+            if not self.allow_non_loopback:
+                raise LibraryError(
+                    "EDZ Library API chỉ được bind loopback; dùng SSH tunnel hoặc Tailscale Serve"
+                )
+            if self.host not in ("0.0.0.0", "::"):
+                raise LibraryError(
+                    "Khi cho phép non-loopback chỉ được bind 0.0.0.0/:: và phải publish "
+                    "cổng với host 127.0.0.1"
+                )
         if not (0 <= int(self.port) <= 65535):
             raise LibraryError("EDZ_LITE_LIBRARY_PORT ngoài khoảng hợp lệ")
         if not (1 <= int(self.max_downloads) <= 4):
@@ -113,6 +124,7 @@ class LibraryConfig:
             "max_downloads": int(self.max_downloads),
             "job_hours": float(self.job_hours),
             "disk_reserve_gb": round(self.disk_reserve_bytes / 1024**3, 2),
+            "allow_non_loopback": bool(self.allow_non_loopback),
         }
 
 

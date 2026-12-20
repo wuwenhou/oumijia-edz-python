@@ -108,6 +108,10 @@ def test_config_env_and_validation(monkeypatch):
     bad = LibraryConfig(token=TOKEN, host="0.0.0.0")
     with pytest.raises(LibraryError):
         bad.validate()
+    # Container deployment: explicit opt-in for a host-loopback-only port publish.
+    LibraryConfig(token=TOKEN, host="0.0.0.0", allow_non_loopback=True).validate()
+    with pytest.raises(LibraryError):
+        LibraryConfig(token=TOKEN, host="192.168.1.4", allow_non_loopback=True).validate()
     with pytest.raises(LibraryError):
         LibraryConfig(token="short").validate()
 

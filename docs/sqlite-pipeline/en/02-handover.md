@@ -66,6 +66,7 @@ export EDZ_LITE_EDZSPLIT=/home/oumijia/edz-lite/bin/edzsplit
 | `EDZ_LITE_LIBRARY_MAX_DOWNLOADS` | Concurrent Telegram downloads for library jobs (default 2, range 1-4) |
 | `EDZ_LITE_LIBRARY_JOB_HOURS` | Lifetime of a verified library download cache entry (default 24 h) |
 | `EDZ_LITE_LIBRARY_DISK_RESERVE_GB` | Free-space reserve kept when downloading library files (default 5 GB) |
+| `EDZ_LITE_LIBRARY_ALLOW_NON_LOOPBACK` | `1` allows binding `0.0.0.0` inside a container that publishes the port on host loopback only (default 0) |
 | `TG_API_ID` / `TG_API_HASH` | Telethon credentials for the reader (live only, never printed) |
 | `TG_SESSION` | Dedicated user Telethon session for the reader (downloads, scans, destination lookups) |
 | `TG_SENDER_COUNT` | Number of sender bots (0 or unset = sequential posting with the reader as before) |
@@ -404,7 +405,10 @@ running.
 
 - Bind: loopback only (`127.0.0.1:19475` by default). Reach it from Windows
   through an SSH tunnel (Bitvise `stnlc`) or Tailscale Serve; never a public
-  listener.
+  listener. In Docker the API listens on `0.0.0.0` inside the container
+  (`EDZ_LITE_LIBRARY_ALLOW_NON_LOOPBACK=1`) and the container is started
+  with a host-loopback publish only: `-p 127.0.0.1:19475:19475`; never
+  publish `0.0.0.0:19475`.
 - Auth: `Authorization: Bearer <EDZ_LITE_LIBRARY_TOKEN>` on every request.
 - Endpoints: `GET /api/v1/health`, `GET /api/v1/edz?q=&brand=&limit=&offset=`,
   `GET /api/v1/edz/<artifact_id>`, `POST /api/v1/downloads`
