@@ -172,6 +172,24 @@ the final status when the unit is cleaned up.
 - **Isolation rule**: notification, control and watchdog failures never stop or
   alter processing.
 
+## EDZ library API for Tool Oumijia
+
+- **Purpose**: let the Tool Oumijia EPLAN add-in ("Kho EDZ") search the posted
+  EDZ catalogue and download a file from the Telegram destination channel.
+- **Where**: `edz_lite/library.py`, served by the `run` process through the
+  shared reader session when `EDZ_LITE_LIBRARY_TOKEN` is set. Loopback only
+  (`127.0.0.1:19475`); reach it from Windows through an SSH tunnel or Tailscale
+  Serve, never a public listener.
+- **Catalogue**: the public `Uploads` table, read-only. Artifact identity is
+  `u<STT>`; the SHA-256 is computed at the first verified download (Telegram
+  stores no content hash) and cached in the internal `library_hashes` table.
+- **Download jobs**: internal `library_jobs` table; the exact destination
+  `(chat_id, message_id)` is downloaded through the reader, size-checked
+  against `Uploads`, hashed and served with HTTP Range. Verified files are
+  cached for `EDZ_LITE_LIBRARY_JOB_HOURS` (default 24 h).
+- **Isolation rule**: library errors never stop or alter processing, and the
+  three public tables, the XLSX export and row history are never modified.
+
 ## Phases
 
 - **Phase 0** — Environment: clean repo on `feat/sqlite-control-pipeline`,

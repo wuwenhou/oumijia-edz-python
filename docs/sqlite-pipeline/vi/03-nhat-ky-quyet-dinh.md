@@ -279,3 +279,39 @@ lý do để người bảo trì sau hiểu vì sao chứ không chỉ thấy g�
   cầu quét ngay từ nhóm điều khiển hiện có; outbox kiểm tra được bằng SQLite;
   3 bảng công khai, bản xuất XLSX và lịch sử dòng không bị đụng; Telegram lỗi
   chỉ làm chậm cảnh báo chứ không chặn xử lý; token không bị lưu hay in ra.
+
+## D19. API kho EDZ cho Tool Oumijia trên Uploads + kênh đích
+
+- **Bối cảnh**: Tool Oumijia (add-in EPLAN) có cửa sổ "Kho EDZ" nói chuyện với
+  một API HTTP riêng có bearer token (`/api/v1/...`) trên kho EDZ lưu ở
+  Telegram. Client của nó được viết cho API edzbot cũ (bảng `artifacts`); sau
+  khi chuyển sang edz-lite, bot cũ ngừng nhưng kênh đích không đổi. Chủ dự án
+  yêu cầu kết nối Tool để tải EDZ từ Telegram.
+- **Quyết định**:
+  - Phục vụ API từ edz-lite (`edz_lite/library.py`) trong tiến trình `run` để
+    dùng chung session reader; chỉ loopback (mặc định `127.0.0.1:19475`),
+    bearer token tối thiểu 32 ký tự (`EDZ_LITE_LIBRARY_TOKEN`, không bao giờ in
+    ra), tắt API nếu thiếu token.
+  - Catalogue là bảng công khai `Uploads`, chỉ đọc. Tìm theo tên file; bộ lọc
+    hãng chỉ là gợi ý dựa trên ghi chú nguồn.
+  - Định danh artifact là `u<Uploads.STT>`. Telegram không lưu SHA-256 nội
+    dung, nên hash catalogue để trống tới lần tải đã xác minh đầu tiên; server
+    tự tính, kiểm tra dung lượng (và hash đã cache nếu có) và cache trong
+    `library_hashes` (điền sẵn từ `output_parts`). Client Windows được sửa để
+    gửi `artifact_id` và kiểm tra lại dung lượng + SHA-256 do server tính
+    trước khi lưu.
+  - Chỉ dùng bảng nội bộ: `library_jobs` (trạng thái job, đường dẫn cache đã
+    xác minh, hạn dùng) và `library_hashes`. Ba bảng công khai, bản xuất XLSX
+    và lịch sử dòng không bị thay đổi.
+  - Job tải đúng `(chat_id, message_id)` trên kênh đích qua transport reader,
+    phục vụ file đã xác minh với HTTP Range và cache
+    `EDZ_LITE_LIBRARY_JOB_HOURS` (mặc định 24 giờ). Lỗi chỉ nằm trong dòng job,
+    không bao giờ dừng pipeline.
+  - Client Windows truy cập API loopback qua SSH tunnel (Bitvise `stnlc`, khóa
+    sẵn có) và lưu URL dạng thường + token bằng DPAPI CurrentUser trong
+    `%APPDATA%\Tool Oumijia\library-api\`.
+- **Hệ quả**: Tool Oumijia tìm và tải mọi EDZ đã đăng từ kho Telegram với xác
+  minh dung lượng + SHA-256, mà không đưa thông tin Telegram sang Windows.
+  Thời gian phục vụ đi theo tiến trình `run` (API chỉ chạy khi pipeline chạy);
+  có thể tách thành service riêng sau. Không thêm dependency, không mở
+  listener công khai, không có bí mật trong repo/log/SQLite.

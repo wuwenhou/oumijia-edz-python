@@ -10,7 +10,7 @@ Draft PR: [#16](https://github.com/wuwenhou/oumijia-edz-python/pull/16)
 | Hạng mục | Trạng thái |
 | --- | --- |
 | Mã nguồn `edz_lite` | Hoàn tất, đã chạy được trên máy chủ |
-| Bộ test `edz_lite` | 178 passed, 1 skipped trên máy chủ (test workbook thật có gate; toàn repo 287 passed, 1 skipped, 1 lỗi legacy có sẵn) |
+| Bộ test `edz_lite` | 185 passed, 8 skipped ở máy local; toàn repo trên máy chủ: 294 passed, 1 skipped (1 lỗi legacy có sẵn) |
 | Test legacy `edzbot` | Không hồi quy; 1 lỗi có sẵn (xem bên dưới) |
 | Pha 0: import / reconcile / export / plan / preview / status | Hoàn tất trên dữ liệu thật |
 | Chạy live Telegram | `row:1` (1.008 part) + `row:2` (161 part trùng) xong; container `edz-lite` đang chạy production với 4 bot đăng song song; `duplicate_parts` đã backfill 500 dòng |
@@ -190,6 +190,25 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
   `/home/oumijia/edz-lite/edz-lite.env`; timer watchdog chưa cài. Triển khai
   sau khi `row:3` xong (xem bước tiếp theo).
 
+### API kho EDZ cho Tool Oumijia (2026-12-20)
+
+- `edz_lite/library.py`: API HTTP riêng chỉ loopback có bearer token, do
+  `run` phục vụ (tìm trên bảng công khai `Uploads`, job tải từ kênh đích
+  qua session reader, phục vụ nội dung hỗ trợ HTTP Range, SHA-256 tính ở
+  lần tải đã xác minh đầu tiên và được cache).
+- Bảng nội bộ `library_jobs` / `library_hashes` (`SCHEMA_VERSION=3`); ba
+  bảng công khai, bản xuất XLSX và lịch sử dòng không bị thay đổi.
+- Định danh artifact là `u<Uploads.STT>` vì Telegram không lưu hash nội
+  dung; client Windows trong Tool Oumijia được sửa để gửi `artifact_id`
+  và kiểm tra lại dung lượng + SHA-256 do server tính.
+- Test: `tests/test_library.py` (7 test mới) cùng bộ test cũ; test tích hợp
+  chéo ngôn ngữ trên Windows (client C# thật gọi API này với transport giả)
+  đạt 12/12 mục.
+- Đã commit và push `e281c75` trên `feat/sqlite-control-pipeline`.
+- Add-in Tool Oumijia build với API EPLAN 2022 (0 cảnh báo / 0 lỗi),
+  `EdzUiSmoke` đạt, add-in đã cài trên máy EPLAN Electric P8 2022.0.3 và
+  `OumijiaSelfTest` đạt.
+
 ## Lỗi có sẵn, không liên quan
 
 - `tests/test_snapshot_watermark_golden.py` (legacy) fail vì thiếu
@@ -211,6 +230,8 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
    `edz-lite-watchdog.timer`.
 3. Xuất workbook cập nhật sau khi sao lưu bản gốc; giữ `edz-v2-production`
    dừng để rollback đến khi chủ dự án xác nhận.
-4. Kết nối Tool Oumijia (add-in EPLAN) để tải file EDZ từ kênh thư viện
-   Telegram (đang thiết kế; xem repo Tool Oumijia).
+4. Kết nối Tool Oumijia: API kho EDZ trên edz-lite đã làm xong và push
+   (`e281c75`), bản vá client Windows build được và add-in đã cài trên máy
+   EPLAN. Còn lại: triển khai API cùng image mới, cấu hình token/kết nối và
+   chạy UAT giao diện với chủ dự án.
 5. Cân nhắc xoay vòng sudo password đã từng trao đổi trong chat.

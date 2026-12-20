@@ -60,6 +60,12 @@ export EDZ_LITE_EDZSPLIT=/home/oumijia/edz-lite/bin/edzsplit
 | `EDZ_LITE_CONTROL_TOKEN` | Token bot điều khiển (fallback: token thông báo, `TG_SENDER_4_TOKEN`, `TG_SENDER_1_TOKEN`) |
 | `EDZ_LITE_CONTROL_ADMIN_IDS` | Tùy chọn: danh sách user ID admin bổ sung, cách nhau bằng dấu phẩy; admin/creator nhóm được xác minh bằng `getChatMember` |
 | `EDZ_LITE_CONTROL_POLL_TIMEOUT` | Timeout long-poll Bot API (giây, mặc định 25) |
+| `EDZ_LITE_LIBRARY_ENABLED` | Bật API kho EDZ riêng do `run` phục vụ (mặc định true) |
+| `EDZ_LITE_LIBRARY_TOKEN` | Bearer token cho Tool Oumijia (≥32 ký tự, không bao giờ in ra; bỏ trống = tắt API) |
+| `EDZ_LITE_LIBRARY_HOST` / `EDZ_LITE_LIBRARY_PORT` | Địa chỉ/cổng bind loopback (mặc định `127.0.0.1:19475`; từ chối địa chỉ không loopback) |
+| `EDZ_LITE_LIBRARY_MAX_DOWNLOADS` | Số lượt tải Telegram song song cho job thư viện (mặc định 2, khoảng 1-4) |
+| `EDZ_LITE_LIBRARY_JOB_HOURS` | Thời gian giữ cache file đã xác minh (mặc định 24 giờ) |
+| `EDZ_LITE_LIBRARY_DISK_RESERVE_GB` | Dung lượng trống giữ lại khi tải file thư viện (mặc định 5 GB) |
 | `TG_API_ID` / `TG_API_HASH` | Thông tin Telethon cho reader (chỉ live, không bao giờ in ra) |
 | `TG_SESSION` | Session Telethon user riêng cho reader (tải, quét, tra cứu kênh đích) |
 | `TG_SENDER_COUNT` | Số bot gửi (0 hoặc bỏ trống = đăng tuần tự bằng reader như cũ) |
@@ -96,6 +102,8 @@ python -m edz_lite run --db <sqlite> --data-dir D --live [--limit N]
                    [--backoff-base S] [--backoff-max S] [--send-delay S]
                    [--parallel-posts N]
                    [--caption-template T] [--sevenzip P] [--edzsplit P]
+                   # phục vụ API kho EDZ (Tool Oumijia) trong lúc chạy
+                   # khi có EDZ_LITE_LIBRARY_TOKEN
 python -m edz_lite resolve-part --db <sqlite> --data-dir D \
                    --part-id N --action (posted|retry) [--message-id M]
 python -m edz_lite login-live --session <path> --confirm [--overwrite]
@@ -113,7 +121,7 @@ Bảng công khai (xuất ra XLSX, đúng thứ tự cột của workbook gốc)
 
 Bảng nội bộ: `meta`, `upload_keys`, `duplicate_parts`, `units`, `unit_members`,
 `origin_items`, `output_parts`, `error_links`, `scan_state`, `events`,
-`notifications`.
+`notifications`, `library_jobs`, `library_hashes`.
 
 - `notifications(id, event_key UNIQUE, category, severity, unit_key, subject,
   body, state, attempts, next_attempt_at, last_error, created_at, updated_at,
@@ -131,6 +139,16 @@ Bảng nội bộ: `meta`, `upload_keys`, `duplicate_parts`, `units`, `unit_memb
   DB ở chế độ đọc-ghi. Xem bằng `python -m edz_lite duplicates`.
 - `status` trả thêm khóa `duplicate_parts` (tổng số dòng; trả 0 với DB cũ chưa
   có bảng).
+- `library_jobs(job_id TEXT PK, upload_stt, status, bytes_done, file_name,
+  size_bytes, sha256, file_path, error, created_at, updated_at, expires_at)` —
+  job tải EDZ cho Tool Oumijia. `status` là
+  `queued/downloading/ready/failed/cancelled`; file đã xác minh được cache
+  `EDZ_LITE_LIBRARY_JOB_HOURS`. Chỉ nội bộ, không xuất XLSX.
+- `library_hashes(upload_stt PK, sha256, size_bytes, computed_at)` — cache
+  SHA-256 cho dòng `Uploads`. Telegram không lưu hash nội dung nên hash được
+  tính ở lần tải đã xác minh đầu tiên (và điền sẵn từ `output_parts` khi part
+  do pipeline này đăng). `status` báo trạng thái job thư viện + số hash đã
+  cache trong khóa `library`.
 
 Ghi luôn nằm trong `BEGIN IMMEDIATE`; DB dùng WAL + `synchronous=FULL`.
 
@@ -370,6 +388,49 @@ cảnh báo khi container `edz-lite` dừng hoặc bị OOM, khi `RestartCount`,
 `/home/oumijia/edz-lite/data` xuống dưới `EDZ_LITE_NOTIFY_DISK_MIN_GB` (nhắc
 mỗi ngày), và khi phục hồi.
 
+### 6.7 API kho EDZ cho Tool Oumijia ("Kho EDZ")
+
+`run` đồng thời phục vụ API thư viện EDZ riêng (chỉ đọc) cho add-in EPLAN Tool
+Oumijia khi có `EDZ_LITE_LIBRARY_TOKEN`. API tìm trên bảng công khai `Uploads`
+và tải đúng tin nhắn trên kênh đích qua session reader. Nó nằm trong tiến trình
+`run`, nên chỉ truy cập được khi pipeline đang chạy.
+
+- Bind: chỉ loopback (`127.0.0.1:19475` mặc định). Từ Windows truy cập qua SSH
+  tunnel (Bitvise `stnlc`) hoặc Tailscale Serve; không bao giờ mở listener
+  công khai.
+- Xác thực: `Authorization: Bearer <EDZ_LITE_LIBRARY_TOKEN>` cho mọi request.
+- Endpoint: `GET /api/v1/health`, `GET /api/v1/edz?q=&brand=&limit=&offset=`,
+  `GET /api/v1/edz/<artifact_id>`, `POST /api/v1/downloads`
+  (`{"artifact_id":"u<STT>"}` hoặc `sha256` đã biết),
+  `GET /api/v1/downloads/<job_id>`, `GET /api/v1/downloads/<job_id>/content`
+  (hỗ trợ HTTP Range), `DELETE /api/v1/downloads/<job_id>`.
+- Định danh artifact là `u<Uploads.STT>`. Telegram không lưu hash nội dung, nên
+  SHA-256 trong catalogue để trống tới lần tải đã xác minh đầu tiên; server tính
+  hash, kiểm tra dung lượng (và hash đã cache nếu có), client Windows kiểm tra
+  lại dung lượng + SHA-256 trước khi lưu.
+
+Phía Windows: Tool Oumijia "Kho EDZ" lưu kết nối trong
+`%APPDATA%\Tool Oumijia\library-api\` gồm `base-url.txt` (URL thường) và
+`token.dpapi` (DPAPI CurrentUser). Nhập `http://127.0.0.1:19475` và token một
+lần trong "Kết nối"; token không bao giờ được lưu dạng rõ.
+
+Tunnel (Windows, dùng khóa Bitvise sẵn có):
+
+```powershell
+& 'C:\Program Files (x86)\Bitvise SSH Client\stnlc.exe' `
+  -host=192.168.1.4 -port=22 -user=oumijia -pk=g1 `
+  -hostKeyFp=ED25519,SHA256:dYw5TIlhvFdOxu28McdA+Sm3mVUUXHFl9XdsGq27vWQ `
+  -c2s=127.0.0.1,19475,127.0.0.1,19475 -unat
+```
+
+File `%APPDATA%\Tool Oumijia\tunnel\start-tunnel.cmd` chạy đúng lệnh này.
+Kiểm tra nhanh từ Windows:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:19475/api/v1/health `
+  -Headers @{ Authorization = "Bearer <token>" }
+```
+
 ## 7. Sự cố và phục hồi
 
 | `stop_reason` | Ý nghĩa | Hành động |
@@ -419,6 +480,18 @@ python -m edz_lite resolve-part --db "$DB" --data-dir /home/oumijia/edz-lite/dat
   `journalctl -u edz-lite-watchdog.service -n 20` và file state JSON;
   watchdog sẽ thử lại cảnh báo chưa gửi ở các tick sau.
 
+### Kho EDZ (Tool Oumijia) không kết nối được
+
+- Kiểm tra tiến trình `run` đang chạy (`docker ps`, `docker logs --tail 50
+  edz-lite`; container in `{"library_api": ...}` lúc bắt đầu run khi đã
+  cấu hình) và tunnel đang chạy.
+- `EDZ_LITE_LIBRARY_TOKEN` phải có trong môi trường container (≥32 ký tự);
+  thiếu token thì API không khởi động.
+- Thử `http://127.0.0.1:19475/api/v1/health` từ Windows kèm bearer token:
+  `401` = sai token, connection refused = tunnel hoặc API đang tắt.
+- Tải thư viện lỗi không ảnh hưởng pipeline; lỗi nằm trong
+  `library_jobs.error` và `status` hiển thị số job thư viện.
+
 ## 8. Những điều tuyệt đối không làm
 
 - Không sửa/xóa `/data/state-v2.sqlite3` hay service production.
@@ -432,3 +505,5 @@ python -m edz_lite resolve-part --db "$DB" --data-dir /home/oumijia/edz-lite/dat
 - Không đưa bot token, API hash hay đường dẫn session vào repo, log, SQLite
   hay tin thông báo/điều khiển; notifier tự che bí mật và
   `notifications`/`events`/`meta` không lưu bí mật.
+- Không mở API kho EDZ ra giao diện công khai/LAN; chỉ loopback sau tunnel
+  và không dán token vào chat, issue hay log.

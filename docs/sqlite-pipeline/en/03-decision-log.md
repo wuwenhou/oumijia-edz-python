@@ -298,3 +298,39 @@ with its rationale so future maintainers understand *why*, not just *what*.
   SQLite; the three public tables, XLSX export and row history are untouched;
   a Telegram outage delays alerts but never blocks processing; tokens are
   never stored or printed.
+## D19. EDZ library API for Tool Oumijia over Uploads + destination channel
+
+- **Context**: Tool Oumijia (the EPLAN add-in) has a "Kho EDZ" window that
+  speaks a private bearer-token HTTP API (`/api/v1/...`) over a Telegram-backed
+  EDZ catalogue. Its client was written against the legacy edzbot API
+  (`artifacts` table); after the edz-lite migration that bot is retired but the
+  destination channel is unchanged. The owner asked to connect the Tool so it
+  can download EDZ files from Telegram.
+- **Decision**:
+  - Serve the API from edz-lite (`edz_lite/library.py`) inside the `run`
+    process so it shares the reader session; loopback only (default
+    `127.0.0.1:19475`), bearer token of at least 32 characters
+    (`EDZ_LITE_LIBRARY_TOKEN`, never printed), API disabled when unset.
+  - The catalogue is the public `Uploads` table, read-only. Search matches the
+    file name; the brand filter is only a hint against the source note.
+  - Artifact identity is `u<Uploads.STT>`. Telegram does not store a content
+    SHA-256, so the catalogue hash stays empty until the first verified
+    download; the server computes it, checks size (and the cached hash when
+    present) and caches it in `library_hashes` (pre-filled from
+    `output_parts`). The Windows client was updated to send `artifact_id` and
+    to verify the server-computed size + SHA-256 before saving.
+  - Internal tables only: `library_jobs` (job state, verified cache path and
+    expiry) and `library_hashes`. The three public tables, the XLSX export and
+    row history are never modified.
+  - A job downloads the exact destination `(chat_id, message_id)` through the
+    reader transport, serves the verified file with HTTP Range support and is
+    cached for `EDZ_LITE_LIBRARY_JOB_HOURS` (default 24 h). Errors stay in the
+    job row and never stop the pipeline.
+  - The Windows client reaches the loopback API through an SSH tunnel
+    (Bitvise `stnlc`, existing key) and stores the URL in plain text plus the
+    token with DPAPI CurrentUser under `%APPDATA%\Tool Oumijia\library-api\`.
+- **Consequence**: Tool Oumijia can search and download any posted EDZ from the
+  Telegram library with size + SHA-256 verification, without exposing Telegram
+  credentials to Windows. Availability follows the `run` process (the API is
+  served while the pipeline runs); a future service split can decouple it. No
+  new dependency, no public listener, no secret in the repo, logs or SQLite.

@@ -60,6 +60,12 @@ export EDZ_LITE_EDZSPLIT=/home/oumijia/edz-lite/bin/edzsplit
 | `EDZ_LITE_CONTROL_TOKEN` | Control bot token (fallback: notify token, `TG_SENDER_4_TOKEN`, `TG_SENDER_1_TOKEN`) |
 | `EDZ_LITE_CONTROL_ADMIN_IDS` | Optional comma-separated extra admin user IDs; group admins/creator are verified with `getChatMember` |
 | `EDZ_LITE_CONTROL_POLL_TIMEOUT` | Bot API long-poll timeout seconds (default 25) |
+| `EDZ_LITE_LIBRARY_ENABLED` | Serve the private EDZ library API from `run` (default true) |
+| `EDZ_LITE_LIBRARY_TOKEN` | Bearer token for Tool Oumijia (≥32 chars, never printed; unset = API disabled) |
+| `EDZ_LITE_LIBRARY_HOST` / `EDZ_LITE_LIBRARY_PORT` | Loopback bind address/port (default `127.0.0.1:19475`; non-loopback is refused) |
+| `EDZ_LITE_LIBRARY_MAX_DOWNLOADS` | Concurrent Telegram downloads for library jobs (default 2, range 1-4) |
+| `EDZ_LITE_LIBRARY_JOB_HOURS` | Lifetime of a verified library download cache entry (default 24 h) |
+| `EDZ_LITE_LIBRARY_DISK_RESERVE_GB` | Free-space reserve kept when downloading library files (default 5 GB) |
 | `TG_API_ID` / `TG_API_HASH` | Telethon credentials for the reader (live only, never printed) |
 | `TG_SESSION` | Dedicated user Telethon session for the reader (downloads, scans, destination lookups) |
 | `TG_SENDER_COUNT` | Number of sender bots (0 or unset = sequential posting with the reader as before) |
@@ -96,6 +102,8 @@ python -m edz_lite run --db <sqlite> --data-dir D --live [--limit N]
                    [--backoff-base S] [--backoff-max S] [--send-delay S]
                    [--parallel-posts N]
                    [--caption-template T] [--sevenzip P] [--edzsplit P]
+                   # serves the EDZ library API (Tool Oumijia) while it runs
+                   # when EDZ_LITE_LIBRARY_TOKEN is set
 python -m edz_lite resolve-part --db <sqlite> --data-dir D \
                    --part-id N --action (posted|retry) [--message-id M]
 python -m edz_lite login-live --session <path> --confirm [--overwrite]
@@ -113,7 +121,7 @@ Public tables (exported to XLSX with the original column order):
 
 Internal tables: `meta`, `upload_keys`, `duplicate_parts`, `units`,
 `unit_members`, `origin_items`, `output_parts`, `error_links`, `scan_state`,
-`events`, `notifications`.
+`events`, `notifications`, `library_jobs`, `library_hashes`.
 
 - `notifications(id, event_key UNIQUE, category, severity, unit_key, subject,
   body, state, attempts, next_attempt_at, last_error, created_at, updated_at,
@@ -131,6 +139,17 @@ Internal tables: `meta`, `upload_keys`, `duplicate_parts`, `units`,
   DB is opened read-write. Inspect with `python -m edz_lite duplicates`.
 - `status` adds a `duplicate_parts` count (reported as 0 for an older DB
   without the table).
+
+- `library_jobs(job_id TEXT PK, upload_stt, status, bytes_done, file_name,
+  size_bytes, sha256, file_path, error, created_at, updated_at, expires_at)` —
+  EDZ library download jobs for Tool Oumijia. `status` is
+  `queued/downloading/ready/failed/cancelled`; the verified file is cached for
+  `EDZ_LITE_LIBRARY_JOB_HOURS`. Internal only, never exported.
+- `library_hashes(upload_stt PK, sha256, size_bytes, computed_at)` — SHA-256
+  cache for `Uploads` rows. Telegram stores no content hash, so a hash is
+  computed on the first verified library download (and pre-filled from
+  `output_parts` when a part was posted by this pipeline). `status` reports the
+  library job states and the cached hash count under `library`.
 
 Writes always run inside `BEGIN IMMEDIATE`; the DB uses WAL +
 `synchronous=FULL`.
@@ -375,6 +394,50 @@ is OOM-killed, when `RestartCount`, `StartedAt` or the container ID changes,
 when the container is missing, when free space on `/home/oumijia/edz-lite/data`
 drops below `EDZ_LITE_NOTIFY_DISK_MIN_GB` (daily reminder), and on recovery.
 
+### 6.7 EDZ library API for Tool Oumijia ("Kho EDZ")
+
+`run` also serves a private read-only library API for the Tool Oumijia EPLAN
+add-in when `EDZ_LITE_LIBRARY_TOKEN` is set. It searches the public `Uploads`
+table and downloads the exact destination message through the reader session.
+It lives inside the `run` process, so it is only reachable while the pipeline is
+running.
+
+- Bind: loopback only (`127.0.0.1:19475` by default). Reach it from Windows
+  through an SSH tunnel (Bitvise `stnlc`) or Tailscale Serve; never a public
+  listener.
+- Auth: `Authorization: Bearer <EDZ_LITE_LIBRARY_TOKEN>` on every request.
+- Endpoints: `GET /api/v1/health`, `GET /api/v1/edz?q=&brand=&limit=&offset=`,
+  `GET /api/v1/edz/<artifact_id>`, `POST /api/v1/downloads`
+  (`{"artifact_id":"u<STT>"}` or a known `sha256`),
+  `GET /api/v1/downloads/<job_id>`, `GET /api/v1/downloads/<job_id>/content`
+  (HTTP Range), `DELETE /api/v1/downloads/<job_id>`.
+- Artifact identity is `u<Uploads.STT>`. Telegram stores no content hash, so
+  the catalogue SHA is empty until the first verified download; the server
+  computes it, checks the size (and the cached hash when present) and the
+  Windows client verifies size + SHA-256 again before saving.
+
+Windows side: Tool Oumijia "Kho EDZ" stores its connection in
+`%APPDATA%\Tool Oumijia\library-api\` as `base-url.txt` (plain URL) and
+`token.dpapi` (DPAPI CurrentUser). Enter `http://127.0.0.1:19475` and the token
+once in "Kết nối"; the token is never stored in plain text.
+
+Tunnel (Windows, existing Bitvise key):
+
+```powershell
+& 'C:\Program Files (x86)\Bitvise SSH Client\stnlc.exe' `
+  -host=192.168.1.4 -port=22 -user=oumijia -pk=g1 `
+  -hostKeyFp=ED25519,SHA256:dYw5TIlhvFdOxu28McdA+Sm3mVUUXHFl9XdsGq27vWQ `
+  -c2s=127.0.0.1,19475,127.0.0.1,19475 -unat
+```
+
+The helper `%APPDATA%\Tool Oumijia\tunnel\start-tunnel.cmd` runs exactly this.
+Quick check from Windows:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:19475/api/v1/health `
+  -Headers @{ Authorization = "Bearer <token>" }
+```
+
 ## 7. Incidents and recovery
 
 | `stop_reason` | Meaning | Action |
@@ -427,6 +490,18 @@ python -m edz_lite resolve-part --db "$DB" --data-dir /home/oumijia/edz-lite/dat
   `journalctl -u edz-lite-watchdog.service -n 20`, and the JSON state file;
   the watchdog retries undelivered alerts on later ticks.
 
+### Kho EDZ (Tool Oumijia) cannot connect
+
+- Confirm a `run` process is active (`docker ps`, `docker logs --tail 50
+  edz-lite`; the container prints `{"library_api": ...}` at run start when
+  configured) and that the tunnel is running.
+- `EDZ_LITE_LIBRARY_TOKEN` must be in the container environment (≥32 chars);
+  without it the API does not start.
+- Test `http://127.0.0.1:19475/api/v1/health` from Windows with the bearer
+  token: `401` = wrong token, connection refused = tunnel or API down.
+- A failed library download never affects the pipeline; job errors are stored
+  in `library_jobs.error` and `status` shows the library job counts.
+
 ## 8. Never do
 
 - Never modify/delete `/data/state-v2.sqlite3` or the production service.
@@ -440,3 +515,5 @@ python -m edz_lite resolve-part --db "$DB" --data-dir /home/oumijia/edz-lite/dat
 - Never put bot tokens, API hashes or session paths into the repo, logs,
   SQLite, or notification/control messages; the notifier redacts them and
   `notifications`/`events`/`meta` store no secrets.
+- Never expose the EDZ library API on a public or LAN interface; keep it on
+  loopback behind a tunnel and never paste its token into chat, issues or logs.

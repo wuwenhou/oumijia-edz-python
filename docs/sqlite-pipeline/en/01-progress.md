@@ -10,7 +10,7 @@ Draft PR: [#16](https://github.com/wuwenhou/oumijia-edz-python/pull/16)
 | Item | Status |
 | --- | --- |
 | `edz_lite` source | Complete, runs on the server |
-| `edz_lite` test suite | 178 passed, 1 skipped on the server (gated real-workbook test; whole repo 287 passed, 1 skipped, 1 pre-existing legacy failure) |
+| `edz_lite` test suite | 185 passed, 8 skipped locally; whole repo on the server: 294 passed, 1 skipped (1 pre-existing legacy failure) |
 | Legacy `edzbot` tests | No regression; 1 pre-existing failure (see below) |
 | Phase 0: import / reconcile / export / plan / preview / status | Done on real data |
 | Live Telegram run | `row:1` (1,008 parts) and `row:2` (161 duplicate parts) done; container `edz-lite` running on production with 4 parallel sender bots; `duplicate_parts` backfilled with 500 rows |
@@ -195,6 +195,25 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
   `/home/oumijia/edz-lite/edz-lite.env` yet; the watchdog timer is not
   installed yet. Deploy after `row:3` finishes (see next steps).
 
+### EDZ library API for Tool Oumijia (2026-12-20)
+
+- `edz_lite/library.py`: private loopback bearer-token HTTP API served by
+  `run` (search over the public `Uploads` table, download jobs from the
+  destination channel through the reader session, HTTP Range content
+  serving, SHA-256 computed on the first verified download and cached).
+- Internal `library_jobs` / `library_hashes` tables (`SCHEMA_VERSION=3`);
+  the three public tables, XLSX export and row history are untouched.
+- Artifact identity is `u<Uploads.STT>` because Telegram stores no content
+  hash; the Windows client in Tool Oumijia was updated to send
+  `artifact_id` and to verify the server-computed size + SHA-256.
+- Tests: `tests/test_library.py` (7 new) plus the existing suite; a
+  cross-language integration test on Windows (the real C# client against
+  this API with a fake transport) passed 12/12 checks.
+- Committed and pushed as `e281c75` on `feat/sqlite-control-pipeline`.
+- Tool Oumijia add-in built for the EPLAN 2022 API (0 warnings / 0 errors),
+  `EdzUiSmoke` passed, the add-in was installed on the EPLAN Electric P8
+  2022.0.3 machine and `OumijiaSelfTest` passed.
+
 ## Pre-existing, unrelated failure
 
 - `tests/test_snapshot_watermark_golden.py` (legacy) fails because
@@ -216,7 +235,9 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
    `edz-lite-watchdog.timer`.
 3. Export the updated workbook after backing up the original; keep
    `edz-v2-production` stopped for rollback until the owner confirms.
-4. Connect Tool Oumijia (EPLAN add-in) so it can download EDZ files from the
-   Telegram destination library channel (design in progress; see the Tool
-   Oumijia repo).
+4. Tool Oumijia connection: the edz-lite library API is implemented and
+   pushed (`e281c75`), the Windows client patch builds and the add-in is
+   installed on the EPLAN machine. Remaining: deploy the API with the new
+   image, configure the token/connection, and run the GUI UAT with the
+   owner.
 5. Consider rotating the sudo password previously shared in chat.

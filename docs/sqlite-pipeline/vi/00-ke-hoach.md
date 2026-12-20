@@ -162,6 +162,24 @@ nhật thành trạng thái cuối.
 - **Nguyên tắc cô lập**: lỗi thông báo, điều khiển hay watchdog không bao giờ
   làm dừng hay thay đổi việc xử lý.
 
+## API kho EDZ cho Tool Oumijia
+
+- **Mục đích**: để add-in EPLAN Tool Oumijia ("Kho EDZ") tìm trong kho EDZ đã
+  đăng và tải file từ kênh đích Telegram.
+- **Vị trí**: `edz_lite/library.py`, do tiến trình `run` phục vụ qua session
+  reader dùng chung khi có `EDZ_LITE_LIBRARY_TOKEN`. Chỉ loopback
+  (`127.0.0.1:19475`); từ Windows truy cập qua SSH tunnel hoặc Tailscale Serve,
+  không bao giờ mở listener công khai.
+- **Catalogue**: bảng công khai `Uploads`, chỉ đọc. Định danh artifact là
+  `u<STT>`; SHA-256 được tính ở lần tải đã xác minh đầu tiên (Telegram không
+  lưu hash nội dung) và cache trong bảng nội bộ `library_hashes`.
+- **Job tải**: bảng nội bộ `library_jobs`; tải đúng `(chat_id, message_id)`
+  trên kênh đích qua reader, kiểm tra dung lượng với `Uploads`, tính hash và
+  phục vụ với HTTP Range. File đã xác minh được cache
+  `EDZ_LITE_LIBRARY_JOB_HOURS` (mặc định 24 giờ).
+- **Nguyên tắc cô lập**: lỗi thư viện không bao giờ dừng hay thay đổi việc xử
+  lý; ba bảng công khai, bản xuất XLSX và lịch sử dòng không bị thay đổi.
+
 ## Các pha thực hiện
 
 - **Pha 0** — Môi trường: repo sạch trên nhánh `feat/sqlite-control-pipeline`,
