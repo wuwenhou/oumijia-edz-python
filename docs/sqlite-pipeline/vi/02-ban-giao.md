@@ -49,6 +49,7 @@ export EDZ_LITE_EDZSPLIT=/home/oumijia/edz-lite/bin/edzsplit
 | `EDZ_LITE_NOTIFY_TOKEN` | Token bot gửi cảnh báo; thiếu thì dùng `TG_SENDER_4_TOKEN`, rồi `TG_SENDER_1_TOKEN` |
 | `EDZ_LITE_NOTIFY_SUMMARY_HOURS` | Chu kỳ tổng kết (giờ, mặc định 12) |
 | `EDZ_LITE_NOTIFY_RETRY_THRESHOLD` | Cảnh báo `unit.retry_wait` từ lần thử này (mặc định 3) |
+| `EDZ_LITE_NOTIFY_RETRY_COOLDOWN_S` | Số giây tối thiểu giữa hai cảnh báo thử lại của cùng một unit (mặc định 3600) |
 | `EDZ_LITE_NOTIFY_DISK_MIN_GB` | Ngưỡng cảnh báo đĩa thấp (GB, mặc định 20) |
 | `EDZ_LITE_NOTIFY_DISK_PATH` | Đường dẫn kiểm tra dung lượng (mặc định `EDZ_LITE_DATA`) |
 | `EDZ_LITE_NOTIFY_MIN_INTERVAL` | Khoảng cách tối thiểu giữa tin info (giây, mặc định 300) |
@@ -254,6 +255,7 @@ EDZ_LITE_NOTIFY_CHAT_ID=-1004306762566
 EDZ_LITE_NOTIFY_TOKEN=
 EDZ_LITE_NOTIFY_SUMMARY_HOURS=12
 EDZ_LITE_NOTIFY_RETRY_THRESHOLD=3
+EDZ_LITE_NOTIFY_RETRY_COOLDOWN_S=3600
 EDZ_LITE_NOTIFY_DISK_MIN_GB=20
 EDZ_LITE_NOTIFY_MIN_INTERVAL=300
 EDZ_LITE_NOTIFY_MAX_PER_RUN=10
@@ -419,11 +421,13 @@ Phía Windows: Tool Oumijia "Kho EDZ" lưu kết nối trong
 `token.dpapi` (DPAPI CurrentUser). Nhập `http://127.0.0.1:19475` và token một
 lần trong "Kết nối"; token không bao giờ được lưu dạng rõ.
 
-Tunnel (Windows, dùng khóa Bitvise sẵn có):
+Tunnel (Windows, dùng khóa Bitvise sẵn có). Máy chủ được truy cập qua cầu
+stunnel sẵn có `127.0.0.1:2222` (opentunnel.xyz); địa chỉ LAN trực tiếp
+`192.168.1.4` có thể không tới được từ máy Wi-Fi:
 
 ```powershell
 & 'C:\Program Files (x86)\Bitvise SSH Client\stnlc.exe' `
-  -host=192.168.1.4 -port=22 -user=oumijia -pk=g1 `
+  -host=127.0.0.1 -port=2222 -user=oumijia -pk=g1 `
   -hostKeyFp=ED25519,SHA256:dYw5TIlhvFdOxu28McdA+Sm3mVUUXHFl9XdsGq27vWQ `
   -c2s=127.0.0.1,19475,127.0.0.1,19475 -unat
 ```

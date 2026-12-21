@@ -333,3 +333,17 @@ lý do để người bảo trì sau hiểu vì sao chứ không chỉ thấy g�
 - **Hệ quả**: giới hạn tốc độ thông thường không thể "đỗ" một unit lớn; người
   vận hành vẫn nhận cảnh báo `unit.retry_wait` sau ngưỡng cấu hình. Một lần
   gửi kẹt thật vẫn pause qua nhánh lỗi không phải FloodWait hoặc manual review.
+
+## D21. Cảnh báo thử lại được giới hạn tần suất theo từng unit (mỗi cooldown một tin)
+
+- **Bối cảnh**: D20 khiến FloodWait thử lại mà không pause; unit 4.168 part
+  gặp 37 FloodWait và mỗi sự kiện sau ngưỡng (3) thành một tin Telegram riêng
+  (`retry:<unit>:<event id>`), làm ngập nhóm điều khiển.
+- **Quyết định**: cảnh báo `unit.retry_wait` vẫn theo `retry_threshold`, nhưng
+  sau khi một unit đã có cảnh báo thử lại, các cảnh báo tiếp theo của unit đó
+  bị chặn trong `EDZ_LITE_NOTIFY_RETRY_COOLDOWN_S` (mặc định 3600 giây). Cảnh
+  báo pause và manual-review không bị ảnh hưởng (khóa riêng). Mốc thời gian
+  theo từng unit lưu trong `meta` (`notify.retry_alert_at:<unit>`) nên khởi
+  động lại vẫn giữ cooldown.
+- **Hệ quả**: tối đa một cảnh báo thử lại mỗi unit mỗi giờ; unit hết lượt thử
+  vẫn nhận cảnh báo pause nghiêm trọng ngay lập tức.

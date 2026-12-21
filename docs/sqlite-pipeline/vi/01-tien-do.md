@@ -1,6 +1,6 @@
 # 01 — Tiến độ
 
-Cập nhật: 2026-12-20 (giờ máy chủ).
+Cập nhật: 2026-12-21 (giờ máy chủ).
 
 Draft PR: [#16](https://github.com/wuwenhou/oumijia-edz-python/pull/16)
 (nhánh `feat/sqlite-control-pipeline`, chỉ merge sau khi chủ dự án phê duyệt).
@@ -223,6 +223,23 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
   Windows), hash được cache và hiển thị sau đó.
 - `row:3` tiếp tục giữa unit và đăng xen kẽ: 4 làn bận, 124 part đã đăng lúc
   06:18 UTC, 0 lỗi.
+
+### Kiểm tra máy chủ sau phiên chạy đêm (2026-12-21)
+
+- Máy chủ truy cập qua cầu stunnel sẵn có `127.0.0.1:2222` (địa chỉ LAN
+  `192.168.1.4` không tới được từ máy Wi-Fi); container `edz-lite` chạy 21 giờ,
+  0 lần restart, 0 OOM, còn 204 GB trống.
+- `row:3` xong: 3.534 đăng + 634 trùng (4.168 part), 40 lần thử (FloodWait;
+  D20 giữ unit chạy). `row:4`-`row:8` xong; `row:9` đang chạy (22.742 origin,
+  gần như toàn trùng). `Uploads` 405.603, `Errors` 0.
+- `%APPDATA%\Tool Oumijia\tunnel\start-tunnel.cmd` đổi sang
+  `-host=127.0.0.1 -port=2222` (stunnel); kiểm tra Kho EDZ thật lại đạt
+  end-to-end (health, tìm kiếm, tải có xác minh `BAL.BCC0CPR.edz`, SHA-256
+  cache hiển thị).
+- Sửa spam cảnh báo thử lại (D21): 37 tin cho `row:3` -> một tin mỗi unit mỗi
+  giờ (`EDZ_LITE_NOTIFY_RETRY_COOLDOWN_S`, mặc định 3600 giây).
+- Watchdog timer đang bật; control bot vẫn poll dù Bot API Telegram chập chờn
+  (reset kết nối).
 
 ## Lỗi có sẵn, không liên quan
 

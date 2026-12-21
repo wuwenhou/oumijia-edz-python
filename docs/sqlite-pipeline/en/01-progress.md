@@ -1,6 +1,6 @@
 # 01 — Progress
 
-Updated: 2026-12-20 (server time).
+Updated: 2026-12-21 (server time).
 
 Draft PR: [#16](https://github.com/wuwenhou/oumijia-edz-python/pull/16)
 (branch `feat/sqlite-control-pipeline`, merge only after owner approval).
@@ -228,6 +228,24 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
   Windows), cached hash exposed afterwards.
 - `row:3` resumed mid-unit and posts interleaved: 4 lanes busy, 124 posted at
   06:18 UTC, 0 errors.
+
+### Server check after the nightly run (2026-12-21)
+
+- Server reached through the existing stunnel bridge `127.0.0.1:2222` (the
+  direct LAN address `192.168.1.4` was unreachable from the Wi-Fi client);
+  container `edz-lite` up 21 h, 0 restarts, 0 OOM, 204 GB free.
+- `row:3` completed: 3,534 posted + 634 duplicates (4,168 parts) with 40
+  attempts (FloodWait; D20 kept the unit alive). `row:4`-`row:8` done;
+  `row:9` in progress (22,742 origins, almost all duplicates). `Uploads`
+  405,603, `Errors` 0.
+- `%APPDATA%\Tool Oumijia\tunnel\start-tunnel.cmd` now targets
+  `-host=127.0.0.1 -port=2222` (stunnel); the Kho EDZ live check passed again
+  end to end (health, search, verified download of `BAL.BCC0CPR.edz`, cached
+  SHA-256 exposed).
+- Retry alert spam fixed (D21): 37 alerts for `row:3` -> one per unit per hour
+  (`EDZ_LITE_NOTIFY_RETRY_COOLDOWN_S`, default 3600 s).
+- Watchdog timer active; the control bot keeps polling through intermittent
+  Telegram Bot API connection resets.
 
 ## Pre-existing, unrelated failure
 

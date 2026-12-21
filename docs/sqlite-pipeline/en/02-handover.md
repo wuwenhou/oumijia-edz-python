@@ -49,6 +49,7 @@ export EDZ_LITE_EDZSPLIT=/home/oumijia/edz-lite/bin/edzsplit
 | `EDZ_LITE_NOTIFY_TOKEN` | Bot token for alerts; falls back to `TG_SENDER_4_TOKEN`, then `TG_SENDER_1_TOKEN` |
 | `EDZ_LITE_NOTIFY_SUMMARY_HOURS` | Periodic summary interval in hours (default 12) |
 | `EDZ_LITE_NOTIFY_RETRY_THRESHOLD` | Alert `unit.retry_wait` from this attempt count (default 3) |
+| `EDZ_LITE_NOTIFY_RETRY_COOLDOWN_S` | Minimum seconds between retry alerts for the same unit (default 3600) |
 | `EDZ_LITE_NOTIFY_DISK_MIN_GB` | Low-disk alert threshold in GB (default 20) |
 | `EDZ_LITE_NOTIFY_DISK_PATH` | Path checked for free space (default `EDZ_LITE_DATA`) |
 | `EDZ_LITE_NOTIFY_MIN_INTERVAL` | Minimum seconds between info messages (default 300) |
@@ -259,6 +260,7 @@ EDZ_LITE_NOTIFY_CHAT_ID=-1004306762566
 EDZ_LITE_NOTIFY_TOKEN=
 EDZ_LITE_NOTIFY_SUMMARY_HOURS=12
 EDZ_LITE_NOTIFY_RETRY_THRESHOLD=3
+EDZ_LITE_NOTIFY_RETRY_COOLDOWN_S=3600
 EDZ_LITE_NOTIFY_DISK_MIN_GB=20
 EDZ_LITE_NOTIFY_MIN_INTERVAL=300
 EDZ_LITE_NOTIFY_MAX_PER_RUN=10
@@ -426,11 +428,13 @@ Windows side: Tool Oumijia "Kho EDZ" stores its connection in
 `token.dpapi` (DPAPI CurrentUser). Enter `http://127.0.0.1:19475` and the token
 once in "Kết nối"; the token is never stored in plain text.
 
-Tunnel (Windows, existing Bitvise key):
+Tunnel (Windows, existing Bitvise key). The server is reached through the
+existing stunnel bridge `127.0.0.1:2222` (opentunnel.xyz); the direct LAN
+address `192.168.1.4` may be unreachable from the Wi-Fi client:
 
 ```powershell
 & 'C:\Program Files (x86)\Bitvise SSH Client\stnlc.exe' `
-  -host=192.168.1.4 -port=22 -user=oumijia -pk=g1 `
+  -host=127.0.0.1 -port=2222 -user=oumijia -pk=g1 `
   -hostKeyFp=ED25519,SHA256:dYw5TIlhvFdOxu28McdA+Sm3mVUUXHFl9XdsGq27vWQ `
   -c2s=127.0.0.1,19475,127.0.0.1,19475 -unat
 ```

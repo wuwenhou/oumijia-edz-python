@@ -270,6 +270,7 @@ class NotifyConfig:
     enabled: bool = True
     summary_hours: float = 12.0
     retry_threshold: int = 3
+    retry_alert_cooldown_s: float = 3600.0
     disk_min_gb: float = 20.0
     max_per_run: int = 10
     min_interval: float = DEFAULT_MIN_INTERVAL
@@ -314,6 +315,7 @@ class NotifyConfig:
             enabled=enabled,
             summary_hours=_env_float(env.get("EDZ_LITE_NOTIFY_SUMMARY_HOURS"), 12.0),
             retry_threshold=max(1, _env_int(env.get("EDZ_LITE_NOTIFY_RETRY_THRESHOLD"), 3)),
+            retry_alert_cooldown_s=max(0.0, _env_float(env.get("EDZ_LITE_NOTIFY_RETRY_COOLDOWN_S"), 3600.0)),
             disk_min_gb=_env_float(env.get("EDZ_LITE_NOTIFY_DISK_MIN_GB"), 20.0),
             max_per_run=max(1, _env_int(env.get("EDZ_LITE_NOTIFY_MAX_PER_RUN"), 10)),
             min_interval=max(0.0, _env_float(env.get("EDZ_LITE_NOTIFY_MIN_INTERVAL"), DEFAULT_MIN_INTERVAL)),
@@ -332,6 +334,7 @@ class NotifyConfig:
             "chat_configured": self.chat_id is not None,
             "summary_hours": self.summary_hours,
             "retry_threshold": self.retry_threshold,
+            "retry_alert_cooldown_s": self.retry_alert_cooldown_s,
             "disk_min_gb": self.disk_min_gb,
             "max_per_run": self.max_per_run,
             "min_interval": self.min_interval,
@@ -666,6 +669,19 @@ class Notifier:
                 attempts = int(detail.get("attempts") or 0)
                 if attempts < int(self.cfg.retry_threshold):
                     continue
+                # One retry alert per unit per cooldown window: a large unit can
+                # hit dozens of FloodWaits in a row, and each event would
+                # otherwise become its own message (D21).
+                cooldown = float(self.cfg.retry_alert_cooldown_s)
+                alert_key = f"notify.retry_alert_at:{unit_key}"
+                if cooldown > 0:
+                    last_raw = dbm.meta_get(self.conn, alert_key)
+                    if last_raw:
+                        try:
+                            if self._now() - float(last_raw) < cooldown:
+                                continue
+                        except ValueError:
+                            pass
                 next_at = detail.get("next_attempt_at")
                 try:
                     next_text = dbm.utc_now_str(float(next_at)) if next_at is not None else "—"
@@ -679,6 +695,9 @@ class Notifier:
                 key = f"retry:{unit_key}:{int(row['id'])}"
                 if self.enqueue(key, "retry", "warning", subject, body, unit_key=unit_key):
                     enqueued += 1
+                    if cooldown > 0:
+                        with dbm.transaction(self.conn):
+                            dbm.meta_set(self.conn, alert_key, str(self._now()))
                 continue
             labels = {
                 "unit.manual_review": "Cần kiểm tra thủ công (kết quả gửi mơ hồ)",

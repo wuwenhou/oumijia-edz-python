@@ -632,6 +632,53 @@ def test_poll_unit_events_pause_retry_threshold_and_cursor(tmp_path):
     conn.close()
 
 
+def test_retry_alert_is_throttled_per_unit_per_cooldown(tmp_path):
+    conn = open_db(tmp_path)
+    _insert_unit(conn, "row:1", "Pack.7z")
+    clock = Clock()
+    notifier = make_notifier(conn, clock=clock)
+    assert notifier.poll_unit_events() == 0  # baseline cursor
+
+    for i in range(3):
+        with dbm.transaction(conn):
+            dbm.log_event(
+                conn, "unit.retry_wait", unit_key="row:1",
+                detail={"attempts": 4 + i, "error": "FloodWait", "next_attempt_at": FIXED_NOW_TS + 60},
+                now_ts=FIXED_NOW_TS,
+            )
+    assert notifier.poll_unit_events() == 1
+
+    clock.advance(600)
+    with dbm.transaction(conn):
+        dbm.log_event(
+            conn, "unit.retry_wait", unit_key="row:1",
+            detail={"attempts": 9, "error": "FloodWait", "next_attempt_at": FIXED_NOW_TS + 700},
+            now_ts=FIXED_NOW_TS + 600,
+        )
+    assert notifier.poll_unit_events() == 0  # still inside the one-hour cooldown
+
+    clock.advance(3600)
+    with dbm.transaction(conn):
+        dbm.log_event(
+            conn, "unit.retry_wait", unit_key="row:1",
+            detail={"attempts": 10, "error": "FloodWait", "next_attempt_at": FIXED_NOW_TS + 4300},
+            now_ts=FIXED_NOW_TS + 4200,
+        )
+    assert notifier.poll_unit_events() == 1
+
+    _insert_unit(conn, "row:2", "Pack2.7z")
+    with dbm.transaction(conn):
+        dbm.log_event(
+            conn, "unit.retry_wait", unit_key="row:2",
+            detail={"attempts": 5, "error": "FloodWait", "next_attempt_at": FIXED_NOW_TS + 4300},
+            now_ts=FIXED_NOW_TS + 4200,
+        )
+    assert notifier.poll_unit_events() == 1
+    total = conn.execute("SELECT COUNT(*) FROM notifications WHERE category='retry'").fetchone()[0]
+    assert total == 3
+    conn.close()
+
+
 def test_check_disk_low_once_per_day_and_recovery(tmp_path):
     conn = open_db(tmp_path)
     clock = Clock()

@@ -353,3 +353,17 @@ with its rationale so future maintainers understand *why*, not just *what*.
   operator still receives `unit.retry_wait` alerts past the configured
   threshold. A genuinely stuck send still pauses through the non-FloodWait
   path or manual review.
+
+## D21. Retry alerts are throttled per unit (one per cooldown)
+
+- **Context**: D20 let FloodWait retry without pausing; a 4,168-part unit hit
+  37 FloodWaits and every event past the threshold (3) became its own Telegram
+  alert (`retry:<unit>:<event id>`), flooding the control group.
+- **Decision**: `unit.retry_wait` alerts keep the `retry_threshold`, but once a
+  retry alert is enqueued for a unit, further retry alerts for that unit are
+  suppressed for `EDZ_LITE_NOTIFY_RETRY_COOLDOWN_S` (default 3600 s). Pause and
+  manual-review alerts are unaffected (separate keys). The per-unit timestamp
+  lives in `meta` (`notify.retry_alert_at:<unit>`), so restarts keep the
+  cooldown.
+- **Consequence**: at most one retry alert per unit per hour; a unit that
+  exhausts retries still gets its critical pause alert immediately.
