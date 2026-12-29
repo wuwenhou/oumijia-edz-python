@@ -241,6 +241,32 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
 - Watchdog timer đang bật; control bot vẫn poll dù Bot API Telegram chập chờn
   (reset kết nối).
 
+### Tăng tốc giải nén 7z solid cho `row:24` (`Festo.7z`) (2026-12-29)
+
+- Nguyên nhân: `Festo.7z` là 7z solid một khối LZMA2 với 47.297 EDZ; đường D17
+  chạy `7z x -so` cho từng member nên mỗi lần đều giải nén lại khối từ đầu
+  (O(N²)). Đến 29/12, `row:24` mới xong 35,7k origin sau gần 6 ngày; tốc độ
+  tụt còn ~144 part/giờ dù 4 làn gửi đang rảnh.
+- D22 (commit `6c2290d`): nhận diện `Solid = +`, giải nén theo lô vào
+  `work/solid` (tối đa 4 GiB / 20.000 member / 1 MiB argv, chừa 5 GiB đĩa),
+  rồi xử lý/đăng từng EDZ như cũ; lỗi lô không phải hạ tầng ghi
+  `solid.batch_fallback` và quay về giải nén từng member.
+- Bổ sung (commit `9a729a2`): khi FloodWait làm unit thử lại, giữ thư mục lô
+  và chỉ giải nén member còn thiếu; cache kết quả `7z t` của archive nguồn
+  theo kích thước + mtime. Lần thử lại ghi `solid.batch_reused`, không giải
+  nén lại ~0,8 GB mỗi chu kỳ.
+- Kiểm thử: local 69 passed, 9 skipped (Windows không có 7z/edzsplit);
+  server 314 passed, 1 skipped (chỉ còn lỗi có sẵn thiếu fixture `contracts/`).
+- Triển khai 03:40:38 UTC (10:40:38 VN) từ `oumijia/edz-lite:dev`; image cũ
+  giữ tag `oumijia/edz-lite:rollback-6c2290d-20261229` (và
+  `rollback-82ad1e3-20261229`).
+- Kết quả đo 03:42–03:45 UTC: lần giải nén lô 11.065 EDZ (820 MB) mất ~75 giây
+  gồm `7z t` + `7z x`; sau đó mỗi chu kỳ FloodWait chỉ đăng ~80 part trong
+  ~22 giây rồi chờ ~35–39 giây, ghi `solid.batch_reused`; tốc độ ổn định
+  ~4.700 part/giờ (trước đây 144 part/giờ). `Uploads` 448.124, `Errors` 0,
+  `quick_check` ok, container không restart/OOM, còn 202 GB đĩa (work 2,4 GB).
+- Dự kiến `row:24` còn ~10,8k origin, xong sau ~2,3 giờ (khoảng 13:00 VN).
+
 ## Lỗi có sẵn, không liên quan
 
 - `tests/test_snapshot_watermark_golden.py` (legacy) fail vì thiếu
@@ -250,8 +276,9 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
 
 ## Đang chờ / bước tiếp theo
 
-1. Theo dõi `row:3` chạy hết: xác nhận tốc độ, không có part kẹt `posting`,
-   không sinh `Errors`, `Uploads`/`duplicate_parts` tăng đúng.
+1. Theo dõi `row:24` chạy hết (dự kiến ~13:00 VN 29/12): xác nhận tốc độ,
+   không có part kẹt `posting`, không sinh `Errors`, `Uploads`/`duplicate_parts`
+   tăng đúng; sau đó tiếp tục hàng đợi còn lại (14.752 unit chờ).
 2. UAT giao diện Tool Oumijia trong EPLAN với chủ dự án (Kho EDZ: tìm,
    Tải EDZ, Tải & nhập EPLAN trên Parts Database thử nghiệm) và smoke test
    nhóm điều khiển (`/status`, `/pause`, `/resume`, `/scan`).

@@ -247,6 +247,33 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
 - Watchdog timer active; the control bot keeps polling through intermittent
   Telegram Bot API connection resets.
 
+### Solid 7z extraction speed-up for `row:24` (`Festo.7z`) (2026-12-29)
+
+- Root cause: `Festo.7z` is a single-block LZMA2 solid 7z with 47,297 EDZs;
+  the D17 path ran `7z x -so` per member, decoding the solid block from the
+  start every time (O(N²)). By 29 Dec, `row:24` had only finished 35.7k
+  origins in almost six days, falling to ~144 parts/h with four idle sender
+  lanes.
+- D22 (commit `6c2290d`): detect `Solid = +`, batch-extract into `work/solid`
+  (caps: 4 GiB / 20,000 members / 1 MiB argv, keep 5 GiB disk free), then run
+  the unchanged per-EDZ processing/posting flow; a non-infrastructure batch
+  failure logs `solid.batch_fallback` and falls back to per-member extraction.
+- Follow-up (commit `9a729a2`): on a unit retry after FloodWait, keep the
+  batch directory and extract only missing members; cache the source archive's
+  `7z t` result by size + mtime. Retries log `solid.batch_reused` instead of
+  re-extracting ~0.8 GB every cycle.
+- Tests: local 69 passed, 9 skipped (Windows lacks 7z/edzsplit); server
+  314 passed, 1 skipped (only the pre-existing missing `contracts/` fixture).
+- Deployed 03:40:38 UTC (10:40:38 VN) from `oumijia/edz-lite:dev`; previous
+  images kept as `oumijia/edz-lite:rollback-6c2290d-20261229` (and
+  `rollback-82ad1e3-20261229`).
+- Measured 03:42–03:45 UTC: the 11,065-EDZ batch (820 MB) unpacked in ~75 s
+  including `7z t` + `7z x`; afterwards each FloodWait cycle posts ~80 parts
+  in ~22 s then waits ~35–39 s, logging `solid.batch_reused`; steady state is
+  ~4,700 parts/h (previously 144 parts/h). `Uploads` 448,124, `Errors` 0,
+  `quick_check` ok, container 0 restarts/OOM, 202 GB free disk (work 2.4 GB).
+- Expected `row:24` remaining ~10.8k origins finishes in ~2.3 h (~13:00 VN).
+
 ## Pre-existing, unrelated failure
 
 - `tests/test_snapshot_watermark_golden.py` (legacy) fails because
@@ -256,8 +283,10 @@ DB: `/home/oumijia/edz-lite/data/control.sqlite3`.
 
 ## Pending / next steps
 
-1. Watch `row:3` finish: confirm throughput, no stuck `posting` parts, no new
-   `Errors`, and expected `Uploads`/`duplicate_parts` growth.
+1. Watch `row:24` finish (expected ~13:00 VN on 29 Dec): confirm throughput,
+   no stuck `posting` parts, no new `Errors`, and expected
+   `Uploads`/`duplicate_parts` growth; then continue the remaining queue
+   (14,752 pending units).
 2. Tool Oumijia GUI UAT in EPLAN with the owner (Kho EDZ: search, Tải EDZ,
    Tải & nhập EPLAN on a test Parts Database) and the control-group smoke
    test (`/status`, `/pause`, `/resume`, `/scan`).
