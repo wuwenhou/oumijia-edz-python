@@ -301,6 +301,218 @@ def test_nested_edz_transient_send_resumes_without_reextracting(tmp_path):
     conn.close()
 
 
+# ----------------------------------------------------------------------
+# Solid 7z batch extraction (D22)
+# ----------------------------------------------------------------------
+def solid_archive(toolbox, archive_name, payloads, *, solid=True):
+    members = [ArchiveMember(path, len(data)) for path, data in payloads.items()]
+    toolbox.listings[archive_name] = ArchiveListing(
+        members=members,
+        nested_edz=members,
+        total_size=sum(len(data) for data in payloads.values()),
+        solid=solid,
+    )
+    for path, data in payloads.items():
+        toolbox.extracts[(archive_name, path)] = data
+    return members
+
+
+def test_solid_7z_batches_extraction_and_posts_in_order(tmp_path):
+    payloads = {f"Festo/FES.{10000 + i}.edz": f"solid-edz-{i}".encode() for i in range(4)}
+    toolbox = StubToolbox()
+    solid_archive(toolbox, "Solid.7z", payloads)
+    rows = [make_download(1, C.KIND_7Z_SINGLE, "Solid.7z", size_bytes=100, message_id=11)]
+    pipeline, conn, transport, toolbox, clock = setup(tmp_path, rows, toolbox=toolbox)
+    report = pipeline.run()
+    assert report.stop_reason == "queue_empty"
+    assert report.processed[0]["posted"] == 4
+    assert [c for c in toolbox.calls if c[0] == "extract_batch"] == [
+        ("extract_batch", "Solid.7z", tuple(payloads))
+    ]
+    assert [c for c in toolbox.calls if c[0] == "extract"] == []
+    expected = [Path(p).name for p in payloads]
+    assert [c["file_name"] for c in transport.send_calls] == expected
+    ups = conn.execute("SELECT file_name FROM uploads ORDER BY stt").fetchall()
+    assert [u["file_name"] for u in ups] == expected
+    assert conn.execute("SELECT COUNT(*) FROM errors").fetchone()[0] == 0
+    events = [r["event"] for r in conn.execute("SELECT event FROM events ORDER BY id")]
+    assert events.count("solid.batch") == 1
+    assert workdir(tmp_path, "row:1").exists() is False
+    conn.close()
+
+
+def test_solid_7z_batch_size_limit_splits_into_multiple_passes(tmp_path):
+    payloads = {f"Festo/FES.{20000 + i}.edz": bytes([65 + i]) * 10 for i in range(5)}
+    toolbox = StubToolbox()
+    solid_archive(toolbox, "Solid.7z", payloads)
+    rows = [make_download(1, C.KIND_7Z_SINGLE, "Solid.7z", size_bytes=100, message_id=12)]
+    pipeline, conn, transport, toolbox, clock = setup(
+        tmp_path, rows, toolbox=toolbox,
+        solid_batch_max_bytes=20, solid_batch_min_free_bytes=0,
+    )
+    report = pipeline.run()
+    assert report.stop_reason == "queue_empty"
+    assert report.processed[0]["posted"] == 5
+    paths = list(payloads)
+    batch_calls = [c[2] for c in toolbox.calls if c[0] == "extract_batch"]
+    assert batch_calls == [tuple(paths[:2]), tuple(paths[2:4]), (paths[4],)]
+    ups = [u["file_name"] for u in conn.execute("SELECT file_name FROM uploads ORDER BY stt")]
+    assert ups == [Path(p).name for p in paths]
+    assert conn.execute("SELECT COUNT(*) FROM errors").fetchone()[0] == 0
+    assert workdir(tmp_path, "row:1").exists() is False
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"solid_batch_max_bytes": 0},
+        {"solid_batch_min_free_bytes": 10**18},
+    ],
+)
+def test_solid_7z_streams_per_member_when_batching_disabled_or_no_disk_budget(tmp_path, kwargs):
+    payloads = {f"Festo/FES.{30000 + i}.edz": f"stream-edz-{i}".encode() for i in range(2)}
+    toolbox = StubToolbox()
+    solid_archive(toolbox, "Solid.7z", payloads)
+    rows = [make_download(1, C.KIND_7Z_SINGLE, "Solid.7z", size_bytes=100, message_id=13)]
+    pipeline, conn, transport, toolbox, clock = setup(tmp_path, rows, toolbox=toolbox, **kwargs)
+    report = pipeline.run()
+    assert report.stop_reason == "queue_empty"
+    assert report.processed[0]["posted"] == 2
+    assert [c for c in toolbox.calls if c[0] == "extract_batch"] == []
+    assert [c[2] for c in toolbox.calls if c[0] == "extract"] == list(payloads)
+    assert conn.execute("SELECT COUNT(*) FROM errors").fetchone()[0] == 0
+    assert workdir(tmp_path, "row:1").exists() is False
+    conn.close()
+
+
+def test_solid_7z_batch_missing_or_wrong_size_member_records_error_and_continues(tmp_path):
+    good_a = b"good-a"
+    wrong_c = b"wrong-c-bytes"
+    good_d = b"good-d"
+    payloads = {
+        "Festo/A.edz": good_a,
+        "Festo/B.edz": b"missing-b",
+        "Festo/C.edz": wrong_c,
+        "Festo/D.edz": good_d,
+    }
+    toolbox = StubToolbox()
+    solid_archive(toolbox, "Solid.7z", payloads)
+
+    def partial_extract(out_dir, member_paths):
+        (out_dir / "Festo").mkdir(parents=True, exist_ok=True)
+        (out_dir / "Festo/A.edz").write_bytes(good_a)
+        # B.edz is missing from the extraction output.
+        (out_dir / "Festo/C.edz").write_bytes(b"short")
+        (out_dir / "Festo/D.edz").write_bytes(good_d)
+
+    toolbox.batch_extracts["Solid.7z"] = partial_extract
+    rows = [make_download(1, C.KIND_7Z_SINGLE, "Solid.7z", size_bytes=100, message_id=14)]
+    pipeline, conn, transport, toolbox, clock = setup(tmp_path, rows, toolbox=toolbox)
+    report = pipeline.run()
+    assert report.stop_reason == "queue_empty"
+    assert report.processed[0]["posted"] == 2
+    assert [c["file_name"] for c in transport.send_calls] == ["A.edz", "D.edz"]
+    errs = conn.execute("SELECT * FROM errors ORDER BY stt").fetchall()
+    assert [e["file_part"] for e in errs] == ["B.edz", "C.edz"]
+    assert {e["error_group"] for e in errs} == {C.ERR_GROUP_CORRUPT}
+    assert all("Kích thước EDZ giải nén không khớp" in e["reason"] for e in errs)
+    assert all(e["status"] == C.ERR_STATUS_PART_AND_SOURCE_DELETED for e in errs)
+    origins = {
+        o["origin_name"]: o["status"] for o in conn.execute("SELECT * FROM origin_items")
+    }
+    assert origins == {
+        "A.edz": C.ORIGIN_DONE, "B.edz": C.ORIGIN_FAILED,
+        "C.edz": C.ORIGIN_FAILED, "D.edz": C.ORIGIN_DONE,
+    }
+    assert workdir(tmp_path, "row:1").exists() is False
+    conn.close()
+
+
+def test_solid_7z_batch_failure_falls_back_to_per_member_extraction(tmp_path):
+    payloads = {f"Festo/FES.{40000 + i}.edz": f"fallback-{i}".encode() for i in range(3)}
+    toolbox = StubToolbox()
+    solid_archive(toolbox, "Solid.7z", payloads)
+    toolbox.batch_extracts["Solid.7z"] = CorruptArchiveError("batch rc=2")
+    rows = [make_download(1, C.KIND_7Z_SINGLE, "Solid.7z", size_bytes=100, message_id=15)]
+    pipeline, conn, transport, toolbox, clock = setup(tmp_path, rows, toolbox=toolbox)
+    report = pipeline.run()
+    assert report.stop_reason == "queue_empty"
+    assert report.processed[0]["posted"] == 3
+    assert [c[0] for c in toolbox.calls if c[0] in ("extract_batch", "extract")] == [
+        "extract_batch", "extract", "extract", "extract",
+    ]
+    assert [c["file_name"] for c in transport.send_calls] == [Path(p).name for p in payloads]
+    assert conn.execute("SELECT COUNT(*) FROM errors").fetchone()[0] == 0
+    events = [r["event"] for r in conn.execute("SELECT event FROM events ORDER BY id")]
+    assert "solid.batch_fallback" in events
+    assert "solid.batch" not in events
+    assert workdir(tmp_path, "row:1").exists() is False
+    conn.close()
+
+
+def test_solid_7z_batch_infra_error_is_transient_and_resumes(tmp_path):
+    from edz_lite.tools import ToolError
+
+    payloads = {f"Festo/FES.{50000 + i}.edz": f"retry-{i}".encode() for i in range(2)}
+    toolbox = StubToolbox()
+    solid_archive(toolbox, "Solid.7z", payloads)
+    toolbox.batch_extracts["Solid.7z"] = ToolError("Tool not found: 7z")
+    rows = [make_download(1, C.KIND_7Z_SINGLE, "Solid.7z", size_bytes=100, message_id=16)]
+    pipeline, conn, transport, toolbox, clock = setup(tmp_path, rows, toolbox=toolbox)
+    report = pipeline.run()
+    assert report.stop_reason == "retry_wait"
+    assert conn.execute("SELECT COUNT(*) FROM errors").fetchone()[0] == 0
+    assert conn.execute("SELECT status FROM units").fetchone()[0] == C.UNIT_RETRY_WAIT
+    assert transport.send_calls == []
+    assert (workdir(tmp_path, "row:1") / "solid").exists() is False
+
+    toolbox.batch_extracts.pop("Solid.7z")
+    clock.advance(10)
+    report2 = pipeline.run()
+    assert report2.stop_reason == "queue_empty"
+    assert report2.processed[0]["posted"] == 2
+    assert [c["file_name"] for c in transport.send_calls] == [Path(p).name for p in payloads]
+    assert conn.execute("SELECT COUNT(*) FROM errors").fetchone()[0] == 0
+    assert workdir(tmp_path, "row:1").exists() is False
+    conn.close()
+
+
+def test_solid_7z_batch_transient_send_resumes_and_only_reextracts_pending(tmp_path):
+    payloads = {
+        "Festo/A.edz": b"solid-a",
+        "Festo/B.edz": b"solid-b",
+        "Festo/C.edz": b"solid-c",
+        "Festo/D.edz": b"solid-d",
+    }
+    toolbox = StubToolbox()
+    solid_archive(toolbox, "Solid.7z", payloads)
+    rows = [make_download(1, C.KIND_7Z_SINGLE, "Solid.7z", size_bytes=100, message_id=17)]
+    pipeline, conn, transport, toolbox, clock = setup(tmp_path, rows, toolbox=toolbox)
+    transport.send_actions = ["ok", TransientTransportError("net")]
+    report = pipeline.run()
+    assert report.stop_reason == "retry_wait"
+    assert (workdir(tmp_path, "row:1") / "solid").exists() is False
+    assert [c[2] for c in toolbox.calls if c[0] == "extract_batch"] == [tuple(payloads)]
+    ups = [u["file_name"] for u in conn.execute("SELECT file_name FROM uploads ORDER BY stt")]
+    assert ups == ["A.edz"]
+
+    clock.advance(10)
+    report2 = pipeline.run()
+    assert report2.stop_reason == "queue_empty"
+    assert [c[2] for c in toolbox.calls if c[0] == "extract_batch"] == [
+        tuple(payloads), ("Festo/C.edz", "Festo/D.edz")
+    ]
+    ups = [u["file_name"] for u in conn.execute("SELECT file_name FROM uploads ORDER BY stt")]
+    assert ups == ["A.edz", "B.edz", "C.edz", "D.edz"]
+    assert [c["file_name"] for c in transport.send_calls] == [
+        "A.edz", "B.edz", "B.edz", "C.edz", "D.edz"
+    ]
+    assert conn.execute("SELECT COUNT(*) FROM errors").fetchone()[0] == 0
+    assert conn.execute("SELECT status FROM units").fetchone()[0] == C.UNIT_DONE
+    conn.close()
+
+
 def test_7z_without_edz_records_error_and_deletes_source(tmp_path):
     toolbox = StubToolbox()
     toolbox.listings["Empty.7z"] = ArchiveListing(

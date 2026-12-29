@@ -57,6 +57,9 @@ class ArchiveListing:
     members: list[ArchiveMember] = field(default_factory=list)
     nested_edz: list[ArchiveMember] = field(default_factory=list)
     total_size: int = 0
+    # ``Solid = +`` in the 7z header: extracting separate members re-decodes
+    # the solid block from its start each time (see D22 / extract_members).
+    solid: bool = False
 
 
 @dataclass
@@ -80,6 +83,7 @@ class ToolTimeouts:
     list: int = 1800
     test: int = 12 * 3600
     extract: int = 3600
+    extract_batch: int = 12 * 3600
     inspect: int = 600
     verify: int = 3600
     split: int = 12 * 3600
@@ -103,14 +107,23 @@ def parse_listing_slt(output: str, limits: ArchiveLimits | None = None) -> Archi
     limits = limits or ArchiveLimits()
     members: list[ArchiveMember] = []
     total = 0
+    solid = False
     for block in _BLANK_LINE_RE.split(output.replace("\r\n", "\n")):
         fields: dict[str, str] = {}
         for line in block.splitlines():
             if " = " in line:
                 key, value = line.split(" = ", 1)
                 fields[key.strip()] = value.strip()
+        if fields.get("Solid") == "+":
+            solid = True
         raw_path = fields.get("Path")
-        if not raw_path or "Size" not in fields or fields.get("Folder") == "+":
+        attrs = fields.get("Attributes", "")
+        is_dir = (
+            fields.get("Folder") == "+"
+            or attrs.startswith("D")
+            or attrs.startswith("d")
+        )
+        if not raw_path or "Size" not in fields or is_dir:
             continue
         if not safe_member(raw_path):
             raise UnsafeArchiveError(f"Unsafe archive member path: {raw_path!r}")
@@ -129,7 +142,7 @@ def parse_listing_slt(output: str, limits: ArchiveLimits | None = None) -> Archi
         if total > limits.max_unpack_bytes:
             raise UnsafeArchiveError("Archive exceeds max_unpack_bytes limit")
     nested = [m for m in members if m.path.replace("\\", "/").lower().endswith(".edz")]
-    return ArchiveListing(members=members, nested_edz=nested, total_size=total)
+    return ArchiveListing(members=members, nested_edz=nested, total_size=total, solid=solid)
 
 
 class RealToolbox:
@@ -237,6 +250,32 @@ class RealToolbox:
                 process.wait()
             partial.unlink(missing_ok=True)
             raise
+
+    def extract_members(self, archive: Path, members: list[str], out_dir: Path) -> None:
+        """Extract an exact batch of validated members into a fresh directory.
+
+        One ``7z x`` pass decodes a solid archive block only once for the whole
+        batch instead of once per member (D22).  Every member path is validated
+        again here; callers must pass a private directory they own and remove
+        it afterwards.
+        """
+        if not members:
+            return
+        for member_path in members:
+            if not safe_member(member_path):
+                raise UnsafeArchiveError(f"Unsafe extraction request: {member_path!r}")
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        args = [
+            self.sevenzip, "x", "-y", "-spd", "-sccUTF-8", f"-o{out_dir}",
+            str(archive), "--", *members,
+        ]
+        proc = self._run(args, self.timeouts.extract_batch)
+        if proc.returncode != 0:
+            detail = tail(self._text(proc.stderr) or self._text(proc.stdout))
+            raise CorruptArchiveError(
+                f"7z batch extract failed (rc={proc.returncode}): {detail}"
+            )
 
     # -- edzsplit --------------------------------------------------------
     def inspect_edz(self, archive: Path) -> EdzInspection:

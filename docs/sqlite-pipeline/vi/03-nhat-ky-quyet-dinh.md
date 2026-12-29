@@ -347,3 +347,32 @@ lý do để người bảo trì sau hiểu vì sao chứ không chỉ thấy g�
   động lại vẫn giữ cooldown.
 - **Hệ quả**: tối đa một cảnh báo thử lại mỗi unit mỗi giờ; unit hết lượt thử
   vẫn nhận cảnh báo pause nghiêm trọng ngay lập tức.
+
+## D22. Giải nén theo lô cho 7z solid
+
+- **Bối cảnh**: `Festo.7z` (47.297 EDZ) là 7z solid một khối LZMA2. Đường D17
+  giải nén từng EDZ bằng `7z x -so ... <member>`, nên mỗi lần gọi đều giải nén
+  lại khối solid từ đầu (chi phí O(N²)). Đến 29/12/2026, `row:24` mới xong
+  khoảng 35,7k origin sau gần 6 ngày và tốc độ tụt còn ~144 part/giờ dù 4 làn
+  gửi đang rảnh.
+- **Quyết định**: `7z l -slt` đọc thêm cờ `Solid = +` (và bỏ qua entry thư mục
+  của p7zip 16.02 vốn không có trường `Folder`). Với 7z solid có EDZ lồng
+  nhau, các origin còn lại được giải nén theo lô liên tiếp bằng một lệnh
+  `7z x -y -spd -sccUTF-8 -o<dir> <archive> -- <members...>` vào `work/solid`;
+  mỗi lô mặc định giới hạn 4 GiB dữ liệu giải nén, 20.000 member, 1 MiB argv
+  và phải chừa 5 GiB trống đĩa. Từng EDZ trong lô đi qua đúng luồng D17
+  (test/inspect/split/verify, ghi `output_parts`, đăng xen kẽ theo làn) và bị
+  xóa ngay sau khi xử lý; thư mục lô bị xóa sau mỗi lô và trong `finally`.
+  Origin đã `done/expanded/failed` vẫn được bỏ qua khi resume. Nếu giải nén lô
+  lỗi không phải hạ tầng, ghi sự kiện `solid.batch_fallback`, xóa thư mục lô
+  và quay lại giải nén từng member như cũ để hàng `Errors` theo từng origin
+  không đổi; lỗi hạ tầng (`Tool not found:`, `timed out`) thành
+  `TransientTransportError`. Thiếu file hoặc sai kích thước EDZ sau giải nén
+  lô ghi lỗi corrupt cho riêng origin đó rồi tiếp tục. 7z không solid, hoặc
+  khi tắt batching (`solid_batch_max_bytes=0`) hay không đủ ngân sách đĩa, giữ
+  nguyên đường D17.
+- **Hệ quả**: phần còn lại của `Festo.7z` (~0,9 GB / 11,6k EDZ) được giải nén
+  một lần trong vài chục giây thay vì ~94 giờ; nút cổ chai chuyển sang xử lý
+  và đăng 4 làn. Đánh đổi: đỉnh đĩa tạm tăng lên tối đa ~4 GiB mỗi lô (vẫn
+  dưới ngân sách dự trữ 5 GiB), và một lỗi giải nén lô không phải hạ tầng sẽ
+  rơi về đường từng member chậm như trước.

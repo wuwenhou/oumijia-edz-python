@@ -367,3 +367,34 @@ with its rationale so future maintainers understand *why*, not just *what*.
   cooldown.
 - **Consequence**: at most one retry alert per unit per hour; a unit that
   exhausts retries still gets its critical pause alert immediately.
+
+## D22. Batch extraction for solid 7z archives
+
+- **Context**: `Festo.7z` (47,297 EDZs) is a single-block LZMA2 solid 7z. The
+  D17 path extracted each EDZ with `7z x -so ... <member>`, so every call
+  decoded the solid block from the start again (O(N²)). By 29 Dec 2026,
+  `row:24` had completed ~35.7k origins over almost six days and throughput
+  fell to ~144 parts/h even with four idle sender lanes.
+- **Decision**: `7z l -slt` now also parses `Solid = +` (and skips p7zip
+  16.02 directory entries, which have no `Folder` field). For a solid 7z with
+  nested EDZs, consecutive remaining origins are extracted in batches with one
+  `7z x -y -spd -sccUTF-8 -o<dir> <archive> -- <members...>` call into
+  `work/solid`; each batch defaults to at most 4 GiB unpacked, 20,000 members,
+  1 MiB argv and must leave 5 GiB of free disk untouched. Each EDZ in the
+  batch then follows the unchanged D17 flow (test/inspect/split/verify,
+  record `output_parts`, post interleaved across lanes) and is removed right
+  after processing; the batch directory is removed after each batch and in
+  `finally`. Origins already `done/expanded/failed` are still skipped on
+  resume. If a batch extraction fails for a non-infrastructure reason, the
+  pipeline logs `solid.batch_fallback`, clears the batch directory and falls
+  back to the existing per-member extraction so per-origin `Errors` rows stay
+  identical; infrastructure errors (`Tool not found:`, `timed out`) become
+  `TransientTransportError`. A missing or wrong-size EDZ after batch
+  extraction records a corrupt error for that origin only and continues.
+  Non-solid 7z, or batching disabled via `solid_batch_max_bytes=0` / no disk
+  budget, keeps the D17 path unchanged.
+- **Consequence**: the remaining ~0.9 GB / 11.6k EDZs of `Festo.7z` unpack
+  once in tens of seconds instead of ~94 hours; the bottleneck moves to
+  processing and posting across four lanes. Trade-offs: peak temporary disk
+  rises to at most ~4 GiB per batch (still below the 5 GiB reserve), and a
+  non-infrastructure batch failure falls back to the old slow per-member path.

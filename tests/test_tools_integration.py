@@ -98,6 +98,106 @@ def test_tool_versions_reports_ok():
     assert info["edzsplit_help_ok"] is True, info
 
 
+def test_real_7z_solid_listing_and_batch_extract(selftest_fixture, tmp_path):
+    toolbox = make_toolbox()
+    source = selftest_fixture["single_part"]
+    data = source.read_bytes()
+    bundle_dir = tmp_path / "bundle-src"
+    (bundle_dir / "Festo").mkdir(parents=True)
+    names = [f"Festo/FES.{10000 + i}.edz" for i in range(4)]
+    for name in names:
+        (bundle_dir / name).write_bytes(data)
+    archive = tmp_path / "Solid.7z"
+    proc = subprocess.run(
+        [SEVENZIP, "a", "-t7z", "-ms=on", "-mx=1", str(archive), "Festo"],
+        cwd=bundle_dir,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    listing = toolbox.list_archive(archive)
+    assert listing.solid is True
+    assert [m.path.replace("\\", "/") for m in listing.nested_edz] == names
+    assert all(m.size == len(data) for m in listing.members)
+
+    out_dir = tmp_path / "batch-out"
+    selected = [names[1], names[3]]
+    toolbox.extract_members(archive, selected, out_dir)
+    extracted = sorted(
+        p.relative_to(out_dir).as_posix() for p in out_dir.rglob("*") if p.is_file()
+    )
+    assert extracted == selected
+    for name in selected:
+        assert (out_dir / name).read_bytes() == data
+
+
+def test_pipeline_real_tools_solid_7z_uses_one_batch_extract(selftest_fixture, tmp_path):
+    toolbox = make_toolbox()
+    source = selftest_fixture["single_part"]
+    data = source.read_bytes()
+    bundle_dir = tmp_path / "bundle-src"
+    (bundle_dir / "Festo").mkdir(parents=True)
+    names = [f"Festo/FES.{20000 + i}.edz" for i in range(3)]
+    for name in names:
+        (bundle_dir / name).write_bytes(data)
+    archive = tmp_path / "Solid.7z"
+    proc = subprocess.run(
+        [SEVENZIP, "a", "-t7z", "-ms=on", "-mx=1", str(archive), "Festo"],
+        cwd=bundle_dir,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    batch_calls: list[tuple[str, ...]] = []
+    single_calls: list[str] = []
+    original_batch = toolbox.extract_members
+    original_single = toolbox.extract_member
+
+    def recording_batch(archive_path, member_paths, out_dir):
+        batch_calls.append(tuple(member_paths))
+        return original_batch(archive_path, member_paths, out_dir)
+
+    def recording_single(archive_path, member_path, destination):
+        single_calls.append(member_path)
+        return original_single(archive_path, member_path, destination)
+
+    toolbox.extract_members = recording_batch
+    toolbox.extract_member = recording_single
+
+    conn = open_db(tmp_path)
+    insert_downloads(conn, [
+        make_download(
+            1, C.KIND_7Z_SINGLE, "Solid.7z", size_bytes=archive.stat().st_size,
+            message_id=505, chat_id=-1001188194766,
+        )
+    ])
+    planner.build_units(conn)
+    transport = FakeTransport(
+        files={(-1001188194766, 505): archive}, sandbox=tmp_path / "dest",
+        now_fn=lambda: "2026-12-19 10:00:00",
+    )
+    cfg = PipelineConfig(data_dir=tmp_path / "data", send_delay=0.0, sleep_fn=lambda _s: None)
+    report = Pipeline(conn, transport, toolbox, config=cfg).run()
+    assert report.stop_reason == "queue_empty"
+    assert report.processed[0]["posted"] == 3
+    assert batch_calls == [tuple(names)]
+    assert single_calls == []
+    ups = conn.execute("SELECT file_name, size_bytes FROM uploads ORDER BY stt").fetchall()
+    assert [u["file_name"] for u in ups] == [Path(n).name for n in names]
+    assert all(u["size_bytes"] == len(data) for u in ups)
+    assert conn.execute("SELECT COUNT(*) FROM errors").fetchone()[0] == 0
+    events = [r["event"] for r in conn.execute("SELECT event FROM events ORDER BY id")]
+    assert "solid.batch" in events
+    assert conn.execute("SELECT status FROM units").fetchone()[0] == C.UNIT_DONE
+    conn.close()
+
+
 def test_real_split_verify_roundtrip(selftest_fixture, tmp_path):
     toolbox = make_toolbox()
     archive = selftest_fixture["archive"]

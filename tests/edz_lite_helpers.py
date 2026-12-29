@@ -155,6 +155,7 @@ class StubToolbox:
         self.verifies: dict[str, Any] = {}
         self.splits: dict[str, Any] = {}
         self.extracts: dict[tuple[str, str], Any] = {}
+        self.batch_extracts: dict[str, Any] = {}
         self.calls: list[tuple[Any, ...]] = []
 
     @staticmethod
@@ -187,6 +188,26 @@ class StubToolbox:
         destination = Path(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(value)
+
+    def extract_members(self, archive: Path, member_paths: list[str], out_dir: Path) -> None:
+        archive_name = Path(archive).name
+        paths = list(member_paths)
+        self.calls.append(("extract_batch", archive_name, tuple(paths)))
+        override = self.batch_extracts.get(archive_name)
+        if isinstance(override, BaseException):
+            raise override
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if callable(override):
+            override(out_dir, paths)
+            return
+        for member_path in paths:
+            value = self.extracts.get((archive_name, member_path), b"stub-edz-content")
+            if isinstance(value, BaseException):
+                raise value
+            destination = out_dir / member_path
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(value)
 
     def inspect_edz(self, archive: Path) -> EdzInspection:
         name = Path(archive).name

@@ -73,6 +73,14 @@ class PipelineConfig:
     max_files: int = 200_000
     max_unpack_bytes: int = 500 * 1024 * 1024 * 1024
     max_parallel_posts: int = 1
+    # Solid 7z batch extraction (D22): one ``7z x`` pass per bounded batch of
+    # remaining nested EDZ members instead of one decoding pass per member.
+    # A batch is capped by unpacked bytes, member count, argv size and free
+    # disk space (leaving solid_batch_min_free_bytes untouched).
+    solid_batch_max_bytes: int = 4 * 1024 * 1024 * 1024
+    solid_batch_min_free_bytes: int = 5 * 1024 * 1024 * 1024
+    solid_batch_max_members: int = 20_000
+    solid_batch_max_arg_bytes: int = 1024 * 1024
     # Optional cooperative yield hook checked at unit boundaries (before a
     # new unit starts).  Returns a stop reason string (e.g. "operator_pause",
     # "scan_due") to stop cleanly, or a falsy value to keep processing.  The
@@ -138,6 +146,7 @@ class UnitWorkDirs:
         self.sources = self.root / "sources"
         self.origins = self.root / "origins"
         self.parts = self.root / "parts"
+        self.solid_dir = self.root / "solid"
 
     def origin_dir(self, origin_key: str) -> Path:
         return self.origins / origin_key
@@ -155,6 +164,24 @@ def vn_time_from_utc(utc_text: str) -> str:
 def _is_infra_tool_error(exc: BaseException) -> bool:
     text = str(exc)
     return text.startswith("Tool not found:") or "timed out" in text
+
+
+def _disk_free_bytes(path: Path) -> int:
+    """Free bytes on the filesystem holding ``path`` (nearest existing parent)."""
+    probe = Path(path)
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        return int(shutil.disk_usage(probe).free)
+    except OSError:
+        return 0
+
+
+def _extracted_matches(path: Path, expected_size: int) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size == expected_size
+    except OSError:
+        return False
 
 
 class Pipeline:
@@ -393,7 +420,7 @@ class Pipeline:
                 self._merge_post_stats(stats, self._post_ready_parts(unit, members, work))
                 return self._finish_unit(unit_key, work, now, stats)
 
-            specs, nested, top_archive = prepared
+            specs, nested, top_archive, solid = prepared
             info = self._source_info(unit, members)
             existing = {
                 row["origin_key"]: row
@@ -414,11 +441,8 @@ class Pipeline:
             lanes = max(1, int(self.cfg.max_parallel_posts or 1))
             if not remaining:
                 self._mark_content_done(unit_key, len(specs))
-            for index, spec in enumerate(remaining):
-                self._process_origin_member(
-                    unit_key, spec, top_archive, nested, work,
-                    info["source_file"], info["source_mid"], now,
-                )
+
+            def after_origin(index: int) -> None:
                 is_last = index == len(remaining) - 1
                 if is_last:
                     # Mark content complete BEFORE posting the final batch so
@@ -430,6 +454,26 @@ class Pipeline:
                     self._merge_post_stats(
                         stats, self._post_ready_parts(self._reload_unit(unit_key), members, work)
                     )
+
+            can_batch = (
+                nested
+                and solid
+                and bool(remaining)
+                and int(self.cfg.solid_batch_max_bytes) > 0
+                and callable(getattr(self.toolbox, "extract_members", None))
+            )
+            if can_batch:
+                self._process_solid_origins(
+                    unit_key, remaining, top_archive, work,
+                    info["source_file"], info["source_mid"], now, after_origin,
+                )
+            else:
+                for index, spec in enumerate(remaining):
+                    self._process_origin_member(
+                        unit_key, spec, top_archive, nested, work,
+                        info["source_file"], info["source_mid"], now,
+                    )
+                    after_origin(index)
             unit = self._reload_unit(unit_key)
 
         # --- posting: resume path (content_done=1) or final reconciliation.
@@ -534,12 +578,13 @@ class Pipeline:
         members: list[sqlite3.Row],
         source_files: list[Path],
         now: float,
-    ) -> tuple[list[OriginSpec], bool, Path] | None:
+    ) -> tuple[list[OriginSpec], bool, Path, bool] | None:
         """Validate the top-level source and list the origins to process.
 
-        Returns ``(specs, nested, top_archive)`` or ``None`` when an archive
-        level failure was recorded (with ``content_done`` already set).  No
-        extraction happens here; origins are processed one at a time.
+        Returns ``(specs, nested, top_archive, solid)`` or ``None`` when an
+        archive level failure was recorded (with ``content_done`` already
+        set).  No extraction happens here; origins are processed one at a
+        time (or in solid-7z batches, see D22).
         """
         unit_key = unit["unit_key"]
         info = self._source_info(unit, members)
@@ -593,7 +638,7 @@ class Pipeline:
                 )
                 for idx, member in enumerate(listing.nested_edz)
             ]
-            return specs, True, top_archive
+            return specs, True, top_archive, bool(listing.solid)
         if top_is_edz:
             return [
                 OriginSpec(
@@ -602,7 +647,7 @@ class Pipeline:
                     display_name=top_display,
                     local_path=top_archive,
                 )
-            ], False, top_archive
+            ], False, top_archive, bool(listing.solid)
         self._record_archive_error(
             unit_key, source_file, source_mid, C.ERR_GROUP_NO_EDZ,
             "File 7z không chứa tệp EDZ nào", now,
@@ -659,6 +704,146 @@ class Pipeline:
             unit_key, spec, local_edz, work, source_file, source_mid,
             whole_failure_archive_level=(not nested and top_archive == spec.local_path), now=now,
         )
+
+    def _process_solid_origins(
+        self,
+        unit_key: str,
+        remaining: list[OriginSpec],
+        top_archive: Path,
+        work: UnitWorkDirs,
+        source_file: str,
+        source_mid: int,
+        now: float,
+        after_origin: Callable[[int], None],
+    ) -> None:
+        """Extract nested EDZs from a solid 7z in batches and process in order.
+
+        ``7z x -so ... <member>`` restarts a solid block for every call, so
+        the per-member cost grows with the member position and a large solid
+        archive costs O(N^2).  Each batch here is extracted once into
+        ``work.solid_dir``, then the same per-origin flow (inspect, split,
+        verify, register, interleaved post) runs on the extracted files and
+        removes each one.  A non-infrastructure batch failure falls back to
+        the per-member path so error semantics are unchanged (D22).
+        """
+        batch_root = work.solid_dir
+        index = 0
+        while index < len(remaining):
+            plan = self._solid_batch_plan(remaining, index, work)
+            if plan is None:
+                spec = remaining[index]
+                self._process_origin_member(
+                    unit_key, spec, top_archive, True, work,
+                    source_file, source_mid, now,
+                )
+                after_origin(index)
+                index += 1
+                continue
+
+            batch, batch_bytes = plan
+            if batch_root.exists():
+                shutil.rmtree(batch_root, ignore_errors=True)
+            batch_root.mkdir(parents=True, exist_ok=True)
+            try:
+                member_paths = [spec.member_path or "" for spec in batch]
+                extracted = True
+                try:
+                    self.toolbox.extract_members(top_archive, member_paths, batch_root)
+                except ToolError as exc:
+                    if _is_infra_tool_error(exc):
+                        raise TransientTransportError(
+                            f"Lỗi công cụ khi giải nén {source_file}: {exc}"
+                        ) from exc
+                    extracted = False
+                    with dbm.transaction(self.conn):
+                        dbm.log_event(
+                            self.conn, "solid.batch_fallback", unit_key=unit_key,
+                            detail={
+                                "origins": len(batch), "bytes": batch_bytes,
+                                "error": str(exc)[:500],
+                            },
+                            now_ts=self.cfg.now_ts(),
+                        )
+                if extracted:
+                    with dbm.transaction(self.conn):
+                        dbm.log_event(
+                            self.conn, "solid.batch", unit_key=unit_key,
+                            detail={
+                                "origins": len(batch), "bytes": batch_bytes,
+                                "first": batch[0].origin_key,
+                                "last": batch[-1].origin_key,
+                            },
+                            now_ts=self.cfg.now_ts(),
+                        )
+                    for offset, spec in enumerate(batch):
+                        position = index + offset
+                        local_edz = batch_root / (spec.member_path or "")
+                        if _extracted_matches(local_edz, int(spec.size_bytes)):
+                            self._process_origin_edz(
+                                unit_key, spec, local_edz, work, source_file, source_mid,
+                                whole_failure_archive_level=False, now=now,
+                            )
+                        else:
+                            local_edz.unlink(missing_ok=True)
+                            self._record_whole_origin_failure(
+                                unit_key, spec.origin_key, spec.member_path or "",
+                                spec.display_name, source_file, source_mid,
+                                C.ERR_GROUP_CORRUPT,
+                                "Kích thước EDZ giải nén không khớp danh sách 7z",
+                                False, now,
+                            )
+                        after_origin(position)
+                else:
+                    for offset, spec in enumerate(batch):
+                        position = index + offset
+                        self._process_origin_member(
+                            unit_key, spec, top_archive, True, work,
+                            source_file, source_mid, now,
+                        )
+                        after_origin(position)
+            finally:
+                if batch_root.exists():
+                    shutil.rmtree(batch_root, ignore_errors=True)
+            index += len(batch)
+
+    def _solid_batch_plan(
+        self, specs: list[OriginSpec], start: int, work: UnitWorkDirs
+    ) -> tuple[list[OriginSpec], int] | None:
+        """Pick the next consecutive batch of members that fits all budgets."""
+        max_bytes = int(self.cfg.solid_batch_max_bytes)
+        if max_bytes <= 0:
+            return None
+        free = _disk_free_bytes(work.root)
+        budget = min(max_bytes, free - int(self.cfg.solid_batch_min_free_bytes))
+        if budget <= 0:
+            return None
+        max_members = max(1, int(self.cfg.solid_batch_max_members))
+        max_arg_bytes = max(1024, int(self.cfg.solid_batch_max_arg_bytes))
+        batch: list[OriginSpec] = []
+        seen_paths: set[str] = set()
+        total = 0
+        arg_bytes = 0
+        for spec in specs[start:]:
+            member_path = spec.member_path or ""
+            path_bytes = len(member_path.encode("utf-8")) + 1
+            size = max(0, int(spec.size_bytes))
+            if not batch:
+                if size > budget or path_bytes > max_arg_bytes:
+                    return None
+            elif (
+                total + size > budget
+                or len(batch) >= max_members
+                or arg_bytes + path_bytes > max_arg_bytes
+                or member_path in seen_paths
+            ):
+                break
+            batch.append(spec)
+            seen_paths.add(member_path)
+            total += size
+            arg_bytes += path_bytes
+        if not batch:
+            return None
+        return batch, total
 
     def _process_origin_edz(
         self,
