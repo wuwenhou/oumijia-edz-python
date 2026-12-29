@@ -384,17 +384,28 @@ with its rationale so future maintainers understand *why*, not just *what*.
   batch then follows the unchanged D17 flow (test/inspect/split/verify,
   record `output_parts`, post interleaved across lanes) and is removed right
   after processing; the batch directory is removed after each batch and in
-  `finally`. Origins already `done/expanded/failed` are still skipped on
+  `finally`. Exception: when a `TransientTransportError` (for example a
+  FloodWait while posting) makes the unit retry, the batch directory is kept;
+  the next attempt verifies the sizes of the remaining EDZs and calls `7z x`
+  only for missing/wrong-size members, so the solid block is not decoded again
+  on every Telegram wait. The source archive's `7z t` result is marked next to
+  the source file by size + mtime, and the batch is bound to a source stamp
+  (`work/solid.stamp`); a changed source triggers a fresh test and full
+  re-extraction. Origins already `done/expanded/failed` are still skipped on
   resume. If a batch extraction fails for a non-infrastructure reason, the
   pipeline logs `solid.batch_fallback`, clears the batch directory and falls
   back to the existing per-member extraction so per-origin `Errors` rows stay
   identical; infrastructure errors (`Tool not found:`, `timed out`) become
   `TransientTransportError`. A missing or wrong-size EDZ after batch
   extraction records a corrupt error for that origin only and continues.
-  Non-solid 7z, or batching disabled via `solid_batch_max_bytes=0` / no disk
-  budget, keeps the D17 path unchanged.
+  `solid.batch` records `reused`/`extracted`; when no extraction was needed it
+  logs `solid.batch_reused`. Non-solid 7z, or batching disabled via
+  `solid_batch_max_bytes=0` / no disk budget, keeps the D17 path unchanged.
 - **Consequence**: the remaining ~0.9 GB / 11.6k EDZs of `Festo.7z` unpack
   once in tens of seconds instead of ~94 hours; the bottleneck moves to
-  processing and posting across four lanes. Trade-offs: peak temporary disk
-  rises to at most ~4 GiB per batch (still below the 5 GiB reserve), and a
-  non-infrastructure batch failure falls back to the old slow per-member path.
+  processing and posting across four lanes. Each FloodWait cycle now only
+  posts the ready parts and waits for `retry_after` instead of re-extracting
+  ~0.86 GB and re-running `7z t` over the whole archive. Trade-offs: peak
+  temporary disk rises to at most ~4 GiB per batch (still below the 5 GiB
+  reserve), and a non-infrastructure batch failure falls back to the old slow
+  per-member path.

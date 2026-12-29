@@ -34,7 +34,7 @@ from typing import Any, Callable
 from . import constants as C
 from . import db as dbm
 from . import planner
-from .names import normalize_name, safe_basename
+from .names import normalize_name, safe_basename, safe_member
 from .tools import (
     ArchiveLimits,
     CorruptArchiveError,
@@ -182,6 +182,45 @@ def _extracted_matches(path: Path, expected_size: int) -> bool:
         return path.is_file() and path.stat().st_size == expected_size
     except OSError:
         return False
+
+
+def _archive_test_marker(archive: Path) -> Path:
+    return archive.with_name(archive.name + ".tested")
+
+
+def _archive_test_stamp(archive: Path) -> str | None:
+    try:
+        stat = archive.stat()
+    except OSError:
+        return None
+    return f"{stat.st_size}:{stat.st_mtime_ns}"
+
+
+def _archive_test_cached(archive: Path) -> bool:
+    """True when this exact source file already passed ``7z t`` (D22).
+
+    Unit retries (for example after a FloodWait during posting) resume with
+    the same downloaded source; re-running ``7z t`` on a solid archive
+    decompresses its whole block again for no new information.  The marker
+    records size + mtime, so a re-downloaded or modified file is re-tested.
+    """
+    stamp = _archive_test_stamp(archive)
+    if stamp is None:
+        return False
+    try:
+        return _archive_test_marker(archive).read_text(encoding="utf-8").strip() == stamp
+    except OSError:
+        return False
+
+
+def _mark_archive_tested(archive: Path) -> None:
+    stamp = _archive_test_stamp(archive)
+    if stamp is None:
+        return
+    try:
+        _archive_test_marker(archive).write_text(stamp, encoding="utf-8")
+    except OSError:
+        pass
 
 
 class Pipeline:
@@ -614,18 +653,20 @@ class Pipeline:
                 f"Không đọc được / file hỏng: {str(exc)[:1200]}", now,
             )
             return None
-        try:
-            test_ok, test_detail = self.toolbox.test_archive(top_archive)
-        except ToolError as exc:
-            if _is_infra_tool_error(exc):
-                raise TransientTransportError(f"Lỗi công cụ khi kiểm tra {source_file}: {exc}") from exc
-            test_ok, test_detail = False, str(exc)
-        if not test_ok:
-            self._record_archive_error(
-                unit_key, source_file, source_mid, C.ERR_GROUP_CORRUPT,
-                f"7z test thất bại: {test_detail[:1200]}", now,
-            )
-            return None
+        if not _archive_test_cached(top_archive):
+            try:
+                test_ok, test_detail = self.toolbox.test_archive(top_archive)
+            except ToolError as exc:
+                if _is_infra_tool_error(exc):
+                    raise TransientTransportError(f"Lỗi công cụ khi kiểm tra {source_file}: {exc}") from exc
+                test_ok, test_detail = False, str(exc)
+            if not test_ok:
+                self._record_archive_error(
+                    unit_key, source_file, source_mid, C.ERR_GROUP_CORRUPT,
+                    f"7z test thất bại: {test_detail[:1200]}", now,
+                )
+                return None
+            _mark_archive_tested(top_archive)
 
         if listing.nested_edz:
             # 7z archive or EDZ bundle containing ready-made EDZ files.
@@ -741,37 +782,83 @@ class Pipeline:
                 continue
 
             batch, batch_bytes = plan
-            if batch_root.exists():
-                shutil.rmtree(batch_root, ignore_errors=True)
-            batch_root.mkdir(parents=True, exist_ok=True)
+            member_paths = [spec.member_path or "" for spec in batch]
+            # Keep already-extracted members across transient unit retries
+            # (for example a FloodWait while posting).  A batch directory left
+            # by an interrupted attempt still holds the not-yet-processed
+            # members, so the next attempt only extracts missing/wrong-size
+            # members instead of decoding the solid block all over again.
+            # The stamp ties that cache to the exact source file; a changed
+            # source invalidates the whole batch.
+            source_stamp = _archive_test_stamp(top_archive) or ""
+            stamp_path = work.root / "solid.stamp"
             try:
-                member_paths = [spec.member_path or "" for spec in batch]
-                extracted = True
+                stamp_matches = stamp_path.read_text(encoding="utf-8").strip() == source_stamp
+            except OSError:
+                stamp_matches = False
+            if not stamp_matches:
+                shutil.rmtree(batch_root, ignore_errors=True)
                 try:
-                    self.toolbox.extract_members(top_archive, member_paths, batch_root)
-                except ToolError as exc:
-                    if _is_infra_tool_error(exc):
-                        raise TransientTransportError(
-                            f"Lỗi công cụ khi giải nén {source_file}: {exc}"
-                        ) from exc
-                    extracted = False
-                    with dbm.transaction(self.conn):
-                        dbm.log_event(
-                            self.conn, "solid.batch_fallback", unit_key=unit_key,
-                            detail={
-                                "origins": len(batch), "bytes": batch_bytes,
-                                "error": str(exc)[:500],
-                            },
-                            now_ts=self.cfg.now_ts(),
-                        )
+                    stamp_path.write_text(source_stamp, encoding="utf-8")
+                except OSError:
+                    pass
+            batch_root.mkdir(parents=True, exist_ok=True)
+            missing: list[str] = []
+            unsafe_path = False
+            for spec in batch:
+                member_path = spec.member_path or ""
+                if not safe_member(member_path):
+                    unsafe_path = True
+                    break
+                local_edz = batch_root / member_path
+                if _extracted_matches(local_edz, int(spec.size_bytes)):
+                    continue
+                if local_edz.is_file():
+                    try:
+                        local_edz.unlink()
+                    except OSError:
+                        pass
+                missing.append(member_path)
+            if unsafe_path:
+                # Let RealToolbox.extract_members reject the unsafe path so
+                # fallback semantics match an unsanitized first attempt.
+                shutil.rmtree(batch_root, ignore_errors=True)
+                batch_root.mkdir(parents=True, exist_ok=True)
+                missing = list(member_paths)
+            reused = len(batch) - len(missing)
+            keep_for_resume = False
+            try:
+                extracted = True
+                if missing:
+                    try:
+                        self.toolbox.extract_members(top_archive, missing, batch_root)
+                    except ToolError as exc:
+                        if _is_infra_tool_error(exc):
+                            raise TransientTransportError(
+                                f"Lỗi công cụ khi giải nén {source_file}: {exc}"
+                            ) from exc
+                        extracted = False
+                        with dbm.transaction(self.conn):
+                            dbm.log_event(
+                                self.conn, "solid.batch_fallback", unit_key=unit_key,
+                                detail={
+                                    "origins": len(batch), "bytes": batch_bytes,
+                                    "missing": len(missing),
+                                    "error": str(exc)[:500],
+                                },
+                                now_ts=self.cfg.now_ts(),
+                            )
                 if extracted:
                     with dbm.transaction(self.conn):
                         dbm.log_event(
-                            self.conn, "solid.batch", unit_key=unit_key,
+                            self.conn,
+                            "solid.batch" if missing else "solid.batch_reused",
+                            unit_key=unit_key,
                             detail={
                                 "origins": len(batch), "bytes": batch_bytes,
                                 "first": batch[0].origin_key,
                                 "last": batch[-1].origin_key,
+                                "reused": reused, "extracted": len(missing),
                             },
                             now_ts=self.cfg.now_ts(),
                         )
@@ -794,6 +881,8 @@ class Pipeline:
                             )
                         after_origin(position)
                 else:
+                    if batch_root.exists():
+                        shutil.rmtree(batch_root, ignore_errors=True)
                     for offset, spec in enumerate(batch):
                         position = index + offset
                         self._process_origin_member(
@@ -801,8 +890,11 @@ class Pipeline:
                             source_file, source_mid, now,
                         )
                         after_origin(position)
+            except TransientTransportError:
+                keep_for_resume = True
+                raise
             finally:
-                if batch_root.exists():
+                if not keep_for_resume and batch_root.exists():
                     shutil.rmtree(batch_root, ignore_errors=True)
             index += len(batch)
 

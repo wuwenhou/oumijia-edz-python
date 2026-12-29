@@ -363,16 +363,25 @@ lý do để người bảo trì sau hiểu vì sao chứ không chỉ thấy g�
   và phải chừa 5 GiB trống đĩa. Từng EDZ trong lô đi qua đúng luồng D17
   (test/inspect/split/verify, ghi `output_parts`, đăng xen kẽ theo làn) và bị
   xóa ngay sau khi xử lý; thư mục lô bị xóa sau mỗi lô và trong `finally`.
-  Origin đã `done/expanded/failed` vẫn được bỏ qua khi resume. Nếu giải nén lô
-  lỗi không phải hạ tầng, ghi sự kiện `solid.batch_fallback`, xóa thư mục lô
-  và quay lại giải nén từng member như cũ để hàng `Errors` theo từng origin
-  không đổi; lỗi hạ tầng (`Tool not found:`, `timed out`) thành
-  `TransientTransportError`. Thiếu file hoặc sai kích thước EDZ sau giải nén
-  lô ghi lỗi corrupt cho riêng origin đó rồi tiếp tục. 7z không solid, hoặc
-  khi tắt batching (`solid_batch_max_bytes=0`) hay không đủ ngân sách đĩa, giữ
-  nguyên đường D17.
+  Ngoại lệ: khi `TransientTransportError` (ví dụ FloodWait lúc đăng) làm unit
+  thử lại, thư mục lô được giữ lại; lần chạy tiếp kiểm tra kích thước từng EDZ
+  còn thiếu và chỉ gọi `7z x` cho các member thiếu/sai kích thước, nên không
+  phải giải nén lại khối solid mỗi lần Telegram bắt chờ. Kết quả `7z t` của
+  archive nguồn được đánh dấu theo kích thước + mtime cạnh file nguồn, và batch
+  gắn với stamp nguồn (`work/solid.stamp`); file nguồn thay đổi sẽ kiểm tra và
+  giải nén lại toàn bộ. Origin đã `done/expanded/failed` vẫn được bỏ qua khi
+  resume. Nếu giải nén lô lỗi không phải hạ tầng, ghi sự kiện
+  `solid.batch_fallback`, xóa thư mục lô và quay lại giải nén từng member như
+  cũ để hàng `Errors` theo từng origin không đổi; lỗi hạ tầng (`Tool not
+  found:`, `timed out`) thành `TransientTransportError`. Thiếu file hoặc sai
+  kích thước EDZ sau giải nén lô ghi lỗi corrupt cho riêng origin đó rồi tiếp
+  tục. Sự kiện `solid.batch` ghi `reused`/`extracted`; khi không cần giải nén
+  thêm, ghi `solid.batch_reused`. 7z không solid, hoặc khi tắt batching
+  (`solid_batch_max_bytes=0`) hay không đủ ngân sách đĩa, giữ nguyên đường D17.
 - **Hệ quả**: phần còn lại của `Festo.7z` (~0,9 GB / 11,6k EDZ) được giải nén
   một lần trong vài chục giây thay vì ~94 giờ; nút cổ chai chuyển sang xử lý
-  và đăng 4 làn. Đánh đổi: đỉnh đĩa tạm tăng lên tối đa ~4 GiB mỗi lô (vẫn
-  dưới ngân sách dự trữ 5 GiB), và một lỗi giải nén lô không phải hạ tầng sẽ
-  rơi về đường từng member chậm như trước.
+  và đăng 4 làn. Mỗi chu kỳ FloodWait chỉ còn xử lý/đăng phần ready rồi chờ
+  `retry_after`, không giải nén lại ~0,86 GB và không chạy lại `7z t` toàn
+  archive. Đánh đổi: đỉnh đĩa tạm tăng lên tối đa ~4 GiB mỗi lô (vẫn dưới ngân
+  sách dự trữ 5 GiB), và một lỗi giải nén lô không phải hạ tầng sẽ rơi về
+  đường từng member chậm như trước.
