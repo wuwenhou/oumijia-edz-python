@@ -26,10 +26,28 @@ from . import __version__
 from . import constants as C
 from . import db as dbm
 from . import planner
-from .notify import NotifyError, bot_api_call, get_chat_member, get_updates, redact_secrets, send_bot_message, truncate
+from .cloudflare_admin import CloudflareClient, CloudflareError, LicenseManager, ManagerError
+from .notify import (
+    NotifyError,
+    answer_callback_query,
+    bot_api_call,
+    delete_bot_message,
+    get_chat_member,
+    get_updates,
+    redact_secrets,
+    send_bot_message,
+    truncate,
+)
 
 ANONYMOUS_ADMIN_ID = 1087968824  # Telegram fixed id for anonymous group admins
-COMMAND_NAMES = ("pause", "resume", "scan", "status", "help", "start")
+COMMAND_NAMES = (
+    "pause", "resume", "scan", "status", "help", "start",
+    "license", "keys", "newkey", "expiring", "cancel",
+)
+LICENSE_NOT_CONFIGURED = (
+    "⚠️ Chưa cấu hình OUMIJIA_BOT_TOKEN cho module Bản quyền trên server. "
+    "Thêm token vào env của container edz-lite rồi khởi động lại bot."
+)
 
 
 def _env_bool(value: str | None, default: bool) -> bool:
@@ -267,7 +285,12 @@ HELP_TEXT = (
     "/pause [lý do] — tạm dừng sau khi unit hiện tại hoàn tất\n"
     "/resume — bỏ tạm dừng điều hành\n"
     "/scan — quét ngay 3 kênh nguồn ở ranh giới unit kế tiếp\n"
-    "/status — xem trạng thái hàng đợi, lỗi, đĩa, thông báo"
+    "/status — xem trạng thái hàng đợi, lỗi, đĩa, thông báo\n"
+    "/license — 🔑 Bản quyền Cloudflare: trạng thái, key sắp hết hạn, cấp key mới\n"
+    "/keys — danh sách license key\n"
+    "/newkey — tạo license key mới cho khách\n"
+    "/expiring — key hết hạn trong 14 ngày\n"
+    "/cancel — huỷ thao tác tạo/xác nhận key đang chờ"
 )
 
 
@@ -279,7 +302,8 @@ def execute_command(
     user_id: int,
     username: str = "",
     now_ts: float | None = None,
-) -> str:
+    license_manager: LicenseManager | None = None,
+) -> str | tuple[str, dict | None]:
     now = float(now_ts if now_ts is not None else time.time())
     who = f"@{username}" if username else str(user_id)
     if command == "pause":
@@ -332,6 +356,18 @@ def execute_command(
         )
     if command == "status":
         return _status_text(conn)
+    if command in ("license", "keys", "newkey", "expiring", "cancel"):
+        if license_manager is None or not getattr(license_manager, "client", None) or not license_manager.client.configured:
+            return LICENSE_NOT_CONFIGURED
+        if command == "license":
+            return license_manager.overview()
+        if command == "keys":
+            return license_manager.list_keys(0)
+        if command == "newkey":
+            return license_manager.start_create(user_id)
+        if command == "expiring":
+            return license_manager.expiring()
+        return license_manager.cancel(user_id)
     return HELP_TEXT
 
 
@@ -356,6 +392,9 @@ def poll_once(
     get_me_fn: Callable[[str], dict[str, Any]] | None = None,
     member_cache: dict[int, tuple[str, float]] | None = None,
     bot_username: str | None = None,
+    license_manager: LicenseManager | None = None,
+    answer_fn: Callable[..., dict[str, Any]] | None = None,
+    delete_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, int]:
     counts = {"updates": 0, "handled": 0, "replies": 0, "ignored": 0, "denied": 0}
     if not cfg.configured:
@@ -365,8 +404,8 @@ def poll_once(
             token, offset, poll_timeout=poll_timeout
         )
     if send_fn is None:
-        send_fn = lambda token, chat_id, text, reply_to_message_id=None: send_bot_message(  # noqa: E731
-            token, chat_id, text, reply_to_message_id=reply_to_message_id
+        send_fn = lambda token, chat_id, text, reply_to_message_id=None, reply_markup=None: send_bot_message(  # noqa: E731
+            token, chat_id, text, reply_to_message_id=reply_to_message_id, reply_markup=reply_markup
         )
     if get_member_fn is None:
         get_member_fn = lambda token, chat_id, user_id: get_chat_member(  # noqa: E731
@@ -374,6 +413,14 @@ def poll_once(
         )
     if get_me_fn is None:
         get_me_fn = lambda token: bot_api_call(token, "getMe", {}, timeout=10.0)  # noqa: E731
+    if answer_fn is None:
+        answer_fn = lambda token, callback_id, text="": answer_callback_query(  # noqa: E731
+            token, callback_id, text
+        )
+    if delete_fn is None:
+        delete_fn = lambda token, chat_id, message_id: delete_bot_message(  # noqa: E731
+            token, chat_id, message_id
+        )
     if member_cache is None:
         member_cache = {}
 
@@ -384,8 +431,6 @@ def poll_once(
         offset = 0
     updates = get_updates_fn(cfg.token, offset, poll_timeout=cfg.poll_timeout)
     counts["updates"] = len(updates)
-    if not updates:
-        return counts
 
     if not bot_username:
         needs_username = False
@@ -419,7 +464,8 @@ def poll_once(
             counts_inner = _handle_update(
                 conn, cfg, update, bot_username=bot_username,
                 now_fn=now_fn, send_fn=send_fn, get_member_fn=get_member_fn,
-                member_cache=member_cache,
+                member_cache=member_cache, license_manager=license_manager,
+                answer_fn=answer_fn, delete_fn=delete_fn,
             )
             for key, value in counts_inner.items():
                 counts[key] += value
@@ -428,6 +474,192 @@ def poll_once(
         finally:
             with dbm.transaction(conn):
                 dbm.meta_set(conn, "control.update_offset", str(update_id + 1))
+
+    # Cloudflare license alerts: at most every 5 minutes, sent only when the
+    # signature changes. Any failure here must never break polling.
+    if license_manager is not None:
+        try:
+            now_s = float(now_fn())
+            if now_s >= float(getattr(license_manager, "_next_alert_check", 0.0)):
+                license_manager._next_alert_check = now_s + 300.0
+                found = license_manager.alerts()
+                signature = "\n".join(found)
+                if found and signature != getattr(license_manager, "_alert_signature", ""):
+                    license_manager._alert_signature = signature
+                    try:
+                        send_fn(
+                            cfg.token, cfg.chat_id,
+                            "🔑 CẢNH BÁO BẢN QUYỀN\n" + "\n".join(found),
+                        )
+                        counts["replies"] += 1
+                    except Exception:
+                        pass
+                elif not found:
+                    license_manager._alert_signature = ""
+        except Exception:
+            pass
+    return counts
+
+
+def _is_authorized(
+    cfg: ControlConfig,
+    user_id: int,
+    is_anonymous_admin: bool,
+    member_cache: dict[int, tuple[str, float]],
+    get_member_fn: Callable[[str, int, int], dict[str, Any]],
+    now_ts: float,
+) -> bool:
+    if is_anonymous_admin or user_id in cfg.admin_ids:
+        return True
+    cached = member_cache.get(user_id)
+    if cached is not None and cached[1] > now_ts:
+        return cached[0] in ("creator", "administrator")
+    try:
+        member = get_member_fn(cfg.token, int(cfg.chat_id), user_id)
+        status = str(member.get("status") or "")
+    except Exception:
+        status = ""
+    # Fail closed when Telegram cannot confirm admin membership.
+    member_cache[user_id] = (status, now_ts + 60.0)
+    return status in ("creator", "administrator")
+
+
+def _handle_callback_query(
+    conn: sqlite3.Connection,
+    cfg: ControlConfig,
+    callback: dict[str, Any],
+    *,
+    now_fn: Callable[[], float],
+    send_fn: Callable[..., dict[str, Any]],
+    answer_fn: Callable[..., dict[str, Any]] | None,
+    delete_fn: Callable[..., dict[str, Any]] | None,
+    get_member_fn: Callable[[str, int, int], dict[str, Any]],
+    member_cache: dict[int, tuple[str, float]],
+    license_manager: LicenseManager | None,
+) -> dict[str, int]:
+    counts = {"handled": 0, "replies": 0, "ignored": 0, "denied": 0}
+
+    def _answer(text: str = "") -> None:
+        if answer_fn is None:
+            return
+        try:
+            answer_fn(cfg.token, str(callback.get("id") or ""), text)
+        except Exception:
+            pass
+
+    message = callback.get("message") if isinstance(callback.get("message"), dict) else {}
+    chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+    try:
+        chat_id = int(chat.get("id"))
+    except (TypeError, ValueError):
+        chat_id = 0
+    sender = callback.get("from") if isinstance(callback.get("from"), dict) else {}
+    try:
+        user_id = int(sender.get("id"))
+    except (TypeError, ValueError):
+        user_id = 0
+    data = str(callback.get("data") or "")
+    if chat_id != int(cfg.chat_id) or not user_id or len(data.encode("utf-8")) > 64:
+        _answer("")
+        counts["ignored"] += 1
+        return counts
+    if sender.get("is_bot") and user_id != ANONYMOUS_ADMIN_ID:
+        _answer("")
+        counts["ignored"] += 1
+        return counts
+
+    now_ts = float(now_fn())
+    message_id = message.get("message_id")
+    reply_to = int(message_id) if isinstance(message_id, int) else None
+
+    def _reply(text: str, reply_markup: dict[str, Any] | None = None) -> None:
+        try:
+            if reply_markup is not None:
+                try:
+                    send_fn(cfg.token, cfg.chat_id, text,
+                            reply_to_message_id=reply_to, reply_markup=reply_markup)
+                except TypeError:
+                    send_fn(cfg.token, cfg.chat_id, text, reply_to_message_id=reply_to)
+            else:
+                send_fn(cfg.token, cfg.chat_id, text, reply_to_message_id=reply_to)
+            counts["replies"] += 1
+        except Exception:
+            pass
+
+    authorized = _is_authorized(cfg, user_id, False, member_cache, get_member_fn, now_ts)
+    if not authorized:
+        counts["denied"] += 1
+        _answer("⛔ Chỉ quản trị viên nhóm điều hành mới dùng được nút này.")
+        return counts
+    _answer("")
+
+    if data == "lic:del":
+        try:
+            if delete_fn is None or reply_to is None:
+                raise NotifyError("Không xoá được tin nhắn")
+            delete_fn(cfg.token, cfg.chat_id, reply_to)
+        except Exception:
+            _reply("Bot không xoá được tin nhắn này (có thể đã quá hạn xoá). "
+                   "Hãy tự xoá tin chứa key trong Telegram.")
+            counts["handled"] += 1
+            return counts
+        _reply("Đã xoá tin chứa license key.",
+               reply_markup={"inline_keyboard": [[{"text": "🔑 Bản quyền", "callback_data": "lic:home"}]]})
+        counts["handled"] += 1
+        return counts
+
+    if license_manager is None and data.startswith("lic:"):
+        _reply(LICENSE_NOT_CONFIGURED)
+        counts["handled"] += 1
+        return counts
+
+    try:
+        out: tuple[str, dict | None] | None = None
+        if data == "lic:home":
+            out = license_manager.overview()  # type: ignore[union-attr]
+        elif data == "lic:new":
+            out = license_manager.start_create(user_id)  # type: ignore[union-attr]
+        elif data == "lic:cancel":
+            out = license_manager.cancel(user_id)  # type: ignore[union-attr]
+        elif data == "lic:ok":
+            out = license_manager.confirm(user_id)  # type: ignore[union-attr]
+        elif data == "lic:exp":
+            out = license_manager.expiring()  # type: ignore[union-attr]
+        elif data.startswith("lic:list:"):
+            out = license_manager.list_keys(max(0, int(data[9:] or 0)))  # type: ignore[union-attr]
+        elif data.startswith("lic:key:"):
+            out = license_manager.detail(data[8:])  # type: ignore[union-attr]
+        elif data.startswith("lic:rv:"):
+            out = license_manager.ask_action(user_id, "revoke", data[7:])  # type: ignore[union-attr]
+        elif data.startswith("lic:rs:"):
+            out = license_manager.ask_action(user_id, "restore", data[7:])  # type: ignore[union-attr]
+        elif data.startswith("lic:e30:"):
+            out = license_manager.ask_action(user_id, "extend", data[8:], 30)  # type: ignore[union-attr]
+        elif data.startswith("lic:e365:"):
+            out = license_manager.ask_action(user_id, "extend", data[9:], 365)  # type: ignore[union-attr]
+        elif data in ("lic:d30", "lic:d90", "lic:d365"):
+            out = license_manager.choose_days(user_id, int(data[6:]))  # type: ignore[union-attr]
+        elif data == "lic:dc":
+            out = license_manager.choose_custom_days(user_id)  # type: ignore[union-attr]
+        elif data == "cmd:status":
+            out = (execute_command(conn, "status", "", user_id=user_id, now_ts=now_ts,
+                                   license_manager=license_manager), None)
+        elif data == "cmd:help":
+            out = (HELP_TEXT, None)
+        else:
+            counts["ignored"] += 1
+            return counts
+    except (CloudflareError, ManagerError) as exc:
+        _reply("⚠️ " + str(exc)[:300])
+        counts["handled"] += 1
+        return counts
+    except Exception:
+        _reply("⚠️ Đã xảy ra lỗi khi xử lý Bản quyền; vui lòng thử lại sau.")
+        counts["handled"] += 1
+        return counts
+    counts["handled"] += 1
+    if out:
+        _reply(out[0], reply_markup=out[1])
     return counts
 
 
@@ -441,8 +673,19 @@ def _handle_update(
     send_fn: Callable[..., dict[str, Any]],
     get_member_fn: Callable[[str, int, int], dict[str, Any]],
     member_cache: dict[int, tuple[str, float]],
+    license_manager: LicenseManager | None = None,
+    answer_fn: Callable[..., dict[str, Any]] | None = None,
+    delete_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, int]:
     counts = {"handled": 0, "replies": 0, "ignored": 0, "denied": 0}
+    callback = update.get("callback_query")
+    if isinstance(callback, dict):
+        return _handle_callback_query(
+            conn, cfg, callback, now_fn=now_fn, send_fn=send_fn,
+            answer_fn=answer_fn, delete_fn=delete_fn,
+            get_member_fn=get_member_fn, member_cache=member_cache,
+            license_manager=license_manager,
+        )
     message = update.get("message")
     if not isinstance(message, dict):
         counts["ignored"] += 1
@@ -469,8 +712,44 @@ def _handle_update(
     if sender.get("is_bot") and not is_anonymous_admin:
         counts["ignored"] += 1
         return counts
+    message_id = message.get("message_id")
+    reply_to = int(message_id) if isinstance(message_id, int) else None
+
+    def _reply(text: str, reply_markup: dict[str, Any] | None = None) -> None:
+        try:
+            if reply_markup is not None:
+                try:
+                    send_fn(cfg.token, cfg.chat_id, text,
+                            reply_to_message_id=reply_to, reply_markup=reply_markup)
+                except TypeError:
+                    send_fn(cfg.token, cfg.chat_id, text, reply_to_message_id=reply_to)
+            else:
+                send_fn(cfg.token, cfg.chat_id, text, reply_to_message_id=reply_to)
+            counts["replies"] += 1
+        except Exception:
+            pass
+
     parsed = parse_command(str(message.get("text") or ""))
     if parsed is None:
+        # Plain-text wizard input for the license create flow (only for the
+        # admin who started it; re-authorized here before consuming).
+        if license_manager is not None and license_manager.wizard_active(user_id):
+            now_ts = float(now_fn())
+            if _is_authorized(cfg, user_id, is_anonymous_admin, member_cache, get_member_fn, now_ts):
+                try:
+                    out = license_manager.wizard_text(user_id, str(message.get("text") or ""))
+                except (CloudflareError, ManagerError) as exc:
+                    counts["handled"] += 1
+                    _reply("⚠️ " + str(exc)[:300])
+                    return counts
+                except Exception:
+                    counts["ignored"] += 1
+                    _reply("⚠️ Đã xảy ra lỗi khi xử lý Bản quyền; vui lòng thử lại sau.")
+                    return counts
+                if out:
+                    counts["handled"] += 1
+                    _reply(out[0], reply_markup=out[1])
+                    return counts
         counts["ignored"] += 1
         return counts
     command, args, target = parsed
@@ -482,30 +761,7 @@ def _handle_update(
         return counts
 
     now_ts = float(now_fn())
-    authorized = is_anonymous_admin or user_id in cfg.admin_ids
-    if not authorized:
-        cached = member_cache.get(user_id)
-        if cached is not None and cached[1] > now_ts:
-            authorized = cached[0] in ("creator", "administrator")
-        else:
-            try:
-                member = get_member_fn(cfg.token, int(cfg.chat_id), user_id)
-                status = str(member.get("status") or "")
-            except Exception:
-                status = ""
-            # Fail closed when Telegram cannot confirm admin membership.
-            member_cache[user_id] = (status, now_ts + 60.0)
-            authorized = status in ("creator", "administrator")
-
-    message_id = message.get("message_id")
-    reply_to = int(message_id) if isinstance(message_id, int) else None
-
-    def _reply(text: str) -> None:
-        try:
-            send_fn(cfg.token, cfg.chat_id, text, reply_to_message_id=reply_to)
-            counts["replies"] += 1
-        except Exception:
-            pass
+    authorized = _is_authorized(cfg, user_id, is_anonymous_admin, member_cache, get_member_fn, now_ts)
 
     if not authorized:
         counts["denied"] += 1
@@ -517,14 +773,18 @@ def _handle_update(
     username = str(sender.get("username") or "")
     try:
         reply_text = execute_command(
-            conn, command, args, user_id=user_id, username=username, now_ts=now_ts
+            conn, command, args, user_id=user_id, username=username, now_ts=now_ts,
+            license_manager=license_manager,
         )
     except Exception:
         counts["ignored"] += 1
         _reply("⚠️ Lỗi khi xử lý lệnh; xem log container edz-lite.")
         return counts
     counts["handled"] += 1
-    _reply(reply_text)
+    if isinstance(reply_text, tuple):
+        _reply(reply_text[0], reply_markup=reply_text[1])
+    else:
+        _reply(reply_text)
     return counts
 
 
@@ -536,10 +796,19 @@ def run_control_loop(
 ) -> None:
     cache: dict[int, tuple[str, float]] = {}
     bot_username: str | None = None
+
+    def _audit_license(event: dict[str, Any]) -> None:
+        try:
+            dbm.log_event(conn, "control.license", detail=event)
+        except Exception:
+            pass
+
+    license_manager = LicenseManager(CloudflareClient.from_env(), audit=_audit_license)
     while True:
         try:
             counts = poll_once(
-                conn, cfg, member_cache=cache, bot_username=bot_username
+                conn, cfg, member_cache=cache, bot_username=bot_username,
+                license_manager=license_manager,
             )
             if counts["updates"]:
                 print(

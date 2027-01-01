@@ -195,8 +195,10 @@ def send_bot_message(
     timeout: float = 15.0,
     reply_to_message_id: int | None = None,
     disable_notification: bool = False,
+    reply_markup: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Send one plain-text message. Never logs or embeds the token in errors."""
+    """Send one plain-text message, optionally with an inline keyboard.
+    Never logs or embeds the token in errors."""
     message = truncate(redact_secrets(text), MAX_MESSAGE_CHARS)
     params: dict[str, Any] = {
         "chat_id": str(chat_id),
@@ -208,6 +210,8 @@ def send_bot_message(
         params["allow_sending_without_reply"] = "true"
     if disable_notification:
         params["disable_notification"] = "true"
+    if reply_markup is not None:
+        params["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
     result = bot_api_call(token, "sendMessage", params, timeout=timeout)
     message_id = 0
     if isinstance(result, dict):
@@ -227,10 +231,42 @@ def get_updates(
     params = {
         "offset": str(int(offset)),
         "timeout": str(int(poll_timeout)),
-        "allowed_updates": json.dumps(["message"]),
+        "allowed_updates": json.dumps(["message", "callback_query"]),
     }
     result = bot_api_call(token, "getUpdates", params, timeout=float(poll_timeout) + 10.0)
     return [item for item in (result or []) if isinstance(item, dict)]
+
+
+def answer_callback_query(
+    token: str,
+    callback_query_id: str,
+    text: str = "",
+    *,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Acknowledge an inline-button press. Raises NotifyError on failure."""
+    params: dict[str, Any] = {"callback_query_id": str(callback_query_id)}
+    if text:
+        params["text"] = str(text)[:200]
+    result = bot_api_call(token, "answerCallbackQuery", params, timeout=timeout)
+    return result if isinstance(result, dict) else {}
+
+
+def delete_bot_message(
+    token: str,
+    chat_id: int | str,
+    message_id: int,
+    *,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Delete one message (e.g. a message containing a freshly created key)."""
+    result = bot_api_call(
+        token,
+        "deleteMessage",
+        {"chat_id": str(chat_id), "message_id": str(int(message_id))},
+        timeout=timeout,
+    )
+    return result if isinstance(result, dict) else {}
 
 
 def get_chat_member(token: str, chat_id: int | str, user_id: int) -> dict[str, Any]:
