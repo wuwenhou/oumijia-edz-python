@@ -261,3 +261,30 @@ def test_license_without_manager_reports_not_configured(tmp_path):
     assert isinstance(text, str)
     assert "OUMIJIA_BOT_TOKEN" in text
     assert counts["updates"] == 0
+
+
+def test_search_by_name_without_accents(tmp_path):
+    conn = open_db(tmp_path)
+    manager, fake = make_manager()
+    manager.client.create_key("Công ty ABC", 90)
+    manager.client.create_key("Khách B", 30)
+    fakes = Fakes()
+    run_poll(conn, fakes, manager, [cb_update(41, "lic:search", message_id=90)])
+    assert "Tìm license key" in fakes.replies[-1][1]
+    run_poll(conn, fakes, manager, [msg_update(42, "cong ty", message_id=91)])
+    text = fakes.replies[-1][1]
+    assert "Công ty ABC" in text
+    assert "Khách B" not in text
+
+
+def test_days_buttons_map_to_exact_days(tmp_path):
+    conn = open_db(tmp_path)
+    manager, _fake = make_manager()
+    fakes = Fakes()
+    cases = [(51, "lic:d365", "365 ngày"), (61, "lic:d90", "90 ngày"), (71, "lic:d30", "30 ngày")]
+    for base, data, expected in cases:
+        run_poll(conn, fakes, manager, [cb_update(base, "lic:new", message_id=base + 10)])
+        run_poll(conn, fakes, manager, [msg_update(base + 1, "Khách Ngày", message_id=base + 11)])
+        run_poll(conn, fakes, manager, [cb_update(base + 2, data, message_id=base + 12)])
+        assert expected in fakes.replies[-1][1], (data, fakes.replies[-1][1])
+        run_poll(conn, fakes, manager, [cb_update(base + 3, "lic:cancel", message_id=base + 13)])

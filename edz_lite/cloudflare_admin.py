@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 
@@ -256,8 +257,15 @@ def _kb(rows):
 
 def _back_rows():
     return [
-        [_btn("🔑 Bản quyền", "home"), _cmd_btn("📊 Trạng thái edz-lite", "status")],
+        [_btn("License", "home"), _cmd_btn("Status", "status")],
     ]
+
+
+def _normalize_search(text):
+    value = unicodedata.normalize("NFD", str(text or ""))
+    value = value.replace("đ", "d").replace("Đ", "D")
+    value = "".join(c for c in value if unicodedata.category(c) != "Mn")
+    return " ".join(value.casefold().split())
 
 
 def _check_data(data):
@@ -311,9 +319,9 @@ class LicenseManager:
         self._require_client()
         st = self.client.status()
         keyboard = _kb([
-            [_btn("📋 Danh sách key", _check_data("list:0")), _btn("➕ Tạo key mới", "new")],
-            [_btn("⏳ Sắp hết hạn", "exp"), _btn("🔄 Làm mới", "home")],
-            [_cmd_btn("📊 Trạng thái edz-lite", "status")],
+            [_btn("List Keys", _check_data("list:0")), _btn("New Key", "new")],
+            [_btn("Search Key", "search"), _btn("Expiring Soon", "exp")],
+            [_btn("Refresh", "home"), _cmd_btn("Status", "status")],
         ])
         return status_text(st, int(self.clock())), keyboard
 
@@ -340,12 +348,12 @@ class LicenseManager:
             lines.append("Chưa có license key nào.")
         nav = []
         if page > 0:
-            nav.append(_btn("◀ Trước", f"list:{page - 1}"))
-        nav.append(_btn(f"Trang {page + 1}/{total_pages}", f"list:{page}"))
+            nav.append(_btn("Prev", f"list:{page - 1}"))
+        nav.append(_btn(f"Page {page + 1}/{total_pages}", f"list:{page}"))
         if page < total_pages - 1:
-            nav.append(_btn("Sau ▶", f"list:{page + 1}"))
+            nav.append(_btn("Next", f"list:{page + 1}"))
         rows.append(nav)
-        rows.append([_btn("➕ Tạo key mới", "new"), _btn("🔄 Làm mới", f"list:{page}")])
+        rows.append([_btn("New Key", "new"), _btn("Refresh", f"list:{page}")])
         rows += _back_rows()
         return "\n".join(lines)[:3500], _kb(rows)
 
@@ -367,14 +375,14 @@ class LicenseManager:
         ]
         rows = []
         if key.get("status") == "revoked":
-            rows.append([_btn("▶ Khôi phục key", _check_data("rs:" + str(key_id)))])
+            rows.append([_btn("Restore Key", _check_data("rs:" + str(key_id)))])
         else:
-            rows.append([_btn("⏸ Thu hồi key", _check_data("rv:" + str(key_id)))])
+            rows.append([_btn("Revoke Key", _check_data("rv:" + str(key_id)))])
             rows.append([
-                _btn("Gia hạn 30 ngày", _check_data("e30:" + str(key_id))),
-                _btn("Gia hạn 365 ngày", _check_data("e365:" + str(key_id))),
+                _btn("Extend 30 Days", _check_data("e30:" + str(key_id))),
+                _btn("Extend 365 Days", _check_data("e365:" + str(key_id))),
             ])
-        rows.append([_btn("⬅ Danh sách", "list:0"), _btn("🔄 Làm mới", _check_data("key:" + str(key_id)))])
+        rows.append([_btn("Back to List", "list:0"), _btn("Refresh", _check_data("key:" + str(key_id)))])
         rows += _back_rows()
         return "\n".join(lines), _kb(rows)
 
@@ -394,7 +402,51 @@ class LicenseManager:
             rows.append([_btn(f"{str(item.get('label') or item.get('key_id'))[:28]} • còn {item.get('days_left')} ngày", _check_data("key:" + str(item.get("key_id"))))])
         if not items:
             lines.append("Không có key nào hết hạn trong 14 ngày tới.")
-        rows.append([_btn("🔑 Bản quyền", "home"), _cmd_btn("📊 Trạng thái edz-lite", "status")])
+        rows.append([_btn("License", "home"), _cmd_btn("Status", "status")])
+        return "\n".join(lines)[:3500], _kb(rows)
+
+    def start_search(self, sender):
+        self._require_client()
+        self.wizards[sender] = {"step": "search"}
+        self.pending.pop(sender, None)
+        return (
+            "Tìm license key: nhập tên khách hàng (gõ không dấu cũng được) "
+            "hoặc mã key_id rồi gửi.\nGõ /cancel để huỷ.",
+            _kb([[_btn("Cancel", "cancel")]]),
+        )
+
+    def search_keys(self, query):
+        self._require_client()
+        normalized = _normalize_search(query)
+        now = int(self.clock())
+        matches = []
+        if normalized:
+            for key in self.client.list_keys():
+                haystacks = (
+                    _normalize_search(key_label(key)),
+                    _normalize_search(str(key.get("key_id") or "")),
+                )
+                if any(normalized in haystack for haystack in haystacks):
+                    matches.append(key)
+        lines = [
+            "🔍 KẾT QUẢ TÌM LICENSE KEY",
+            f"Từ khóa: {str(query).strip()}",
+            f"🕒 {fmt_ts(now)} (UTC+7)",
+            "━━━━━━━━━━━━━━━━━━━━",
+            f"Tìm thấy {fmt_int(len(matches))} key",
+        ]
+        rows = []
+        for key in matches[:10]:
+            lines.append(
+                f"{key_label(key)} — {key_state(key, now)} • Hạn: {fmt_ts(key.get('expires_at'))} • {key.get('key_id')}"
+            )
+            rows.append([_btn(f"{key_label(key)[:28]} • {key_state(key, now)}", _check_data("key:" + str(key.get("key_id"))))])
+        if not matches:
+            lines.append("Không tìm thấy khách nào khớp từ khóa này.")
+        elif len(matches) > 10:
+            lines.append("Chỉ hiển thị 10 kết quả đầu — gõ từ khóa hẹp hơn để lọc tiếp.")
+        rows.append([_btn("Search Key", "search"), _btn("List Keys", "list:0")])
+        rows += _back_rows()
         return "\n".join(lines)[:3500], _kb(rows)
 
     def alerts(self):
@@ -413,13 +465,13 @@ class LicenseManager:
         return (
             "➕ TẠO LICENSE KEY MỚI\n\nBước 1/2: Nhập tên khách hàng (hoặc mã nhận diện) rồi gửi.\n"
             "Ví dụ: Khách A — 5 máy\nGõ /cancel để huỷ.",
-            _kb([[_btn("❌ Huỷ", "cancel")]]),
+            _kb([[_btn("Cancel", "cancel")]]),
         )
 
     def cancel(self, sender):
         self.wizards.pop(sender, None)
         self.pending.pop(sender, None)
-        return "Đã huỷ thao tác đang chờ.", _kb([[_btn("🔑 Bản quyền", "home")]])
+        return "Đã huỷ thao tác đang chờ.", _kb([[_btn("License", "home")]])
 
     def wizard_text(self, sender, text):
         state = self.wizards.get(sender)
@@ -427,17 +479,20 @@ class LicenseManager:
             return None
         value = " ".join("\\n".join(str(text).splitlines()).split())
         value = "".join(c if c.isprintable() else " " for c in value).strip()
+        if state["step"] == "search":
+            self.wizards.pop(sender, None)
+            return self.search_keys(value)
         if state["step"] == "label":
             if not (1 <= len(value) <= 64):
-                return "Tên khách hàng không hợp lệ (1–64 ký tự). Nhập lại hoặc gõ /cancel:", _kb([[_btn("❌ Huỷ", "cancel")]])
+                return "Tên khách hàng không hợp lệ (1–64 ký tự). Nhập lại hoặc gõ /cancel:", _kb([[_btn("Cancel", "cancel")]])
             state["label"] = value
             state["step"] = "days"
             return (
                 f"Bước 2/2: Chọn thời hạn cho “{value}”.",
                 _kb([
-                    [_btn("30 ngày", "d30"), _btn("90 ngày", "d90")],
-                    [_btn("365 ngày", "d365"), _btn("Số ngày khác", "dc")],
-                    [_btn("❌ Huỷ", "cancel")],
+                    [_btn("30 Days", "d30"), _btn("90 Days", "d90")],
+                    [_btn("365 Days", "d365"), _btn("Custom Days", "dc")],
+                    [_btn("Cancel", "cancel")],
                 ]),
             )
         if state["step"] == "days_custom":
@@ -446,7 +501,7 @@ class LicenseManager:
             except ValueError:
                 days = 0
             if not (1 <= days <= 3650):
-                return "Số ngày không hợp lệ (1–3650). Nhập lại hoặc gõ /cancel:", _kb([[_btn("❌ Huỷ", "cancel")]])
+                return "Số ngày không hợp lệ (1–3650). Nhập lại hoặc gõ /cancel:", _kb([[_btn("Cancel", "cancel")]])
             return self._ask_create(sender, state["label"], days)
         return None
 
@@ -461,7 +516,7 @@ class LicenseManager:
         if state is None or state["step"] != "days":
             raise ManagerError("Chưa bắt đầu tạo key. Bấm “Tạo key mới” trước.")
         state["step"] = "days_custom"
-        return "Nhập số ngày hiệu lực (1–3650) rồi gửi, hoặc gõ /cancel:", _kb([[_btn("❌ Huỷ", "cancel")]])
+        return "Nhập số ngày hiệu lực (1–3650) rồi gửi, hoặc gõ /cancel:", _kb([[_btn("Cancel", "cancel")]])
 
     def _ask_create(self, sender, label, days):
         self.wizards.pop(sender, None)
@@ -472,7 +527,7 @@ class LicenseManager:
         return (
             f"Xác nhận tạo license key?\nKhách hàng: {label}\nThời hạn: {int(days)} ngày\n\n"
             "Key thô chỉ hiện đúng 1 lần sau khi xác nhận.",
-            _kb([[_btn("✅ Xác nhận tạo", "ok"), _btn("❌ Huỷ", "cancel")]]),
+            _kb([[_btn("Confirm", "ok"), _btn("Cancel", "cancel")]]),
         )
 
     # -- confirmed actions ---------------------------------------------------------
@@ -494,7 +549,7 @@ class LicenseManager:
         return (
             f"Xác nhận {verb} key?\nKhách hàng: {label}\nKey ID: {key_id}{extra}\n\n"
             "Thao tác có hiệu lực ngay với mọi phiên đang dùng key này.",
-            _kb([[_btn("✅ Xác nhận", "ok"), _btn("❌ Huỷ", "cancel")]]),
+            _kb([[_btn("Confirm", "ok"), _btn("Cancel", "cancel")]]),
         )
 
     def confirm(self, sender):
@@ -519,8 +574,8 @@ class LicenseManager:
                 "Sau khi sao chép, bấm “Xoá tin chứa key” để bot xoá tin nhắn này."
             )
             return text, _kb([
-                [_btn("🗑 Xoá tin chứa key", "del")],
-                [_btn("📋 Danh sách key", "list:0"), _btn("🔑 Bản quyền", "home")],
+                [_btn("Delete This Message", "del")],
+                [_btn("List Keys", "list:0"), _btn("License", "home")],
             ])
         if kind == "extend":
             updated = self.client.extend_key(pending["key_id"], pending["days"])
@@ -538,8 +593,8 @@ class LicenseManager:
             f"Trạng thái: {key_state(key, now)} • Hạn: {fmt_ts(key.get('expires_at'))}"
         )
         return text, _kb([
-            [_btn("Chi tiết key", _check_data("key:" + str(key.get("key_id"))))],
-            [_btn("🔑 Bản quyền", "home"), _cmd_btn("📊 Trạng thái edz-lite", "status")],
+            [_btn("Key Detail", _check_data("key:" + str(key.get("key_id"))))],
+            [_btn("License", "home"), _cmd_btn("Status", "status")],
         ])
 
     def _find_key(self, key_id):

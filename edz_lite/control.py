@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from typing import Any, Callable
 
 from . import __version__
 from . import constants as C
+from . import control_dashboard as dash
 from . import db as dbm
 from . import planner
 from .cloudflare_admin import CloudflareClient, CloudflareError, LicenseManager, ManagerError
@@ -41,8 +43,8 @@ from .notify import (
 
 ANONYMOUS_ADMIN_ID = 1087968824  # Telegram fixed id for anonymous group admins
 COMMAND_NAMES = (
-    "pause", "resume", "scan", "status", "help", "start",
-    "license", "keys", "newkey", "expiring", "cancel",
+    "pause", "resume", "scan", "status", "help", "start", "menu",
+    "license", "keys", "newkey", "expiring", "cancel", "search", "addsource",
 )
 LICENSE_NOT_CONFIGURED = (
     "⚠️ Chưa cấu hình OUMIJIA_BOT_TOKEN cho module Bản quyền trên server. "
@@ -289,9 +291,59 @@ HELP_TEXT = (
     "/license — 🔑 Bản quyền Cloudflare: trạng thái, key sắp hết hạn, cấp key mới\n"
     "/keys — danh sách license key\n"
     "/newkey — tạo license key mới cho khách\n"
+    "/search — tìm khách hàng theo tên hoặc mã key\n"
+    "/addsource <ID/link> — thêm nguồn dữ liệu mới\n"
     "/expiring — key hết hạn trong 14 ngày\n"
     "/cancel — huỷ thao tác tạo/xác nhận key đang chờ"
 )
+
+
+def _resolve_source_input(token: str, text: str) -> tuple[int, str, str]:
+    """Resolve a user-supplied source reference to (chat_id, group, link)."""
+    raw = str(text or "").strip()
+
+    def _info(value):
+        try:
+            chat = bot_api_call(token, "getChat", {"chat_id": str(value)}, timeout=10.0)
+        except Exception:
+            return None
+        return chat if isinstance(chat, dict) and chat.get("id") else None
+
+    def _pack(chat: dict) -> tuple[int, str, str]:
+        cid = int(chat["id"])
+        title = str(chat.get("title") or chat.get("username") or cid)
+        username = str(chat.get("username") or "")
+        link = f"https://t.me/{username}" if username else ""
+        return cid, title, link
+
+    chat_id: int
+    result: tuple[int, str, str] | None = None
+    if re.fullmatch(r"-?\d{5,20}", raw):
+        chat_id = int(raw)
+        chat = _info(chat_id)
+        result = _pack(chat) if chat else (chat_id, str(chat_id), "")
+    elif m := re.fullmatch(r"https://t\.me/c/(\d+)/\d+", raw):
+        chat_id = int("-100" + m.group(1))
+        chat = _info(chat_id)
+        result = _pack(chat) if chat else (chat_id, str(chat_id), "")
+    elif m := re.fullmatch(r"https://t\.me/([A-Za-z][A-Za-z0-9_]{3,31})", raw) or re.fullmatch(
+        r"@([A-Za-z][A-Za-z0-9_]{3,31})", raw
+    ):
+        chat = _info("@" + m.group(1))
+        if chat is None:
+            raise ValueError(
+                "Không phân giải được link/username này. Bot phải là thành viên của kênh/nhóm đó, "
+                "hoặc gửi ID chat dạng số (ví dụ -1001234567890)."
+            )
+        result = _pack(chat)
+    else:
+        raise ValueError(
+            "Định dạng nguồn không hợp lệ. Gửi ID chat dạng số, @username hoặc link https://t.me/..."
+        )
+    chat_id = result[0]
+    if chat_id in (int(C.CONTROL_CHAT_ID), int(C.DEST_CHAT_ID)):
+        raise ValueError("Không thể thêm nhóm điều khiển/kênh đích làm nguồn dữ liệu.")
+    return result
 
 
 def execute_command(
@@ -303,6 +355,8 @@ def execute_command(
     username: str = "",
     now_ts: float | None = None,
     license_manager: LicenseManager | None = None,
+    dashboard_state: dash.DashboardState | None = None,
+    source_resolver: Callable[[str], tuple[int, str, str]] | None = None,
 ) -> str | tuple[str, dict | None]:
     now = float(now_ts if now_ts is not None else time.time())
     who = f"@{username}" if username else str(user_id)
@@ -356,7 +410,32 @@ def execute_command(
         )
     if command == "status":
         return _status_text(conn)
-    if command in ("license", "keys", "newkey", "expiring", "cancel"):
+    if command in ("start", "menu"):
+        if dashboard_state is not None:
+            return dash.home_screen(conn, dashboard_state, now_ts=now)
+        return HELP_TEXT
+    if command == "addsource":
+        if dashboard_state is None or source_resolver is None:
+            return "⚠️ Chưa khởi động đầy đủ để thêm nguồn. Vui lòng thử lại sau."
+        try:
+            chat_id, group, link = source_resolver(args)
+        except ValueError as exc:
+            return str(exc)
+        dashboard_state.pending[user_id] = {
+            "kind": "addsource",
+            "chat_id": int(chat_id),
+            "group": group,
+            "link": link,
+            "expires": float(now) + dash.CONFIRM_TTL_SECONDS,
+        }
+        return (
+            f"Thêm nguồn dữ liệu?\n{group} ({chat_id})\nLink: {link or '—'}",
+            {"inline_keyboard": [[
+                {"text": "Confirm", "callback_data": "src:ok"},
+                {"text": "Cancel", "callback_data": "src:cancel"},
+            ]]},
+        )
+    if command in ("license", "keys", "newkey", "expiring", "cancel", "search"):
         if license_manager is None or not getattr(license_manager, "client", None) or not license_manager.client.configured:
             return LICENSE_NOT_CONFIGURED
         if command == "license":
@@ -365,6 +444,8 @@ def execute_command(
             return license_manager.list_keys(0)
         if command == "newkey":
             return license_manager.start_create(user_id)
+        if command == "search":
+            return license_manager.start_search(user_id)
         if command == "expiring":
             return license_manager.expiring()
         return license_manager.cancel(user_id)
@@ -395,6 +476,7 @@ def poll_once(
     license_manager: LicenseManager | None = None,
     answer_fn: Callable[..., dict[str, Any]] | None = None,
     delete_fn: Callable[..., dict[str, Any]] | None = None,
+    dashboard_state: dash.DashboardState | None = None,
 ) -> dict[str, int]:
     counts = {"updates": 0, "handled": 0, "replies": 0, "ignored": 0, "denied": 0}
     if not cfg.configured:
@@ -466,6 +548,7 @@ def poll_once(
                 now_fn=now_fn, send_fn=send_fn, get_member_fn=get_member_fn,
                 member_cache=member_cache, license_manager=license_manager,
                 answer_fn=answer_fn, delete_fn=delete_fn,
+                dashboard_state=dashboard_state,
             )
             for key, value in counts_inner.items():
                 counts[key] += value
@@ -536,6 +619,7 @@ def _handle_callback_query(
     get_member_fn: Callable[[str, int, int], dict[str, Any]],
     member_cache: dict[int, tuple[str, float]],
     license_manager: LicenseManager | None,
+    dashboard_state: dash.DashboardState | None = None,
 ) -> dict[str, int]:
     counts = {"handled": 0, "replies": 0, "ignored": 0, "denied": 0}
 
@@ -593,6 +677,27 @@ def _handle_callback_query(
         return counts
     _answer("")
 
+    if data.startswith(("nav:", "ctl:", "bak:", "src:")):
+        if dashboard_state is None:
+            _reply("⚠️ Bot chưa khởi động đầy đủ. Vui lòng thử lại sau.")
+            counts["handled"] += 1
+            return counts
+        try:
+            dash_out = dash.handle_callback(
+                conn, dashboard_state, data, user_id, now_ts=now_ts,
+                who=str(sender.get("username") or user_id),
+            )
+        except Exception:
+            _reply("⚠️ Đã xảy ra lỗi khi xử lý thao tác; vui lòng thử lại sau.")
+            counts["handled"] += 1
+            return counts
+        if dash_out is None:
+            counts["ignored"] += 1
+            return counts
+        counts["handled"] += 1
+        _reply(dash_out[0], reply_markup=dash_out[1])
+        return counts
+
     if data == "lic:del":
         try:
             if delete_fn is None or reply_to is None:
@@ -604,7 +709,7 @@ def _handle_callback_query(
             counts["handled"] += 1
             return counts
         _reply("Đã xoá tin chứa license key.",
-               reply_markup={"inline_keyboard": [[{"text": "🔑 Bản quyền", "callback_data": "lic:home"}]]})
+               reply_markup={"inline_keyboard": [[{"text": "License", "callback_data": "lic:home"}]]})
         counts["handled"] += 1
         return counts
 
@@ -625,6 +730,8 @@ def _handle_callback_query(
             out = license_manager.confirm(user_id)  # type: ignore[union-attr]
         elif data == "lic:exp":
             out = license_manager.expiring()  # type: ignore[union-attr]
+        elif data == "lic:search":
+            out = license_manager.start_search(user_id)  # type: ignore[union-attr]
         elif data.startswith("lic:list:"):
             out = license_manager.list_keys(max(0, int(data[9:] or 0)))  # type: ignore[union-attr]
         elif data.startswith("lic:key:"):
@@ -638,7 +745,8 @@ def _handle_callback_query(
         elif data.startswith("lic:e365:"):
             out = license_manager.ask_action(user_id, "extend", data[9:], 365)  # type: ignore[union-attr]
         elif data in ("lic:d30", "lic:d90", "lic:d365"):
-            out = license_manager.choose_days(user_id, int(data[6:]))  # type: ignore[union-attr]
+            _days = {"lic:d30": 30, "lic:d90": 90, "lic:d365": 365}[data]
+            out = license_manager.choose_days(user_id, _days)  # type: ignore[union-attr]
         elif data == "lic:dc":
             out = license_manager.choose_custom_days(user_id)  # type: ignore[union-attr]
         elif data == "cmd:status":
@@ -676,6 +784,7 @@ def _handle_update(
     license_manager: LicenseManager | None = None,
     answer_fn: Callable[..., dict[str, Any]] | None = None,
     delete_fn: Callable[..., dict[str, Any]] | None = None,
+    dashboard_state: dash.DashboardState | None = None,
 ) -> dict[str, int]:
     counts = {"handled": 0, "replies": 0, "ignored": 0, "denied": 0}
     callback = update.get("callback_query")
@@ -684,7 +793,7 @@ def _handle_update(
             conn, cfg, callback, now_fn=now_fn, send_fn=send_fn,
             answer_fn=answer_fn, delete_fn=delete_fn,
             get_member_fn=get_member_fn, member_cache=member_cache,
-            license_manager=license_manager,
+            license_manager=license_manager, dashboard_state=dashboard_state,
         )
     message = update.get("message")
     if not isinstance(message, dict):
@@ -750,6 +859,23 @@ def _handle_update(
                     counts["handled"] += 1
                     _reply(out[0], reply_markup=out[1])
                     return counts
+        if dashboard_state is not None and dashboard_state.wizard_active(user_id):
+            now_ts = float(now_fn())
+            if _is_authorized(cfg, user_id, is_anonymous_admin, member_cache, get_member_fn, now_ts):
+                try:
+                    out = dash.handle_wizard_text(
+                        conn, dashboard_state, str(message.get("text") or ""), user_id,
+                        resolver=lambda t: _resolve_source_input(cfg.token, t),
+                        now_ts=now_ts,
+                    )
+                except Exception:
+                    counts["ignored"] += 1
+                    _reply("⚠️ Đã xảy ra lỗi khi xử lý Nguồn dữ liệu; vui lòng thử lại sau.")
+                    return counts
+                if out:
+                    counts["handled"] += 1
+                    _reply(out[0], reply_markup=out[1])
+                    return counts
         counts["ignored"] += 1
         return counts
     command, args, target = parsed
@@ -768,13 +894,12 @@ def _handle_update(
         _reply("⛔ Chỉ quản trị viên nhóm điều hành mới được dùng lệnh này.")
         return counts
 
-    if command == "start":
-        command = "help"
     username = str(sender.get("username") or "")
     try:
         reply_text = execute_command(
             conn, command, args, user_id=user_id, username=username, now_ts=now_ts,
-            license_manager=license_manager,
+            license_manager=license_manager, dashboard_state=dashboard_state,
+            source_resolver=lambda t: _resolve_source_input(cfg.token, t),
         )
     except Exception:
         counts["ignored"] += 1
@@ -804,11 +929,12 @@ def run_control_loop(
             pass
 
     license_manager = LicenseManager(CloudflareClient.from_env(), audit=_audit_license)
+    dashboard_state = dash.DashboardState()
     while True:
         try:
             counts = poll_once(
                 conn, cfg, member_cache=cache, bot_username=bot_username,
-                license_manager=license_manager,
+                license_manager=license_manager, dashboard_state=dashboard_state,
             )
             if counts["updates"]:
                 print(
