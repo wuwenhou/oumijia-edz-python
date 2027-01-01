@@ -113,10 +113,10 @@ def test_home_text_format_and_system_lines(tmp_path):
     assert "Số lượng file EDZ:" in text
     assert "File đang xử lý:" in text
     assert "Hàng đợi tải xuống: 1/2" in text
-    assert "cpu: " in text and "%" in text
-    assert "ram: " in text and "gb/" in text
-    assert "gpu: " in text
-    assert "rom: " in text and "GB" in text
+    assert "Cpu: " in text and "%" in text
+    assert "Ram: " in text and "gb/" in text
+    assert "Gpu: " in text
+    assert "Rom: " in text and "GB" in text
     assert "(còn chờ" not in text
 
 

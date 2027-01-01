@@ -222,10 +222,10 @@ def home_text(conn: sqlite3.Connection, state: DashboardState, *, now_ts: float 
         f"Số file EDZ lỗi: {fmt_int(errors)}",
         f"Hàng đợi tải xuống: {fmt_int(done_units)}/{fmt_int(total_units)}",
         f"Số file trùng: {fmt_int(duplicates)}",
-        f"cpu: {_cpu_percent()}%",
-        f"ram: {_ram_str()}",
-        f"gpu: {_gpu_percent()}%",
-        f"rom: {_rom_gb(state.data_dir)}GB",
+        f"Cpu: {_cpu_percent()}%",
+        f"Ram: {_ram_str()}",
+        f"Gpu: {_gpu_percent()}%",
+        f"Rom: {_rom_gb(state.data_dir)}GB",
     ]
     return "\n".join(lines)[:3500]
 
