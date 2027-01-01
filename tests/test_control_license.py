@@ -277,6 +277,15 @@ def test_search_by_name_without_accents(tmp_path):
     assert "Khách B" not in text
 
 
+def test_client_sends_explicit_user_agent(tmp_path):
+    # Cloudflare edge returns HTTP 403 for the default Python-urllib UA
+    # from the server (verified 2027-01-01); the client must send its own.
+    manager, fake = make_manager()
+    manager.client.status()
+    _path, headers, _payload = fake.requests[-1]
+    assert headers.get("User-Agent", "").startswith("OumijiaControlBot/")
+
+
 def test_days_buttons_map_to_exact_days(tmp_path):
     conn = open_db(tmp_path)
     manager, _fake = make_manager()

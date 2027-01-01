@@ -93,7 +93,9 @@ class CloudflareClient:
         if not self.base_url:
             raise CloudflareError("Chưa cấu hình OUMIJIA_WORKER_URL trên server.")
         data = None
-        headers = {"Accept": "application/json"}
+        # Explicit User-Agent: Cloudflare edge returns 403 for the default
+        # Python-urllib UA from this server (verified 2027-01-01).
+        headers = {"Accept": "application/json", "User-Agent": "OumijiaControlBot/1.0"}
         if self.token:
             headers["Authorization"] = "Bearer " + self.token
         if payload is not None:
