@@ -203,6 +203,13 @@ def home_text(conn: sqlite3.Connection, state: DashboardState, *, now_ts: float 
     errors = _count(conn, "SELECT COUNT(*) FROM errors")
     duplicates = _count(conn, "SELECT COUNT(*) FROM duplicate_parts")
     done_dev, total_dev, _posting = _device_counts(conn)
+    try:
+        _summary = planner.queue_summary(conn)
+        _by_status = _summary.get("by_status", {})
+        done_units = int(_by_status.get(C.UNIT_DONE, 0)) + int(_by_status.get(C.UNIT_SKIPPED, 0))
+        total_units = int(_summary.get("total_units", 0))
+    except Exception:
+        done_units, total_units = 0, 0
     pause = operator_pause_info(conn)
     status = "Tạm dừng" if pause["paused"] else "Đang hoạt động"
     lines = [
@@ -213,7 +220,7 @@ def home_text(conn: sqlite3.Connection, state: DashboardState, *, now_ts: float 
         f"Số lượng file EDZ: {fmt_int(uploads)}",
         f"File đang xử lý: {_current_file(conn)} ({fmt_int(done_dev)}/{fmt_int(total_dev)})",
         f"Số file EDZ lỗi: {fmt_int(errors)}",
-        f"Hàng đợi tải xuống: {fmt_int(done_dev)}/{fmt_int(total_dev)}",
+        f"Hàng đợi tải xuống: {fmt_int(done_units)}/{fmt_int(total_units)}",
         f"Số file trùng: {fmt_int(duplicates)}",
         f"cpu: {_cpu_percent()}%",
         f"ram: {_ram_str()}",
@@ -263,7 +270,7 @@ def queue_text(conn: sqlite3.Connection) -> str:
         f"Đã xong: {fmt_int(by_status.get(C.UNIT_DONE, 0))} · "
         f"Bỏ qua: {fmt_int(by_status.get(C.UNIT_SKIPPED, 0))} · "
         f"Dừng vì lỗi: {fmt_int(by_status.get(C.UNIT_PAUSED, 0))}",
-        f"Hàng đợi tải xuống: {fmt_int(done_dev)}/{fmt_int(total_dev)}",
+        f"Hàng đợi tải xuống: {fmt_int(by_status.get(C.UNIT_DONE, 0) + by_status.get(C.UNIT_SKIPPED, 0))}/{fmt_int(summary.get('total_units', 0))}",
         f"Đang đăng: {fmt_int(posting)} part",
     ]
     try:

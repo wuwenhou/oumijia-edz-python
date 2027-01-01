@@ -98,13 +98,21 @@ def callbacks_of(markup):
 
 def test_home_text_format_and_system_lines(tmp_path):
     conn = open_db(tmp_path)
+    conn.execute(
+        "INSERT INTO units(unit_key, unit_order, kind, source_name, status, updated_at) "
+        "VALUES('row:1', 1, 'edz', 'A.edz', 'done', '2027-01-01 00:00:00')"
+    )
+    conn.execute(
+        "INSERT INTO units(unit_key, unit_order, kind, source_name, status, updated_at) "
+        "VALUES('row:2', 2, 'edz', 'B.edz', 'pending', '2027-01-01 00:00:00')"
+    )
     state = make_state(tmp_path)
     text = home_text(conn, state, now_ts=NOW)
     assert "OUMIJIA EDZ • CONTROL CENTER" in text
     assert "(9h30p)" in text
     assert "Số lượng file EDZ:" in text
     assert "File đang xử lý:" in text
-    assert "Hàng đợi tải xuống:" in text
+    assert "Hàng đợi tải xuống: 1/2" in text
     assert "cpu: " in text and "%" in text
     assert "ram: " in text and "gb/" in text
     assert "gpu: " in text
