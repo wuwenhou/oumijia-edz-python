@@ -279,13 +279,15 @@ class TelethonTransport:
                 raise TransientTransportError(
                     f"FloodWait {seconds:.0f}s khi gửi {file_name}", retry_after=seconds
                 ) from exc
-            if name == "FilePart0MissingError":
-                # Transient upload glitch: Telegram did not keep part 0 of the
-                # uploaded file. Self-healing retry (retry_after set) so the
-                # processor re-uploads instead of exhausting a unit into the
-                # paused state over a single part.
+            if name in ("FilePart0MissingError", "FilePartMissingError"):
+                # Transient upload glitch: Telegram did not keep one of the
+                # uploaded file parts (part 0 has its own class; other parts
+                # arrive as the generic FilePartMissingError). Self-healing
+                # retry (retry_after set) so the processor re-uploads instead
+                # of exhausting a unit into the paused state over one part.
                 raise TransientTransportError(
-                    f"Telegram thiếu part 0 khi gửi {file_name}; sẽ upload lại", retry_after=5
+                    f"Telegram thiếu part khi gửi {file_name}: {str(exc)[:200]}; sẽ upload lại",
+                    retry_after=5,
                 ) from exc
             if name in _PERMANENT_FILE_ERRORS:
                 raise PermanentTransportError(f"{name}: {str(exc)[:500]}") from exc
